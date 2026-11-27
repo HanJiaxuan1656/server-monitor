@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="csrf-token" content="{{ csrf_token }}">
+<meta name="offline-retry" content="{{ offline_retry_interval }}">
+<title>服务器监控中心 · Lab Telemetry</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='monitor.css', v=asset_version) }}">
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute;pointer-events:none;opacity:0" aria-hidden="true">
+  <defs>
+    <linearGradient id="gaugeGradSuccess" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#10b981"/><stop offset="100%" stop-color="#06b6d4"/>
+    </linearGradient>
+    <linearGradient id="gaugeGradWarn" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+    <linearGradient id="gaugeGradDanger" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ef4444"/><stop offset="100%" stop-color="#e11d48"/>
+    </linearGradient>
+  </defs>
+</svg>
+
+<div class="app">
+  <header class="header">
+    <div class="logo">
+      <div class="logo-badge">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/>
+          <line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/>
+          <line x1="14" y1="6.5" x2="18" y2="6.5"/><line x1="14" y1="17.5" x2="18" y2="17.5"/>
+        </svg>
+      </div>
+      <div class="logo-text">
+        <h1>服务器监控中心 <span class="logo-live-tag">Telemetry</span></h1>
+        <span>Lab GPU &amp; Resource Monitor</span>
+      </div>
+    </div>
+
+    <div class="server-tabs" id="tabs">
+      <div class="tab-indicator" id="tabIndicator"></div>
+    </div>
+
+    <div class="header-actions">
+      <div class="header-right" id="refreshStatus" title="显示后端真实采集时间戳">
+        <span class="refresh-dot" id="refreshDot"></span>
+        <span id="refreshStatusLabel">实时采集</span>
+        <span class="mono" id="lastUpdate">--:--:--</span>
+      </div>
+      <select class="interval-select" id="intervalSelect" title="调整前端刷新周期">
+        <option value="1000" selected>1s</option>
+        <option value="3000">3s</option>
+        <option value="5000">5s</option>
+      </select>
+      <button class="toggle-refresh-btn ripple-btn on" id="toggleRefreshBtn" title="暂停或开启自动实时刷新">
+        ⏸ 暂停
+      </button>
+      <button class="refresh-btn ripple-btn" id="refreshBtn" title="立即探测当前节点">
+        <span class="ri">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </span>
+        <span id="refreshBtnText">刷新</span>
+      </button>
+      <div class="alert-wrap">
+        <button class="alert-btn" id="alertBtn" data-alert title="查看告警事件">告警 <span class="alert-count zero" id="alertCount">0</span></button>
+        <div class="alert-panel" id="alertPanel">
+          <div class="alert-panel-head"><span>最近事件</span><button class="alert-ack" id="alertAckBtn">全部已读</button></div>
+          <div id="alertList"><div class="alert-empty">加载中...</div></div>
+        </div>
+      </div>
+      {% if auth_enabled %}<button class="logout-btn" id="logoutBtn" data-logout title="退出当前登录">退出</button>{% endif %}
+    </div>
+  </header>
+
+  <div class="conn-alert" id="connAlert">
+    <span>⚠ 与监控后端通信异常，正在自动重试...</span>
+  </div>
+
+  <main class="main" id="dashboard">
+    <div class="state-container">
+      <div class="state-card">
+        <div class="radar-wrap">
+          <div class="radar-ring"></div>
+          <div class="spinner"></div>
+        </div>
+        <div class="state-title">正在连接服务器...</div>
+        <div class="state-desc">首次加载正在通过 SSH 采集各节点实时监控数据</div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="{{ url_for('static', filename='monitor.js', v=asset_version) }}" defer></script>
+</body>
+</html>

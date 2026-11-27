@@ -1,0 +1,796 @@
+# 服务器监控中心 · Lab Telemetry
+
+一个面向实验室 GPU 集群的**单机轻量监控仪表盘**：通过 SSH 周期性采集多台 Linux 服务器的 CPU、内存、磁盘、网络、GPU 与在线用户/进程信息，在浏览器中实时展示，并把历史采样与告警事件持久化到 SQLite。
+
+默认按 **本机单人、免登录** 方式运行；需要给局域网其他人访问时，可切换为 **鉴权 + 局域网监听**，并提供完整的登录、CSRF、限流与安全响应头保护。
+
+---
+
+## 目录
+
+- [1. 项目简介](#1-项目简介)
+- [2. 功能总览](#2-功能总览)
+- [3. 技术架构](#3-技术架构)
+- [4. 目录结构](#4-目录结构)
+- [5. 快速开始](#5-快速开始)
+- [6. 部署方式](#6-部署方式)
+- [7. 配置参考](#7-配置参考)
+- [8. 安全设计](#8-安全设计)
+- [9. HTTP API](#9-http-api)
+- [10. 数据存储与告警事件](#10-数据存储与告警事件)
+- [11. 前端说明](#11-前端说明)
+- [12. 测试](#12-测试)
+- [13. 运维与常见问题](#13-运维与常见问题)
+- [14. 已知限制与路线图](#14-已知限制与路线图)
+- [15. 推送 GitHub 前检查清单](#15-推送-github-前检查清单)
+- [16. 许可证](#16-许可证)
+
+---
+
+## 1. 项目简介
+
+### 1.1 它解决什么问题
+
+实验室里往往有多台装了 GPU 的服务器，想知道“哪张卡空着、谁在跑、跑得怎么样、温度是否正常”，常规做法是逐台 SSH 上去敲 `nvidia-smi`、`top`、`df`、`who`。本项目把这些命令封装成一个常驻采集服务，统一在一个网页里呈现：
+
+- 不用逐个登录服务器，就能看到所有节点的实时状态；
+- GPU 空闲判定、用户进程、工作目录一屏可见，方便分配机器；
+- 高温、磁盘将满、节点掉线会自动留痕，而不是一闪而过；
+- 历史数据落盘，可回看 1 / 6 / 24 小时趋势与明细表格。
+
+### 1.2 适用场景
+
+| 场景 | 是否适合 |
+|---|---|
+| 实验室 / 课题组 3～20 台 Linux GPU 服务器 | 适合 |
+| 只需要“看状态”，不需要改服务器配置 | 适合 |
+| 单人本机查看 | 默认模式，开箱即用 |
+| 局域网多人查看 | 支持，需开启鉴权 |
+| 大规模生产集群、完整监控告警体系 | 不适合，建议 Prometheus + Grafana |
+| Windows 被监控节点 | 不适合，采集命令依赖 `/proc`、`nvidia-smi`、`w` 等 Linux 工具 |
+
+### 1.3 截图
+
+截图待补充。项目当前未提供截图文件；部署后访问首页即可看到深色玻璃顶栏 + 浅色卡片的整体布局。
+
+---
+
+## 2. 功能总览
+
+### 2.1 实时资源监控
+
+每节点每秒采集一次（可通过 `poll_interval` 调整），展示：
+
+- **CPU**：型号、核心数、使用率、负载均值（1/5/15 分钟）、运行时间；
+- **内存**：总量、已用、使用率、Swap；
+- **磁盘**：各物理分区的容量、已用、使用率、挂载点；
+- **网络**：实时上行/下行速率，基于 `/proc/net/dev` 差值计算；
+- **系统**：主机名、操作系统、内核版本、在线时长。
+
+### 2.2 GPU 与进程监控
+
+- 每张 GPU 的型号、利用率、温度、风扇、功耗、显存占用/总量；
+- GPU 上运行的计算/图形进程：PID、用户、CPU%、内存%、**完整命令行**与工作目录；
+- 按卡聚合的进程用户列表，快速判断“谁占着这张卡”；
+- GPU 空闲状态由 `gpu_free_util_threshold` 与 `gpu_free_mem_ratio` 两个阈值判定，可在配置中调整；
+- **算力利用率趋势图**：最近 60 次采样，带横纵坐标轴、时间刻度、网格线与渐变面积。
+
+### 2.3 集群总览与多节点切换
+
+- 顶栏 Tab 展示所有节点，带在线/离线状态徽标；
+- `__overview__` 总览页汇总全部节点的 CPU、内存、GPU、网络，并额外提供集群显存水位、集群上下行吞吐、高温 GPU 数三张 KPI；
+- 总览页底部有「资源分配速览」：**空闲卡池**（汇总全部可抢占 GPU，一键复制 `CUDA_VISIBLE_DEVICES`）与**用户占用排行**（按卡数和显存估算），以及最近异常事件时间线；
+- 每节点卡片同时显示下行与上行速率、每卡显存/温度/占用用户；
+- 单机详情页展示该节点的完整指标；
+- 节点离线时按 `offline_retry_interval` 低频重试，恢复后自动重新采集静态信息。
+
+### 2.4 历史趋势与数据表
+
+每个服务器详情页底部都有历史区块：
+
+- 支持切换 **1 小时 / 6 小时 / 24 小时**；
+- **带坐标轴的折线图**：X 轴为秒级采集时间，Y 轴为利用率百分比；
+- 可逐条隐藏/显示曲线：CPU、内存、GPU 平均利用率；状态在切换时间范围与节点后保留；
+- 鼠标悬停显示十字准星与数值浮层；
+- **明细表格**：采集时间、CPU%、内存%、GPU 均值%、GPU 最高温度、上/下行速率，含区间均值/峰值/最低汇总行；
+- 超过 120 个采样点自动降采样，避免 SVG 元素过多。
+
+### 2.5 告警事件
+
+- 节点离线 / 恢复；
+- GPU 温度超过 `gpu_temp_threshold`（默认 80°C）；
+- 磁盘使用率达到 `disk_warn_percent`（默认 90%）；
+- 同一节点同一类事件 5 分钟内去重，避免刷屏；
+- 顶栏“告警”按钮显示未读数，面板内可查看时间线并“全部已读”。
+
+### 2.6 安全与可靠性
+
+- 默认绑定 `127.0.0.1`，无需登录；非回环监听必须开启鉴权，否则**启动即拒绝**；
+- PBKDF2-SHA256（20 万次迭代）口令哈希 + Flask 签名会话；
+- CSRF Token 校验、登录防爆破、刷新接口限流；
+- 安全响应头：CSP、`nosniff`、`DENY`、`same-origin`、`no-store`；
+- SSH 主机密钥 TOFU 策略，首次信任后写入 `known_hosts`，后续变更拒绝；
+- 每次采集使用随机 nonce 分隔符，远端输出无法伪造分段标记；
+- 每节点独立在途任务 + 看门狗，慢节点不会拖住其他节点；
+- 存储故障自动降级为仅内存模式，不影响监控主链路。
+
+### 2.7 界面交互
+
+- 顶栏可切换 1s / 3s / 5s 前端刷新周期、暂停/恢复自动刷新、手动刷新当前节点；
+- 请求超时 8 秒并带重连提示，不会因单个挂起请求永久卡住；
+- 浅色设计，顶栏为深色玻璃质感；支持 `prefers-reduced-motion`；
+- 全局 `:focus-visible` 焦点环；
+- 静态资源带版本参数与 1 小时缓存，更新后自动失效。
+
+---
+
+## 3. 技术架构
+
+### 3.1 技术栈
+
+| 层次 | 技术 |
+|---|---|
+| 后端 | Python 3、Flask 3、Paramiko 5 |
+| WSGI | waitress 3（可选，默认自动启用） |
+| 存储 | SQLite（标准库 `sqlite3`，WAL 模式） |
+| 前端 | 原生 HTML / CSS / JavaScript，SVG 手绘图表，无前端框架与 CDN |
+| 测试 | pytest、Node.js 内置 `vm` + DOM stub |
+
+### 3.2 模块划分
+
+| 模块 | 行数级别 | 职责 |
+|---|---|---|
+| `app.py` | ~900 | 配置加载、Flask 路由、安全钩子、采集调度、事件判定、启动入口 |
+| `monitor_parser.py` | ~490 | 无状态解析：把 SSH 输出转成结构化指标；可独立测试 |
+| `monitor_ssh.py` | ~210 | SSH 命令构建、TOFU 主机密钥策略、按节点连接管理 |
+| `monitor_storage.py` | ~240 | SQLite 采样落盘、事件去重、保留期清理 |
+| `monitor_security.py` | ~200 | 口令哈希、限流器、配置校验、日志装配 |
+| `templates/` | 2 个文件 | 仪表盘模板与登录页 |
+| `static/` | CSS ~780 / JS ~1840 | 样式与全部前端逻辑 |
+
+### 3.3 数据流
+
+```text
+浏览器 ──HTTP──> Flask（waitress / Werkzeug）
+                      │
+                      ├── 后台采集线程（每节点独立在途任务）
+                      │       └── Paramiko SSH ──> 被监控服务器
+                      │             ├─ 静态信息：hostname / os / CPU 型号
+                      │             ├─ 动态信息：/proc、df、net/dev、uptime、who、w
+                      │             └─ GPU：nvidia-smi + ps + /proc/<pid>/cwd
+                      │
+                      ├── 内存缓存：server_cache / history_cache（最近 60 点）
+                      │
+                      └── SQLite：samples（节流落盘） + events（告警）
+```
+
+### 3.4 采集命令与解析
+
+远端执行的是一段组合 shell 脚本，通过形如 `##S:<nonce>:section##` 的标记分段输出。`<nonce>` 每次采集随机生成，解析器只认本次 nonce；即使某个用户的命令行里包含 `##S:...##` 也不会污染分段。
+
+CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络速率通过两次 `/proc/net/dev` 差值计算。解析层专门处理了 `N/A`、`[not supported]`、7 列 `w` 输出、命令行中含管道符等边界情况。
+
+### 3.5 调度模型
+
+- `collector_tick()` 每 0.25 秒检查一次；
+- 每个节点最多一个在途任务（`_inflight`），完成后才允许提交下一轮；
+- 单次采集超时 15 秒；在途超过 45 秒判定卡死，强制关闭该节点 SSH 连接；
+- 离线节点退避到 `offline_retry_interval` 才重试；
+- SSH 建连使用**按节点互斥锁 + 双重检查**，全局锁只保护字典的短临界区，因此多节点首次建连是并行的。
+
+---
+
+## 4. 目录结构
+
+```text
+服务器检测中心/
+├── .gitignore                       # 忽略配置、凭据、数据库、日志、虚拟环境
+├── README.md                        # 本文件
+├── 启动服务器监控.bat                # Windows 一键启动脚本
+└── server-monitor/
+    ├── app.py                       # 主程序与路由
+    ├── monitor_parser.py            # 解析层
+    ├── monitor_ssh.py               # SSH 与采集命令
+    ├── monitor_storage.py           # SQLite 存储
+    ├── monitor_security.py          # 安全与配置校验
+    ├── config.json                  # 本地配置（被 gitignore，需自行创建）
+    ├── config.example.json          # 配置模板（提交到仓库）
+    ├── .env                         # SSH 密码等敏感值（被 gitignore）
+    ├── known_hosts                  # SSH 主机密钥信任记录（被 gitignore）
+    ├── monitor.db                   # 运行时 SQLite 数据库（被 gitignore）
+    ├── auth.local.json              # 启用鉴权时生成的哈希与会话密钥（被 gitignore）
+    ├── requirements.txt             # 运行依赖
+    ├── requirements-dev.txt         # 开发/测试依赖
+    ├── requirements.lock.txt        # 实测版本锁定文件
+    ├── templates/
+    │   ├── index.html               # 仪表盘模板
+    │   └── login.html               # 登录页
+    ├── static/
+    │   ├── monitor.css              # 样式
+    │   └── monitor.js               # 前端逻辑与图表
+    └── tests/
+        ├── conftest.py              # pytest 固定测试凭据
+        ├── test_parser.py           # 解析器测试
+        ├── test_security.py         # 鉴权、CSRF、限流、启动策略
+        ├── test_reliability.py      # 采集调度、超时、分隔符
+        ├── test_storage.py          # SQLite 与事件 API
+        ├── test_frontend.py         # 静态资源、CSP、Node 检查
+        └── js_smoke.js              # Node + DOM stub 前端冒烟
+```
+
+---
+
+## 5. 快速开始
+
+### 5.1 前置条件
+
+**监控端（运行本项目的机器）：**
+
+- Windows 10/11 或 Linux / WSL；
+- Python 3.10+（开发验证环境为 Python 3.14.6）；
+- 能 SSH 访问被监控服务器（22 端口可达）；
+- 可选：Node.js 18+（仅运行前端测试时需要，开发验证用 Node 22）。
+
+**被监控节点：**
+
+- Linux，SSH 服务可用；
+- 核心工具：`hostname`、`uname`、`lscpu`、`nproc`、`df`、`uptime`、`who`、`w`；
+- GPU 监控需要 `nvidia-smi` 在 PATH 中；没有 NVIDIA GPU 时页面会显示 `N/A`，不影响其他指标。
+
+### 5.2 克隆与配置
+
+```bash
+git clone <你的仓库地址> 服务器检测中心
+cd 服务器检测中心
+```
+
+仓库里只有 `config.example.json`（`config.json` 被忽略）。首次双击 `启动服务器监控.bat` 会自动复制模板并提示你编辑；也可以手动复制：
+
+```bash
+cd server-monitor
+cp config.example.json config.json      # Windows 下用 copy
+```
+
+编辑 `server-monitor/config.json`，至少填三处：
+
+```json
+{
+  "ssh": {
+    "username": "your_username",
+    "password": "",
+    "key_filename": "",
+    "timeout": 4
+  },
+  "servers": {
+    "node-a": {
+      "host": "192.168.1.10",
+      "name": "A 服务器",
+      "port": 22
+    }
+  }
+}
+```
+
+SSH 密码**不要写进 `config.json`**。新建 `server-monitor/.env`：
+
+```dotenv
+# server-monitor/.env（不要提交）
+SERVER_MONITOR_SSH_PASS=你的SSH密码
+```
+
+如果使用 SSH 密钥，把 `ssh.key_filename` 指向私钥路径，`.env` 可以不含密码。
+
+### 5.3 一键启动（Windows）
+
+直接双击项目根目录的 **启动服务器监控.bat**：
+
+- 自动查找 Python：显式环境变量 `SERVER_MONITOR_PYTHON` > 项目 `.venv` > Conda > 系统 Python；
+- 检测依赖，缺则执行 `pip install -r requirements.txt`；
+- 检测端口占用，若已在运行则可选重启；
+- 3 秒后自动打开 `http://localhost:5000`。
+
+想在隔离环境里运行：
+
+```bat
+set SERVER_MONITOR_USE_VENV=1
+启动服务器监控.bat
+```
+
+首次会创建 `server-monitor/.venv` 并安装依赖；之后直接双击脚本即可自动使用这个虚拟环境。
+
+### 5.4 手动启动
+
+```bash
+cd server-monitor
+python -m venv .venv
+.venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python app.py
+```
+
+浏览器打开 <http://localhost:5000>。按 `Ctrl+C` 停止，退出时会自动关闭采集线程池与所有 SSH 连接。
+
+### 5.5 启动后验证
+
+```bash
+curl http://127.0.0.1:5000/api/health
+```
+
+典型响应：
+
+```json
+{
+  "auth_enabled": false,
+  "servers": 3,
+  "status": "ok",
+  "storage": {
+    "enabled": true,
+    "events": 0,
+    "path": "D:\\服务器检测中心\\server-monitor\\monitor.db",
+    "retention_days": 7,
+    "samples": 12
+  }
+}
+```
+
+控制台启动横幅会显示实际 HTTP 服务器（`waitress` 或 `dev`）、监听地址、日志级别、历史存储路径与 SSH 凭据来源。
+
+---
+
+## 6. 部署方式
+
+### 6.1 本机单人（默认，推荐）
+
+保持 `config.json`：
+
+```json
+{ "listen_host": "127.0.0.1", "auth": { "enabled": false } }
+```
+
+此时只有本机能访问，不需要登录，也不会生成 `auth.local.json`。**这是当前项目的默认交付状态。**
+
+注意：如果这台机器有其他登录账户，或启用了远程桌面/端口转发，那些会话同样能访问该页面。这种场景下建议开启鉴权。
+
+### 6.2 局域网多人访问
+
+必须同时满足两个条件，否则启动策略会直接拒绝：
+
+```json
+{
+  "listen_host": "0.0.0.0",
+  "auth": {
+    "enabled": true,
+    "username": "admin",
+    "session_hours": 12
+  }
+}
+```
+
+启动流程：
+
+1. 首次启动时控制台会打印一次随机初始口令，立即保存；
+2. 浏览器访问 `http://<监控机IP>:5000`，自动跳转登录页；
+3. 用 `admin` + 初始口令登录，会话保持 12 小时；
+4. 如需修改口令：
+
+   ```bash
+   python app.py --set-password 你的新口令
+   ```
+
+   口令至少 8 位，写入 `auth.local.json`，重启生效。
+
+Windows 防火墙需放行 5000 端口入站。若使用反向代理且要求安全 Cookie，设置环境变量 `SERVER_MONITOR_COOKIE_SECURE=1`。
+
+> 注意：限流基于 TCP 对端地址。经过反向代理后所有请求看起来都来自代理 IP，因此“按 IP 限流”的粒度会退化为全局；如需精确控制，应在代理层做限流或改造为信任 `X-Forwarded-For`。
+
+### 6.3 反向代理与 HTTPS
+
+本项目本身不提供 HTTPS。推荐用 Nginx / Caddy 在前面终止 TLS，后端仍监听 `127.0.0.1:5000`：
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name monitor.example.local;
+
+    ssl_certificate     /path/to/cert.pem;
+    ssl_certificate_key /path/to/key.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:5000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+配合：
+
+```bash
+set SERVER_MONITOR_COOKIE_SECURE=1
+```
+
+### 6.4 Linux / WSL 开机自启（systemd 示例）
+
+```ini
+[Unit]
+Description=Lab Server Monitor
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/lab-monitor/server-monitor
+Environment=SERVER_MONITOR_CONFIG=/opt/lab-monitor/server-monitor/config.json
+EnvironmentFile=-/opt/lab-monitor/server-monitor/.env
+ExecStart=/opt/lab-monitor/server-monitor/.venv/bin/python app.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now server-monitor
+sudo journalctl -u server-monitor -f
+```
+
+更推荐用 SSH 密钥而不是密码；把 `key_filename` 指向受权限保护的私钥，`.env` 留空即可。
+
+### 6.5 Docker
+
+项目**未附带 Dockerfile 或官方镜像**，因为需要把宿主机的 SSH 私钥/`known_hosts` 挂载进容器。如果确需容器化，可基于 `python:3.12-slim` 安装 `requirements.txt`，并把 `config.json`、`.env`、`known_hosts`、数据库目录作为卷挂载。
+
+---
+
+## 7. 配置参考
+
+### 7.1 `config.json` 完整字段
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `listen_host` | string | `127.0.0.1` | 监听地址。改为 `0.0.0.0` 时必须同时开启 `auth.enabled` |
+| `listen_port` | int | `5000` | 监听端口，范围 1..65535 |
+| `server` | string | `auto` | `auto` / `waitress` / `dev`。未安装 waitress 时自动回退开发服务器 |
+| `poll_interval` | int | `1` | 后端采样周期（秒），最小 1 |
+| `offline_retry_interval` | int | `30` | 离线节点重试间隔（秒），最小 5 |
+| `history_size` | int | `60` | 内存中保留的采样点数，最小 10 |
+| `storage_path` | string | `""` | SQLite 路径，留空则使用 `server-monitor/monitor.db` |
+| `storage_interval` | int/float | `10` | 落盘节流间隔（秒），范围 1..3600 |
+| `history_retention_days` | int | `7` | 采样与事件保留天数，范围 1..3650 |
+| `gpu_free_util_threshold` | number | `10` | GPU 判定为空闲的利用率上限（%） |
+| `gpu_free_mem_ratio` | number | `0.05` | GPU 判定为空闲的显存占用比例上限（0..1） |
+| `gpu_temp_threshold` | number | `80` | GPU 高温告警阈值（°C），范围 1..120 |
+| `disk_warn_percent` | number | `90` | 磁盘使用率告警阈值（%），范围 1..100 |
+| `ssh_host_key_policy` | string | `tofu` | `tofu` / `auto` / `strict`，见 8 节 |
+| `ssh.username` | string | `""` | SSH 用户名 |
+| `ssh.password` | string | `""` | 建议留空，改用 `.env` 或 SSH 密钥 |
+| `ssh.key_filename` | string | `""` | SSH 私钥路径 |
+| `ssh.timeout` | number | `4` | 建连/认证超时（秒） |
+| `auth.enabled` | bool | `true`（模板为 `false`） | 是否启用登录鉴权 |
+| `auth.username` | string | `admin` | 登录账号 |
+| `auth.password_hash` | string | `""` | PBKDF2 哈希；非空时优先级高于 `auth.local.json` |
+| `auth.session_hours` | int | `12` | 会话有效期（小时） |
+| `servers` | object | `{}` | 节点字典，键为节点 ID |
+
+`servers` 中每个节点：
+
+| 字段 | 说明 |
+|---|---|
+| `host` | IP 或主机名，必填 |
+| `name` | 页面显示名称，缺省用节点 ID |
+| `port` | SSH 端口，默认 22 |
+
+配置在启动时会完整校验：端口范围、阈值范围、节点结构、鉴权与监听组合等；非法配置直接输出 `[配置错误] ...` 并以退出码 1 结束。
+
+### 7.2 环境变量覆盖
+
+优先级：**进程环境变量 > `.env` > `config.json` > 内置默认值**。`.env` 中已存在于进程环境的同名变量不会被覆盖。
+
+| 变量 | 作用 |
+|---|---|
+| `SERVER_MONITOR_CONFIG` | 指定配置文件路径 |
+| `SERVER_MONITOR_HOST` / `SERVER_MONITOR_PORT` | 覆盖监听地址/端口 |
+| `SERVER_MONITOR_POLL_INTERVAL` | 覆盖采样周期 |
+| `SERVER_MONITOR_SSH_USER` / `SERVER_MONITOR_SSH_PASS` / `SERVER_MONITOR_SSH_KEY` | 覆盖 SSH 凭据 |
+| `SERVER_MONITOR_AUTH_ENABLED` / `SERVER_MONITOR_AUTH_USER` / `SERVER_MONITOR_AUTH_SESSION_HOURS` | 覆盖鉴权配置 |
+| `SERVER_MONITOR_AUTH_PASSWORD` | 明文口令，启动时转为哈希；不写回文件 |
+| `SERVER_MONITOR_AUTH_HASH` | 直接提供 PBKDF2 哈希 |
+| `SERVER_MONITOR_SECRET_KEY` | 固定 Flask 会话签名密钥（多实例时需一致） |
+| `SERVER_MONITOR_COOKIE_SECURE` | HTTPS 反向代理下设为 `1` |
+| `SERVER_MONITOR_ENV_FILE` | 指定 `.env` 路径 |
+| `SERVER_MONITOR_AUTH_FILE` | 指定 `auth.local.json` 路径 |
+| `SERVER_MONITOR_LOG_LEVEL` / `SERVER_MONITOR_LOG_FILE` | 日志级别与文件 |
+| `SERVER_MONITOR_PYTHON` | 启动脚本使用的 Python 解释器 |
+| `SERVER_MONITOR_USE_VENV` | 设为 `1` 时启动脚本自动创建/使用 `.venv` |
+
+日志示例：
+
+```bat
+set SERVER_MONITOR_LOG_FILE=D:\服务器检测中心\monitor.log
+set SERVER_MONITOR_LOG_LEVEL=INFO
+```
+
+不设置时日志只输出到控制台。
+
+---
+
+## 8. 安全设计
+
+### 8.1 双模式与启动策略
+
+| 模式 | 配置 | 行为 |
+|---|---|---|
+| 本机单人 | `127.0.0.1` + `auth.enabled=false` | 免登录，跳过 CSRF，保留限流 |
+| 局域网 | `0.0.0.0` + `auth.enabled=true` | 强制登录 + CSRF + 限流 |
+| 危险组合 | `0.0.0.0` + `auth.enabled=false` | **拒绝启动** |
+
+### 8.2 鉴权实现
+
+- 口令使用 PBKDF2-HMAC-SHA256，20 万次迭代，带随机盐；
+- 比较使用 `hmac.compare_digest`，防止时序侧信道；
+- Flask 签名会话：`HttpOnly` + `SameSite=Lax`，HTTPS 下可开 `Secure`；
+- 首次启动自动生成 16 字符随机口令，仅打印一次；
+- 登录失败 8 次/分钟即临时锁定；
+- 刷新接口：同 IP 同节点 1 次/2 秒，同 IP 总计 30 次/分钟。
+
+### 8.3 凭据隔离
+
+- SSH 密码放在被 gitignore 覆盖的 `.env`，不进入 `config.json`；
+- 口令哈希与会话密钥放在 `auth.local.json`，同样被忽略；
+- 主机密钥写入 `known_hosts`，支持三种策略：
+  - `tofu`（默认）：首次信任并保存，后续变更拒绝；
+  - `strict`：只接受已知主机，未知主机拒绝；
+  - `auto`：自动接受任意密钥，仅限可信内网测试环境。
+
+> 需要说明：`.env` 中的 SSH 密码仍是明文，只是从容易随项目复制的 `config.json` 隔离到了受忽略保护的文件。彻底方案是改用专用只读账号 + SSH 密钥。
+
+### 8.4 HTTP 安全头
+
+所有响应都会带上：
+
+```text
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: same-origin
+Cache-Control: no-store
+```
+
+前端 JS/CSS 已拆成静态文件，因此 CSP 不需要 `script-src 'unsafe-inline'`；`style-src` 保留了 `unsafe-inline`，因为图表 SVG 使用内联样式属性。
+
+---
+
+## 9. HTTP API
+
+所有接口默认返回 JSON。启用鉴权时，除 `/login`、`/logout`、`/api/health`、静态资源外均要求登录；写操作还需携带 `X-CSRF-Token`（值来自页面 `<meta name="csrf-token">`）。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/` | 仪表盘页面 |
+| `GET` | `/login` | 登录页（鉴权关闭时重定向首页） |
+| `POST` | `/login` | 表单登录，支持 `next` 跳转 |
+| `POST` | `/logout` | 退出登录 |
+| `GET` | `/api/health` | 健康检查与存储状态 |
+| `GET` | `/api/servers` | 全部节点摘要，供总览与 Tab 徽标使用 |
+| `GET` | `/api/server/<id>` | 单节点完整数据 + 内存历史 |
+| `POST` | `/api/server/<id>/refresh` | 立即探测该节点（有限流） |
+| `GET` | `/api/history/<id>?hours=24` | SQLite 历史点，`hours` 范围 0.1～720 |
+| `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数 |
+| `POST` | `/api/events/ack` | 全部标记已读 |
+
+`/api/servers` 摘要示例（节选）：
+
+```json
+{
+  "182": {
+    "status": "online",
+    "name": "182 服务器",
+    "host": "192.168.1.182",
+    "timestamp": "16:09:05",
+    "hostname": "gpu-node-182",
+    "cpu_usage": 23.5,
+    "mem_percent": 61.2,
+    "gpu_total": 4,
+    "gpu_free": 2,
+    "avg_gpu_util": 47,
+    "gpus_brief": [
+      {
+        "index": 0,
+        "name": "RTX 3090",
+        "utilization": 98,
+        "temperature": 88,
+        "memory_used": 21000,
+        "memory_total": 24576,
+        "free": false,
+        "proc_users": ["alice"]
+      }
+    ]
+  }
+}
+```
+
+节点离线时返回 `status: "offline"` 与 `error` 字段；尚未采集到数据时返回 `status: "loading"`。
+
+`/api/history/<id>` 返回的点包含 `ts_ms`（epoch 毫秒）、CPU、内存、上下行速率以及每卡利用率/温度明细，前端据此绘制图表与表格。
+
+---
+
+## 10. 数据存储与告警事件
+
+数据库默认位于 `server-monitor/monitor.db`，使用 WAL 模式，两张表：
+
+**`samples`** — 历史采样
+
+| 列 | 说明 |
+|---|---|
+| `id` | 自增主键 |
+| `server_id` | 节点 ID |
+| `ts_ms` | epoch 毫秒时间戳 |
+| `cpu` / `mem` | CPU 与内存使用率 |
+| `rx_bps` / `tx_bps` | 上下行速率（字节/秒） |
+| `gpu_json` | 每卡利用率、温度等明细 |
+
+**`events`** — 告警事件
+
+| 列 | 说明 |
+|---|---|
+| `id` | 自增主键 |
+| `ts_ms` | epoch 毫秒时间戳 |
+| `server_id` | 节点 ID |
+| `level` | `warning` / `info` |
+| `kind` | `offline`、`online`、`gpu_temp_<index>`、`disk_<mount>` |
+| `message` | 事件描述 |
+| `acknowledged` | 是否已读 |
+
+说明：
+
+- 实时采集每秒一次，但默认每 10 秒落盘一条（`storage_interval`），避免数据库写入过于频繁；
+- 超过 `history_retention_days` 的数据在启动时清理；
+- 事件按“节点 + 类型”5 分钟去重；
+- 数据库不可用时自动降级为仅内存模式，页面仍可正常实时刷新；
+- 删除 `monitor.db` 不会影响程序运行，下次启动自动重建，但历史数据会丢失。
+
+---
+
+## 11. 前端说明
+
+- `templates/index.html` 只有 102 行，作为骨架并提供 CSRF / 重试间隔 meta 与静态资源引用；
+- `static/monitor.css` 使用 CSS 变量管理色彩、圆角、阴影与字重；固定浅色主题；
+- `static/monitor.js` 负责标签切换、轮询、局部 DOM 更新、SVG 图表、告警面板与历史视图；
+- 静态资源 URL 带 `?v=<启动时间戳>`，缓存 1 小时，代码更新后自动失效；
+- 历史图与 GPU 趋势图的坐标轴、网格、tooltip 均为零依赖 SVG 实现，没有引入 Chart.js 或 CDN；
+- 请求统一走 `apiFetch`：自动带 CSRF 头、8 秒超时、401 跳登录、403/429 提示；
+- 每秒刷新采用“签名比对 + 局部更新”，结构不变时不重建整页，避免闪烁。
+
+---
+
+## 12. 测试
+
+```bash
+cd server-monitor
+
+# 安装测试依赖
+pip install -r requirements-dev.txt
+
+# 后端 + 静态资源集成测试
+python -m pytest tests -q
+
+# 前端 Node 冒烟（需要 Node.js）
+node tests/js_smoke.js
+
+# JS 语法检查
+node --check static/monitor.js
+```
+
+当前状态：**67 项 pytest 全部通过**，Node DOM stub 冒烟通过。
+
+| 测试文件 | 覆盖内容 |
+|---|---|
+| `test_parser.py` | `N/A`、管道符、7 列 `w`、GPU/进程/网络解析 |
+| `test_security.py` | 口令哈希、登录、CSRF、限流、启动策略、CLI 改密 |
+| `test_reliability.py` | 请求超时、随机分隔符、调度与配置校验 |
+| `test_storage.py` | 节流落盘、事件去重、三个数据 API |
+| `test_frontend.py` | 静态资源、CSP、缓存头、模块拆分、Node 检查 |
+| `js_smoke.js` | 19 个关键函数、时间格式化、坐标轴刻度、曲线显隐 |
+
+---
+
+## 13. 运维与常见问题
+
+### 13.1 日常操作
+
+| 操作 | 方法 |
+|---|---|
+| 启动 | 双击 `启动服务器监控.bat` 或 `python app.py` |
+| 停止 | 控制台按 `Ctrl+C`；或关闭启动窗口 |
+| 改端口 | 修改 `config.json` 的 `listen_port` |
+| 改网页口令 | `python app.py --set-password 新口令`（需开启鉴权） |
+| 查看日志 | 设置 `SERVER_MONITOR_LOG_FILE` 后查看文件 |
+| 清空历史 | 停止服务后删除 `monitor.db` 及 `-wal` / `-shm` 文件 |
+| 增加节点 | 在 `servers` 中新增一项，重启服务 |
+
+### 13.2 FAQ
+
+**页面一直显示“正在连接服务器…”**
+检查监控机能否 SSH 到目标 IP:端口；确认 `.env` 中密码正确或密钥路径有效；查看控制台/日志文件里的 `节点 xxx 转为离线` 信息。
+
+**GPU 显示 `N/A` 或没有进程信息**
+被监控机器需安装 NVIDIA 驱动并保证 `nvidia-smi` 在 PATH 中。无 GPU 的机器会显示 `N/A`，属于正常降级。
+
+**“最近 N 次采样”不再增长**
+内存历史队列上限是 `history_size`（默认 60）；到 60 后数字自然不再增加。该计数已修复为随每秒采集实时更新，到 60 前会递增。
+
+**1 秒采样，但横轴时间看起来一样**
+时间刻度已精确到秒（`HH:MM:SS`）。若仍相同，说明当前采样点不足或前端刷新周期被调到了 3s/5s。
+
+**改了口令但不生效**
+`config.json` 中 `auth.password_hash` 若非空，优先级高于 `auth.local.json`。可用 `python app.py --hash-password 新口令` 生成哈希后填入配置，或清空配置里的哈希再重启。
+
+**启动报 `[安全策略] 拒绝启动`**
+说明监听地址不是回环但鉴权未开启。按 6.2 节同时设置 `listen_host: "0.0.0.0"` 与 `auth.enabled: true`，或把监听改回 `127.0.0.1`。
+
+**启动报 `[配置错误] ...`**
+按提示修正 `config.json` 对应字段；常见原因是端口越界、阈值超出范围、节点缺 `host`。
+
+**端口被占用**
+一键启动脚本会检测到监听并提示：输入 `R` 结束旧进程并重启，直接回车退出。
+
+**“1 秒实时”是严格保证吗**
+不是硬实时。它是目标采样周期：每个节点独立调度，慢节点不会拖住其他节点；单次采集超时 15 秒，卡死 45 秒会强制断开重连。
+
+---
+
+## 14. 已知限制与路线图
+
+**尚未实现：**
+
+- 外部通知渠道：邮件、企业微信、钉钉、Windows 本地弹窗。告警目前只入库并在页面面板展示，需要打开页面才能看到；
+- 移动端适配：窄屏下顶栏按钮较挤，告警面板宽度固定 330px；
+- 完整的浏览器 E2E 测试：目前是 Node DOM stub + pytest 静态断言，没有 Playwright；
+- 官方 Docker 镜像与 Helm Chart；
+- 多进程/多实例部署下的共享状态（当前缓存与历史队列在各进程内存独立）。
+
+**明确不打算做：**
+
+- 引入外部字体或 CDN 脚本（CSP 限制且增加依赖）；
+- 把后端重构成组件库或微服务架构——对单人实验室场景收益低于风险。
+
+---
+
+## 15. 推送 GitHub 前检查清单
+
+`.gitignore` 已覆盖所有敏感与运行时文件。推送前建议确认：
+
+```bash
+# 这些文件应显示为 ignored
+git check-ignore -v server-monitor/config.json \
+                    server-monitor/.env \
+                    server-monitor/known_hosts \
+                    server-monitor/monitor.db \
+                    server-monitor/auth.local.json \
+                    .workbuddy/ \
+                    .idea/
+
+# 暂存区不应包含任何敏感文件
+git status --short
+git diff --cached --name-only
+```
+
+另外建议：
+
+1. 把 `config.example.json` 中的占位用户名、示例 IP 保留为非真实值；
+2. 若不想在公开仓库里保留个人路径，可删除 `启动服务器监控.bat` 末尾的 `D:\xuan\Apps\Anaconda\python.exe` 兜底项，它只是最后一级查找顺序；
+3. 首次提交后，GitHub 仓库页面需要手动设置默认分支与描述；
+4. 如希望别人直接一键运行，确认 `config.example.json` 已提交，仓库里**不应该**有 `config.json`。
+
+---
+
+## 16. 许可证
+
+本项目采用 **MIT License**，详见仓库根目录的 [`LICENSE`](LICENSE) 文件。
+
+---
+
+> 维护提示：所有改动请同步更新 `config.example.json`、`.gitignore` 与 `tests/`；后端或前端结构调整后运行 `python -m pytest tests -q` 与 `node tests/js_smoke.js` 再提交。

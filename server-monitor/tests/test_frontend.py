@@ -1,0 +1,183 @@
+"""前端静态资源、CSP、WSGI 选择与 Node 冒烟的集成测试"""
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE_DIR)
+
+import pytest
+import app as monitor_app
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
+    with monitor_app.app.test_client() as c:
+        yield c
+
+
+def test_static_assets_served(client):
+    css = client.get('/static/monitor.css')
+    js = client.get('/static/monitor.js')
+    assert css.status_code == 200 and js.status_code == 200
+    assert 'text/css' in css.headers['Content-Type']
+    assert len(css.data) > 10000 and len(js.data) > 30000
+
+
+def test_index_uses_external_assets(client):
+    html = client.get('/').get_data(as_text=True)
+    assert '/static/monitor.css?v=' in html
+    assert '/static/monitor.js?v=' in html
+    assert '<style>' not in html
+    assert '<script>' not in html
+    assert 'defer' in html
+    assert 'data-history' not in html
+    assert 'offline-retry' in html
+
+
+def test_csp_disallows_inline_scripts(client):
+    csp = client.get('/').headers['Content-Security-Policy']
+    assert "script-src 'self'" in csp
+    assert "script-src 'self' 'unsafe-inline'" not in csp
+
+
+def test_static_assets_are_cacheable(client):
+    cc = client.get('/static/monitor.js').headers.get('Cache-Control', '')
+    assert 'max-age' in cc
+    assert 'no-store' not in cc
+
+
+def test_history_ui_consumes_history_api():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    html = pathlib.Path(os.path.join(BASE_DIR, 'templates', 'index.html')).read_text(encoding='utf-8')
+    assert '/api/history/' in js
+    assert 'historySectionHTML(d)' in js
+    assert 'renderHistoryChart' in js
+    assert 'renderHistoryTable' in js
+    assert 'data-hist-hours' in js
+    assert 'historyBtn' not in html
+    assert 'data-history' not in html
+
+
+def test_gpu_trend_has_axes_and_series_toggle():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    css = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.css')).read_text(encoding='utf-8')
+    assert 'gpuTrendChartSVG' in js
+    assert '横轴：采样时间' in js
+    assert '利用率 (%)' in js
+    assert 'hiddenHistorySeries' in js
+    assert 'data-hist-series' in js
+    assert '.hist-legend-item.is-hidden' in css
+
+
+def test_history_chart_has_both_axes():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    assert 'yTicks = [0, 25, 50, 75, 100]' in js
+    assert '纵坐标 · 利用率 (%)' in js
+    assert '横坐标 · 采集时间' in js
+    assert 'historySectionHTML(d);' in js
+
+
+def test_server_backend_selection(monkeypatch):
+    monkeypatch.setitem(monitor_app.CONFIG, 'server', 'dev')
+    assert monitor_app.resolve_server_backend() == 'dev'
+    monkeypatch.setitem(monitor_app.CONFIG, 'server', 'auto')
+    assert monitor_app.resolve_server_backend() == 'waitress'
+
+
+def test_validate_config_rejects_unknown_server():
+    cfg = dict(monitor_app.load_config())
+    cfg['server'] = 'nginx'
+    with pytest.raises(ValueError, match='server'):
+        monitor_app.validate_config(cfg)
+
+
+def test_node_syntax_check():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js 不可用')
+    js = os.path.join(BASE_DIR, 'static', 'monitor.js')
+    result = subprocess.run([node, '--check', js], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_node_dom_smoke():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js 不可用')
+    script = os.path.join(BASE_DIR, 'tests', 'js_smoke.js')
+    result = subprocess.run([node, script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'JS smoke OK' in result.stdout
+
+
+def test_visual_polish_is_applied():
+    css = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.css')).read_text(encoding='utf-8')
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    html = pathlib.Path(os.path.join(BASE_DIR, 'templates', 'index.html')).read_text(encoding='utf-8')
+    for token in ('--r-pill', '--fw-semibold', '--on-dark-bg', '--series-cpu',
+                  '--grid-line', '--shadow-lg'):
+        assert token in css
+    assert 'border-radius:9px' not in css
+    assert 'font-weight:700' not in css
+    assert ':focus-visible' in css
+    assert 'prefers-reduced-motion' in css
+    assert 'html[data-theme="dark"]' not in css
+    assert 'html[data-density="compact"]' not in css
+    assert 'hist-tooltip' in css and 'value-flash' in css
+    assert 'data-theme-toggle' not in html and 'data-density-toggle' not in html
+    assert 'applyAppearance' not in js
+    assert 'theme-btn' not in css and 'density-btn' not in css
+    assert 'prefers-color-scheme' not in js
+    assert 'var(--series-cpu)' in js
+    assert 'bindHistoryHover' in js
+    assert 'emptyStateHTML' in js
+    assert 'setText(`gpu-gauge-pct-${idx}`, `${util}%`, true)' in js
+
+
+def test_axis_timestamps_include_seconds():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    assert "second: '2-digit'" in js
+    assert "String(d.getSeconds()).padStart(2, '0')" in js
+    assert "String(v).slice(0, 8)" in js
+    assert '`${hh}:${mm}:${ss}`' in js
+
+
+def test_gpu_sample_count_is_live_updated():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    assert 'id="gpu-spark-count-${g.index}"' in js
+    assert 'setText(`gpu-spark-count-${idx}`' in js
+    assert 'Math.max(1, gpuHist.length)' in js
+
+
+def test_fleet_overview_insights():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    css = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.css')).read_text(encoding='utf-8')
+    for key in ('function fleetAggregates(', 'function freeGpuPoolHTML(',
+                'function userOccupancyHTML(', 'function renderOverviewEvents(',
+                'fl-free-pool', 'fl-user-rank', 'fl-events-wrap',
+                'fl-vram-val', 'fl-band-val', 'fl-hot-val'):
+        assert key in js
+    assert '↑${fmtRate(s.net_tx_bps)}' in js
+    assert 'function fmtMiB(' in js
+    assert 'fmtMiB(agg.gpuMemUsed)' in js
+    assert 'fmtMiB(u.mem)' in js
+    assert 'CUDA_VISIBLE_DEVICES=' in js
+    for token in ('.metrics-grid-sub', '.fleet-insight-grid',
+                  '.fleet-user-bar', '.fleet-event-row'):
+        assert token in css
+
+
+def test_modules_are_separated():
+    import monitor_security
+    import monitor_ssh
+    import monitor_parser
+    import monitor_storage
+    assert monitor_app.hash_password is monitor_security.hash_password
+    assert monitor_app.SlidingWindowLimiter is monitor_security.SlidingWindowLimiter
+    assert monitor_app.TofuHostKeyPolicy is monitor_ssh.TofuHostKeyPolicy
+    assert monitor_app.build_collect_cmd is monitor_ssh.build_collect_cmd
+    assert monitor_app.parse_server_data is monitor_parser.parse_server_data

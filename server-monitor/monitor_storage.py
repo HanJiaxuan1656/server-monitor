@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""SQLite 历史持久化与事件记录。
+
+仅使用标准库，每次操作独立连接（天然线程安全），不引入额外依赖。
+存储不可用时全部降级为 no-op，绝不影响实时监控主链路。
+"""
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+
+logger = logging.getLogger('server_monitor.storage')
+
+_DB_PATH = ''
+_RETENTION_DAYS = 7
+_SAMPLE_INTERVAL = 10.0
+_last_written = {}
+_event_seen = {}
+_lock = threading.Lock()
+_initialized = False
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    cpu REAL,
+    mem REAL,
+    rx_bps REAL,
+    tx_bps REAL,
+    gpu_json TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON samples(server_id, ts_ms);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_ms INTEGER NOT NULL,
+    server_id TEXT NOT NULL,
+    level TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    message TEXT NOT NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_events_unread ON events(acknowledged, ts_ms DESC);
+"""
+
+
+def _connect():
+    conn = sqlite3.connect(_DB_PATH, timeout=5)
+    conn.row_factory = sqlite3.Row
+    conn.execute('PRAGMA journal_mode=WAL')
+    conn.execute('PRAGMA synchronous=NORMAL')
+    return conn
+
+
+def _execute(query, params=(), fetch=False):
+    conn = _connect()
+    try:
+        cur = conn.execute(query, params)
+        rows = [dict(r) for r in cur.fetchall()] if fetch else None
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def init_storage(cfg, base_dir):
+    """初始化数据库；失败时降级为不持久化，返回数据库路径或 None。"""
+    global _DB_PATH, _RETENTION_DAYS, _SAMPLE_INTERVAL, _initialized
+    cfg = cfg or {}
+    try:
+        _DB_PATH = os.path.abspath(os.path.expanduser(
+            str(cfg.get('storage_path') or os.path.join(base_dir, 'monitor.db'))
+        ))
+        _RETENTION_DAYS = max(1, int(cfg.get('history_retention_days', 7)))
+        _SAMPLE_INTERVAL = max(1.0, float(cfg.get('storage_interval', 10)))
+        parent = os.path.dirname(_DB_PATH)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        conn = _connect()
+        try:
+            conn.executescript(SCHEMA)
+            conn.commit()
+        finally:
+            conn.close()
+        cleanup()
+        _initialized = True
+        logger.info('历史存储已启用: %s (保留 %s 天, 每 %ss 落盘一次)',
+                    _DB_PATH, _RETENTION_DAYS, int(_SAMPLE_INTERVAL))
+        return _DB_PATH
+    except Exception as exc:
+        _initialized = False
+        logger.warning('历史存储不可用，已降级为仅内存模式: %s', exc)
+        return None
+
+
+def cleanup():
+    """删除超过保留期的采样与事件。"""
+    if not _initialized and not _DB_PATH:
+        return
+    try:
+        cutoff = int((time.time() - _RETENTION_DAYS * 86400) * 1000)
+        _execute('DELETE FROM samples WHERE ts_ms < ?', (cutoff,))
+        _execute('DELETE FROM events WHERE ts_ms < ?', (cutoff,))
+    except Exception as exc:
+        logger.warning('清理历史数据失败: %s', exc)
+
+
+def record_sample(server_id, data, now_mono=None):
+    """按 storage_interval 节流后写入一条采样；返回是否实际写入。"""
+    if not _initialized:
+        return False
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    with _lock:
+        if now_mono - _last_written.get(server_id, 0.0) < _SAMPLE_INTERVAL:
+            return False
+        _last_written[server_id] = now_mono
+    try:
+        ts_ms = int(data.get('timestamp_ms') or time.time() * 1000)
+        gpus = [
+            {
+                'index': g.get('index'),
+                'util': g.get('utilization'),
+                'temp': g.get('temperature'),
+                'mem_pct': round(g.get('memory_used', 0) / g.get('memory_total', 1) * 100, 1)
+                if g.get('memory_total') else 0.0,
+            }
+            for g in data.get('gpus', [])
+        ]
+        _execute(
+            'INSERT INTO samples (server_id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (
+                server_id, ts_ms,
+                float(data.get('cpu', {}).get('usage', 0) or 0),
+                float(data.get('memory', {}).get('percent', 0) or 0),
+                float(data.get('network', {}).get('rx_bps', 0) or 0),
+                float(data.get('network', {}).get('tx_bps', 0) or 0),
+                json.dumps(gpus, ensure_ascii=False),
+            ),
+        )
+        return True
+    except Exception as exc:
+        logger.warning('写入节点 %s 采样失败: %s', server_id, exc)
+        return False
+
+
+def add_event(server_id, level, kind, message, dedup_seconds=300):
+    """记录事件；同一节点同类事件在去重窗口内只记一条。"""
+    if not _initialized:
+        return False
+    key = (server_id, kind)
+    now = time.monotonic()
+    with _lock:
+        if now - _event_seen.get(key, -1e9) < dedup_seconds:
+            return False
+        _event_seen[key] = now
+    try:
+        _execute(
+            'INSERT INTO events (ts_ms, server_id, level, kind, message, acknowledged) '
+            'VALUES (?, ?, ?, ?, ?, 0)',
+            (int(time.time() * 1000), server_id, level, kind, message),
+        )
+        logger.info('事件 [%s] %s: %s', level, server_id, message)
+        return True
+    except Exception as exc:
+        logger.warning('写入事件失败: %s', exc)
+        return False
+
+
+def get_history(server_id, hours=24, limit=2000):
+    """返回指定节点近 N 小时的采样，按时间升序。"""
+    if not _initialized:
+        return []
+    try:
+        since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
+        rows = _execute(
+            'SELECT ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json FROM samples '
+            'WHERE server_id = ? AND ts_ms >= ? ORDER BY ts_ms DESC LIMIT ?',
+            (server_id, since, int(limit)),
+            fetch=True,
+        )
+        for row in rows:
+            try:
+                row['gpus'] = json.loads(row.pop('gpu_json') or '[]')
+            except Exception:
+                row['gpus'] = []
+        return list(reversed(rows))
+    except Exception as exc:
+        logger.warning('读取历史失败: %s', exc)
+        return []
+
+
+def get_events(limit=30, unread_only=False):
+    """返回 (事件列表, 未读数量)。"""
+    if not _initialized:
+        return [], 0
+    try:
+        where = 'WHERE acknowledged = 0' if unread_only else ''
+        rows = _execute(
+            'SELECT id, ts_ms, server_id, level, kind, message, acknowledged '
+            'FROM events ' + where + ' ORDER BY ts_ms DESC LIMIT ?',
+            (int(limit),),
+            fetch=True,
+        )
+        count = _execute(
+            'SELECT COUNT(*) AS n FROM events WHERE acknowledged = 0', (), fetch=True
+        )[0]['n']
+        return rows, count
+    except Exception as exc:
+        logger.warning('读取事件失败: %s', exc)
+        return [], 0
+
+
+def ack_events():
+    if not _initialized:
+        return 0
+    try:
+        conn = _connect()
+        try:
+            cur = conn.execute('UPDATE events SET acknowledged = 1 WHERE acknowledged = 0')
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning('确认事件失败: %s', exc)
+        return 0
+
+
+def stats():
+    if not _initialized:
+        return {'enabled': False}
+    try:
+        s = _execute('SELECT COUNT(*) AS n FROM samples', (), fetch=True)[0]['n']
+        e = _execute('SELECT COUNT(*) AS n FROM events', (), fetch=True)[0]['n']
+        return {'enabled': True, 'path': _DB_PATH, 'samples': s, 'events': e,
+                'retention_days': _RETENTION_DAYS}
+    except Exception:
+        return {'enabled': False}

@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""无状态解析层：把远端采集输出转换为结构化指标。
+
+本模块不依赖 Flask、SSH 或任何运行时全局状态，可独立单元测试。
+"""
+from datetime import datetime
+import re
+import time
+
+MONTH_MAP = {
+    'Jan': '01', 'Feb': '02', 'Mar': '03', 'Apr': '04',
+    'May': '05', 'Jun': '06', 'Jul': '07', 'Aug': '08',
+    'Sep': '09', 'Oct': '10', 'Nov': '11', 'Dec': '12',
+}
+
+IGNORED_NET_PREFIXES = ('lo', 'docker', 'veth', 'br-', 'virbr', 'tun', 'tap')
+NA_STRINGS = {'', 'none', 'n/a', '[n/a]', '[not supported]', 'not supported', 'err!'}
+
+GPU_FREE_UTIL_THRESHOLD = 10
+GPU_FREE_MEM_RATIO = 0.05
+
+
+def set_gpu_free_thresholds(util_threshold=10, mem_ratio=0.05):
+    """由主程序在启动时注入可配置的 GPU 空闲判定阈值。"""
+    global GPU_FREE_UTIL_THRESHOLD, GPU_FREE_MEM_RATIO
+    GPU_FREE_UTIL_THRESHOLD = util_threshold
+    GPU_FREE_MEM_RATIO = mem_ratio
+
+
+# ============ 通用解析辅助函数 ============
+def parse_sections(output, nonce=None):
+    """按分隔符切分采集输出；nonce 模式下忽略远端输出里的伪造标记。"""
+    prefix = '##S:' + (nonce + ':' if nonce else '')
+    sections = {}
+    current = None
+    lines = []
+    for line in output.splitlines():
+        if line.startswith(prefix) and line.endswith('##'):
+            if current:
+                sections[current] = lines
+            current = line[len(prefix):-2]
+            lines = []
+        elif current:
+            lines.append(line)
+    if current:
+        sections[current] = lines
+    return sections
+
+
+def safe_int(val, default=0):
+    try:
+        return int(str(val).strip())
+    except Exception:
+        return default
+
+
+def safe_float(val, default=0.0):
+    try:
+        return float(str(val).strip())
+    except Exception:
+        return default
+
+
+def parse_optional_int(val):
+    """解析可能为 [Not Supported] / N/A 的整型读数，不支持时返回 None。"""
+    text = str(val).strip()
+    if text.lower() in NA_STRINGS:
+        return None
+    try:
+        return int(float(text))
+    except Exception:
+        return None
+
+
+def parse_optional_float(val):
+    """解析可能为 [Not Supported] / N/A 的浮点读数，不支持时返回 None。"""
+    text = str(val).strip()
+    if text.lower() in NA_STRINGS:
+        return None
+    try:
+        return float(text)
+    except Exception:
+        return None
+
+
+def _first(section_lines, default=''):
+    return section_lines[0] if section_lines else default
+
+
+def parse_cpu_stat_line(line):
+    """解析 /proc/stat 的第一行 cpu 累计 jiffies，返回 (total, idle_all)。"""
+    parts = line.strip().split()
+    if len(parts) < 5 or parts[0] != 'cpu':
+        return None
+    nums = [safe_int(x, -1) for x in parts[1:]]
+    if any(n < 0 for n in nums[:4]):
+        return None
+    idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+    # Linux /proc/stat 列顺序: user nice system idle iowait irq softirq steal [guest guest_nice]
+    # guest/guest_nice 已包含在 user/nice 中，计算 total 时只累加前 8 项
+    total = sum(nums[:8])
+    return total, idle
+
+
+def calc_cpu_usage(prev_stat, curr_stat):
+    """根据两次 /proc/stat 快照计算区间瞬时 CPU 使用率百分比。"""
+    if not curr_stat:
+        return 0.0
+    if prev_stat:
+        delta_total = curr_stat[0] - prev_stat[0]
+        delta_idle = curr_stat[1] - prev_stat[1]
+        if delta_total > 0:
+            busy = max(0, delta_total - delta_idle)
+            return round(min(100.0, busy / delta_total * 100.0), 1)
+    # 没有任何前置快照时退回累计占比
+    total, idle = curr_stat
+    if total > 0:
+        return round(min(100.0, max(0, total - idle) / total * 100.0), 1)
+    return 0.0
+
+
+def parse_meminfo(lines):
+    """解析 /proc/meminfo 键值，返回 (memory_dict, swap_dict)，单位字节。"""
+    kv = {}
+    for line in lines:
+        if ':' not in line:
+            continue
+        key, rest = line.split(':', 1)
+        nums = re.findall(r'\d+', rest)
+        if nums:
+            kv[key.strip()] = int(nums[0]) * 1024
+
+    mem_total = kv.get('MemTotal', 0)
+    mem_free = kv.get('MemFree', 0)
+    if 'MemAvailable' in kv:
+        mem_avail = kv['MemAvailable']
+    else:
+        mem_avail = min(
+            mem_total,
+            mem_free + kv.get('Buffers', 0) + kv.get('Cached', 0) + kv.get('SReclaimable', 0),
+        )
+    mem_used = max(0, mem_total - mem_avail) if mem_total else 0
+    mem_pct = round(mem_used / mem_total * 100, 1) if mem_total else 0.0
+
+    swap_total = kv.get('SwapTotal', 0)
+    swap_free = kv.get('SwapFree', 0)
+    swap_used = max(0, swap_total - swap_free) if swap_total else 0
+    swap_pct = round(swap_used / swap_total * 100, 1) if swap_total else 0.0
+
+    return (
+        {
+            'total': mem_total,
+            'used': mem_used,
+            'free': mem_free,
+            'available': mem_avail,
+            'percent': mem_pct,
+        },
+        {
+            'total': swap_total,
+            'used': swap_used,
+            'free': swap_free,
+            'percent': swap_pct,
+        },
+    )
+
+
+def parse_net_dev(lines):
+    """解析 /proc/net/dev，汇总物理/主网卡收发累计字节 (rx_bytes, tx_bytes)。"""
+    primary_rx, primary_tx = 0, 0
+    fallback_rx, fallback_tx = 0, 0
+    has_primary = False
+
+    for line in lines:
+        if ':' not in line:
+            continue
+        iface, rest = line.split(':', 1)
+        iface = iface.strip()
+        if not iface or iface == 'lo':
+            continue
+        fields = rest.split()
+        if len(fields) < 9:
+            continue
+        rx = safe_int(fields[0], -1)
+        tx = safe_int(fields[8], -1)
+        if rx < 0 or tx < 0:
+            continue
+
+        fallback_rx += rx
+        fallback_tx += tx
+        if not iface.startswith(IGNORED_NET_PREFIXES):
+            primary_rx += rx
+            primary_tx += tx
+            has_primary = True
+
+    if has_primary:
+        return primary_rx, primary_tx
+    return fallback_rx, fallback_tx
+
+
+def parse_who_login_map(lines):
+    """将 `LC_ALL=C who` 解析为 {(user, tty): 'MM-DD HH:MM'} 与 {tty: 'MM-DD HH:MM'}。"""
+    by_user_tty = {}
+    by_tty = {}
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        user, tty, rest = parts[0], parts[1], parts[2]
+        login_str = None
+        m = re.search(r'\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}:\d{2})\b', rest)
+        if m:
+            login_str = f"{MONTH_MAP[m.group(1)]}-{int(m.group(2)):02d} {m.group(3)}"
+        else:
+            m_iso = re.search(r'\b(?:\d{4}-)?(\d{2}-\d{2})\s+(\d{2}:\d{2})\b', rest)
+            if m_iso:
+                login_str = f"{m_iso.group(1)} {m_iso.group(2)}"
+        if login_str:
+            by_user_tty[(user, tty)] = login_str
+            by_tty[tty] = login_str
+    return by_user_tty, by_tty
+
+
+def parse_users(w_lines, who_lines):
+    """分别解析 w -h 与回退 who，避免回退时把登录时间错放到 idle/what。"""
+    by_user_tty, by_tty = parse_who_login_map(who_lines)
+    users = []
+
+    w_valid = [ln.strip() for ln in w_lines if ln.strip()]
+    if w_valid:
+        for line in w_valid:
+            parts = line.split(None, 7)
+            if len(parts) >= 8:
+                user, tty, frm, login_col, idle, what = (
+                    parts[0], parts[1], parts[2], parts[3], parts[4], parts[7]
+                )
+                exact_login = by_user_tty.get((user, tty)) or by_tty.get(tty) or login_col
+                users.append({
+                    'name': user, 'tty': tty, 'from': frm,
+                    'login': exact_login, 'idle': idle, 'what': what,
+                })
+            elif len(parts) == 7:
+                # FROM 存在但 WHAT 为空（USER TTY FROM LOGIN@ IDLE JCPU PCPU）
+                user, tty, frm, login_col, idle = (
+                    parts[0], parts[1], parts[2], parts[3], parts[4]
+                )
+                exact_login = by_user_tty.get((user, tty)) or by_tty.get(tty) or login_col
+                users.append({
+                    'name': user, 'tty': tty, 'from': frm,
+                    'login': exact_login, 'idle': idle, 'what': '-',
+                })
+            elif len(parts) >= 5:
+                user, tty, frm, login_col, idle = (
+                    parts[0], parts[1], parts[2], parts[3], parts[4]
+                )
+                exact_login = by_user_tty.get((user, tty)) or by_tty.get(tty) or login_col
+                users.append({
+                    'name': user, 'tty': tty, 'from': frm,
+                    'login': exact_login, 'idle': idle, 'what': '-',
+                })
+        return users
+
+    for line in who_lines:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 4)
+        if len(parts) < 2:
+            continue
+        user, tty = parts[0], parts[1]
+        exact_login = by_user_tty.get((user, tty)) or by_tty.get(tty) or ''
+        frm = ''
+        m_from = re.search(r'\(([^)]+)\)\s*$', line)
+        if m_from:
+            frm = m_from.group(1)
+        users.append({
+            'name': user, 'tty': tty, 'from': frm or '-',
+            'login': exact_login, 'idle': '-', 'what': '-',
+        })
+    return users
+
+
+def _should_skip_mount(mount):
+    return (
+        mount == '/snap' or mount.startswith('/snap/')
+        or mount == '/boot' or mount.startswith('/boot/')
+        or '/docker/overlay' in mount
+    )
+
+
+def parse_server_data(output, server_id, server_meta=None, static_info=None, prev_sample=None, now_mono=None, nonce=None):
+    """将远端采集输出解析为结构化指标，返回 (data, new_static_info, new_sample)。"""
+    sec = parse_sections(output, nonce=nonce)
+    if 'end' not in sec or ('meminfo' not in sec and 'cpu_stat' not in sec):
+        raise ValueError('远端采集输出不完整或被截断')
+    srv = server_meta or {'name': server_id, 'host': ''}
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    prev_sample = prev_sample or {}
+    static_info = dict(static_info) if static_info else {}
+
+    # 静态硬件信息（本次含静态段落则刷新，否则复用缓存）
+    if 'hostname' in sec:
+        static_info['hostname'] = _first(sec.get('hostname', []), '').strip()
+    if 'os' in sec:
+        static_info['os'] = _first(sec.get('os', []), '').strip()
+    if 'kernel' in sec:
+        static_info['kernel'] = _first(sec.get('kernel', []), '').strip()
+    if 'cpu_model' in sec:
+        static_info['cpu_model'] = _first(sec.get('cpu_model', []), '').strip()
+    if 'cpu_cores' in sec:
+        static_info['cpu_cores'] = safe_int(_first(sec.get('cpu_cores', []), '0'))
+
+    data = {
+        'status': 'online',
+        'server_id': server_id,
+        'name': srv.get('name', server_id),
+        'host': srv.get('host', ''),
+        'timestamp': datetime.now().strftime('%H:%M:%S'),
+        'timestamp_ms': int(time.time() * 1000),
+        'hostname': static_info.get('hostname', ''),
+        'uptime': _first(sec.get('uptime', []), '').strip(),
+        'os': static_info.get('os', ''),
+        'kernel': static_info.get('kernel', ''),
+    }
+
+    # CPU（优先对比首帧 cpu_stat_prev，否则对比上次轮询快照）
+    inline_prev = parse_cpu_stat_line(_first(sec.get('cpu_stat_prev', []), ''))
+    curr_cpu_stat = parse_cpu_stat_line(_first(sec.get('cpu_stat', []), ''))
+    baseline_cpu_stat = inline_prev or prev_sample.get('cpu_stat')
+    cpu_usage = calc_cpu_usage(baseline_cpu_stat, curr_cpu_stat)
+
+    loadavg_line = _first(sec.get('loadavg', []), '').strip()
+    la = loadavg_line.split()[:3]
+    load_avg = [safe_float(x) for x in la] if len(la) >= 3 else [0.0, 0.0, 0.0]
+
+    data['cpu'] = {
+        'model': static_info.get('cpu_model', ''),
+        'cores': static_info.get('cpu_cores', 0),
+        'usage': cpu_usage,
+        'load_avg': load_avg,
+    }
+
+    # 内存 & Swap（来自 /proc/meminfo）
+    mem_dict, swap_dict = parse_meminfo(sec.get('meminfo', []))
+    data['memory'] = mem_dict
+    data['swap'] = swap_dict
+
+    # 磁盘（过滤系统/snap/docker 挂载并按物理设备与容量去重，保留主挂载点）
+    disk_by_dev = {}
+    for line in sec.get('disk', []):
+        parts = line.split(None, 5)
+        if len(parts) >= 6:
+            try:
+                mount = parts[5].strip()
+                if _should_skip_mount(mount):
+                    continue
+                dk = {
+                    'device': parts[0],
+                    'total': int(parts[1]),
+                    'used': int(parts[2]),
+                    'free': int(parts[3]),
+                    'percent': int(parts[4].rstrip('%')),
+                    'mount': mount,
+                }
+                dedup_key = (dk['device'], dk['total'])
+                prev_dk = disk_by_dev.get(dedup_key)
+                if prev_dk is None or len(dk['mount']) < len(prev_dk['mount']):
+                    disk_by_dev[dedup_key] = dk
+            except Exception:
+                pass
+    data['disks'] = list(disk_by_dev.values())
+
+    # 网络 I/O 实时速率
+    rx_total, tx_total = parse_net_dev(sec.get('net_dev', []))
+    rx_bps, tx_bps = 0.0, 0.0
+    prev_net = prev_sample.get('net')
+    if prev_net:
+        prev_ts, prev_rx, prev_tx = prev_net
+        dt = now_mono - prev_ts
+        if dt > 0.05 and rx_total >= prev_rx and tx_total >= prev_tx:
+            rx_bps = round((rx_total - prev_rx) / dt, 1)
+            tx_bps = round((tx_total - prev_tx) / dt, 1)
+    data['network'] = {
+        'rx_bps': rx_bps,
+        'tx_bps': tx_bps,
+        'rx_total': rx_total,
+        'tx_total': tx_total,
+    }
+
+    # GPU 信息（index 与 gpu_bus_id 合并采集，非数值字段保留为 None）
+    bus_map = {}
+    data['gpus'] = []
+    for line in sec.get('gpu_info', []):
+        if line.strip().upper() == 'NONE':
+            break
+        p = [x.strip() for x in line.split(',')]
+        if len(p) >= 10:
+            idx = safe_int(p[0], -1)
+            if idx < 0:
+                continue
+            bus_id = p[1]
+            bus_map[bus_id] = idx
+            data['gpus'].append({
+                'index': idx,
+                'name': p[2],
+                'temperature': parse_optional_int(p[3]),
+                'fan_speed': parse_optional_int(p[4]),
+                'power_draw': parse_optional_float(p[5]),
+                'power_limit': parse_optional_float(p[6]),
+                'memory_used': safe_int(p[7]),
+                'memory_total': safe_int(p[8]),
+                'utilization': max(0, min(100, safe_int(p[9]))),
+                'processes': [],
+            })
+
+    # GPU 进程详情（格式: pid|user|pcpu|pmem|cwd|args，将 args 置尾防止命令含 | 截断）
+    proc_details = {}
+    for line in sec.get('proc_details', []):
+        parts = line.split('|', 5)
+        if len(parts) >= 6:
+            pid = parts[0].strip()
+            proc_details[pid] = {
+                'user': parts[1].strip(),
+                'cpu_percent': safe_float(parts[2]),
+                'mem_percent': safe_float(parts[3]),
+                'cwd': parts[4].strip(),
+                'command': parts[5].strip(),
+            }
+
+    gpu_by_idx = {g['index']: g for g in data['gpus']}
+    gpu_proc_seen = {}
+    for line in sec.get('gpu_procs', []):
+        if line.strip().upper() == 'NONE':
+            break
+        p = [x.strip() for x in line.split(',')]
+        if len(p) >= 3:
+            pid, bus_id, gpu_mem = p[0], p[1], safe_int(p[2])
+            proc_type = p[3].lower() if len(p) >= 4 and p[3] else 'compute'
+            gpu_idx = bus_map.get(bus_id, -1)
+            if gpu_idx not in gpu_by_idx:
+                continue
+            pid_int = safe_int(pid)
+            key = (gpu_idx, pid_int)
+            if key in gpu_proc_seen:
+                existing = gpu_proc_seen[key]
+                existing['gpu_memory'] = max(existing['gpu_memory'], gpu_mem)
+                if proc_type not in existing['type']:
+                    existing['type'] = f"{existing['type']}+{proc_type}"
+                continue
+            info = proc_details.get(pid, {})
+            proc = {
+                'pid': pid_int,
+                'gpu_memory': gpu_mem,
+                'type': proc_type,
+                'user': info.get('user', 'unknown'),
+                'command': info.get('command', 'unknown'),
+                'cpu_percent': info.get('cpu_percent', 0.0),
+                'mem_percent': info.get('mem_percent', 0.0),
+                'cwd': info.get('cwd', ''),
+            }
+            gpu_proc_seen[key] = proc
+            gpu_by_idx[gpu_idx]['processes'].append(proc)
+
+    for g in data['gpus']:
+        g['free'] = is_gpu_free(g)
+
+    # 在线用户
+    data['users'] = parse_users(sec.get('w', []), sec.get('who', []))
+
+    new_sample = {
+        'cpu_stat': curr_cpu_stat or prev_sample.get('cpu_stat'),
+        'net': (now_mono, rx_total, tx_total),
+    }
+    return data, static_info, new_sample
+
+
+def is_gpu_free(gpu):
+    """判定单张 GPU 是否处于空闲可分配状态。"""
+    if gpu.get('processes'):
+        return False
+    if (gpu.get('utilization') or 0) > GPU_FREE_UTIL_THRESHOLD:
+        return False
+    mem_total = gpu.get('memory_total') or 0
+    mem_used = gpu.get('memory_used') or 0
+    if mem_total > 0 and (mem_used / mem_total) >= GPU_FREE_MEM_RATIO:
+        return False
+    return True
