@@ -100,7 +100,7 @@
 - 节点离线 / 恢复；
 - GPU 温度超过 `gpu_temp_threshold`（默认 80°C）；
 - 磁盘使用率达到 `disk_warn_percent`（默认 90%）；
-- 同一节点同一类事件 5 分钟内去重，避免刷屏；
+- 同一节点同一类事件默认 5 分钟内去重；磁盘挂载点告警单独按 `disk_warn_dedup_hours`（默认 24 小时）去重，并抑制控制台重复日志，前端最多每天新增一条；
 - 顶栏“告警”按钮显示未读数，面板内可查看时间线并“全部已读”。
 
 ### 2.6 安全与可靠性
@@ -463,6 +463,7 @@ sudo journalctl -u server-monitor -f
 | `gpu_free_mem_ratio` | number | `0.05` | GPU 判定为空闲的显存占用比例上限（0..1） |
 | `gpu_temp_threshold` | number | `80` | GPU 高温告警阈值（°C），范围 1..120 |
 | `disk_warn_percent` | number | `90` | 磁盘使用率告警阈值（%），范围 1..100 |
+| `disk_warn_dedup_hours` | int | `24` | 磁盘告警去重窗口（小时），范围 1..720；同时抑制控制台重复日志 |
 | `ssh_host_key_policy` | string | `tofu` | `tofu` / `auto` / `strict`，见 8 节 |
 | `ssh.username` | string | `""` | SSH 用户名 |
 | `ssh.password` | string | `""` | 建议留空，改用 `.env` 或 SSH 密钥 |
@@ -648,7 +649,7 @@ Cache-Control: no-store
 
 - 实时采集每秒一次，但默认每 10 秒落盘一条（`storage_interval`），避免数据库写入过于频繁；
 - 超过 `history_retention_days` 的数据在启动时清理；
-- 事件按“节点 + 类型”5 分钟去重；
+- 事件按“节点 + 类型”去重：默认 5 分钟；磁盘挂载点告警按 `disk_warn_dedup_hours`（默认 24 小时）去重且跨重启有效，并抑制控制台重复日志；
 - 数据库不可用时自动降级为仅内存模式，页面仍可正常实时刷新；
 - 删除 `monitor.db` 不会影响程序运行，下次启动自动重建，但历史数据会丢失。
 

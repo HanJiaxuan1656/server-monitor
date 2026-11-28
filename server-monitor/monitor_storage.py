@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_events_unread ON events(acknowledged, ts_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_events_server_kind_ts ON events(server_id, kind, ts_ms DESC);
 """
 
 
@@ -147,8 +148,13 @@ def record_sample(server_id, data, now_mono=None):
         return False
 
 
-def add_event(server_id, level, kind, message, dedup_seconds=300):
-    """记录事件；同一节点同类事件在去重窗口内只记一条。"""
+def add_event(server_id, level, kind, message, dedup_seconds=300,
+              persistent=False, log=True):
+    """记录事件；同一节点同类事件在去重窗口内只记一条。
+
+    persistent=True 时额外查询数据库，保证重启后长窗口去重仍然有效。
+    log=False 用于抑制高噪音事件的控制台输出，事件仍会写入数据库供前端展示。
+    """
     if not _initialized:
         return False
     key = (server_id, kind)
@@ -156,6 +162,17 @@ def add_event(server_id, level, kind, message, dedup_seconds=300):
     with _lock:
         if now - _event_seen.get(key, -1e9) < dedup_seconds:
             return False
+        if persistent:
+            cutoff = int((time.time() - dedup_seconds) * 1000)
+            recent = _execute(
+                'SELECT ts_ms FROM events '
+                'WHERE server_id = ? AND kind = ? AND ts_ms >= ? '
+                'ORDER BY ts_ms DESC LIMIT 1',
+                (server_id, kind, cutoff), fetch=True,
+            )
+            if recent:
+                _event_seen[key] = now
+                return False
         _event_seen[key] = now
     try:
         _execute(
@@ -163,7 +180,8 @@ def add_event(server_id, level, kind, message, dedup_seconds=300):
             'VALUES (?, ?, ?, ?, ?, 0)',
             (int(time.time() * 1000), server_id, level, kind, message),
         )
-        logger.info('事件 [%s] %s: %s', level, server_id, message)
+        if log:
+            logger.info('事件 [%s] %s: %s', level, server_id, message)
         return True
     except Exception as exc:
         logger.warning('写入事件失败: %s', exc)

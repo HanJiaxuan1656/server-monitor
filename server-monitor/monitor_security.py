@@ -139,6 +139,7 @@ def validate_config(cfg, auth_enabled, log=None):
         ('gpu_free_util_threshold', 10, 0, 100),
         ('gpu_temp_threshold', 80, 1, 120),
         ('disk_warn_percent', 90, 1, 100),
+        ('disk_warn_dedup_hours', 24, 1, 720),
     ):
         value = _cfg_float(cfg.get(key, default), float(default))
         if not minimum <= value <= maximum:

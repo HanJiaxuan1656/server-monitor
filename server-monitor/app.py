@@ -58,6 +58,7 @@ DEFAULT_CONFIG = {
     'gpu_free_mem_ratio': 0.05,
     'gpu_temp_threshold': 80,
     'disk_warn_percent': 90,
+    'disk_warn_dedup_hours': 24,
     'ssh_host_key_policy': 'tofu',
     'ssh': {
         'username': '',
@@ -497,11 +498,15 @@ def evaluate_health_events(server_id, data):
                 server_id, 'warning', 'gpu_temp_%s' % gpu.get('index'),
                 '%s GPU%s 温度 %s°C 超过 %s°C' % (name, gpu.get('index'), temp, temp_limit),
             )
+    dedup_hours = max(1, _cfg_int(CONFIG.get('disk_warn_dedup_hours', 24), 24))
     for disk in data.get('disks', []):
         if (disk.get('percent') or 0) >= disk_limit:
             storage.add_event(
                 server_id, 'warning', 'disk_%s' % disk.get('mount'),
                 '%s 挂载点 %s 已用 %s%%' % (name, disk.get('mount'), disk.get('percent')),
+                dedup_seconds=dedup_hours * 3600,
+                persistent=True,
+                log=False,
             )
 
 

@@ -78,6 +78,33 @@ def test_event_dedup_and_ack(fresh_storage):
     assert storage.get_events(unread_only=True)[0] == []
 
 
+def test_persistent_dedup_survives_memory_reset(fresh_storage):
+    kwargs = {'dedup_seconds': 86400, 'persistent': True}
+    assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is True
+    storage._event_seen.clear()
+    assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is False
+    rows, _ = storage.get_events()
+    assert len(rows) == 1
+
+
+def test_disk_warning_uses_daily_persistent_dedup(monkeypatch):
+    seen = {}
+
+    def fake_add_event(*args, **kwargs):
+        seen['args'] = args
+        seen['kwargs'] = kwargs
+        return True
+
+    monkeypatch.setattr(monitor_app.storage, 'add_event', fake_add_event)
+    monkeypatch.setitem(monitor_app.CONFIG, 'disk_warn_dedup_hours', 24)
+    monitor_app.evaluate_health_events(
+        'n1', {'name': 'n1', 'gpus': [], 'disks': [{'mount': '/', 'percent': 95}]}
+    )
+    assert seen['kwargs']['dedup_seconds'] == 86400
+    assert seen['kwargs']['persistent'] is True
+    assert seen['kwargs']['log'] is False
+
+
 def test_health_events_triggered_by_thresholds(fresh_storage, monkeypatch):
     monkeypatch.setitem(monitor_app.CONFIG, 'gpu_temp_threshold', 80)
     monkeypatch.setitem(monitor_app.CONFIG, 'disk_warn_percent', 90)
