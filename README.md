@@ -576,7 +576,7 @@ Cache-Control: no-store
 | `GET` | `/api/servers` | 全部节点摘要，供总览与 Tab 徽标使用 |
 | `GET` | `/api/server/<id>` | 单节点完整数据 + 内存历史 |
 | `POST` | `/api/server/<id>/refresh` | 立即探测该节点（有限流） |
-| `GET` | `/api/history/<id>?hours=24` | SQLite 历史点，`hours` 范围 0.1～720 |
+| `GET` | `/api/history/<id>?hours=24&limit=8760` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 70000） |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数 |
 | `POST` | `/api/events/ack` | 全部标记已读 |
 

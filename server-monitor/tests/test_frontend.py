@@ -54,6 +54,8 @@ def test_history_ui_consumes_history_api():
     js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
     html = pathlib.Path(os.path.join(BASE_DIR, 'templates', 'index.html')).read_text(encoding='utf-8')
     assert '/api/history/' in js
+    assert 'limit=2000' not in js
+    assert "'?hours=' + historyHours" in js
     assert 'historySectionHTML(d)' in js
     assert 'renderHistoryChart' in js
     assert 'renderHistoryTable' in js

@@ -804,14 +804,25 @@ def api_server_refresh(server_id):
     return jsonify(payload)
 
 
+def _history_point_limit(hours):
+    """按查询时长与落盘间隔估算需要的点数，避免 2000 点截断长时间窗口。"""
+    interval = max(1.0, safe_float(CONFIG.get('storage_interval', 10), 10))
+    needed = int(hours * 3600 / interval) + 120
+    return max(2000, min(70000, needed))
+
+
 @app.route('/api/history/<server_id>')
 def api_history(server_id):
     if server_id not in SERVERS:
         return jsonify({'error': 'Unknown server'}), 404
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
+    limit = max(1, min(70000, safe_int(request.args.get('limit'), _history_point_limit(hours))))
+    points = storage.get_history(server_id, hours=hours, limit=limit)
     return jsonify({
         'server_id': server_id,
-        'points': storage.get_history(server_id, hours=hours),
+        'hours': hours,
+        'limit': limit,
+        'points': points,
     })
 
 

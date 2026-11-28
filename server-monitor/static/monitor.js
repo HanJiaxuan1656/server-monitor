@@ -1951,7 +1951,7 @@ async function loadHistory(force) {
   lastHistoryKey = key;
   lastHistoryAt = Date.now();
   try {
-    const res = await apiFetch('/api/history/' + encodeURIComponent(current) + '?hours=' + historyHours + '&limit=2000');
+    const res = await apiFetch('/api/history/' + encodeURIComponent(current) + '?hours=' + historyHours);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const payload = await res.json();
     renderHistorySection(payload.points || []);
