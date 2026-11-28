@@ -69,7 +69,7 @@ const required = [
   'renderTabs', 'renderDashboard', 'renderFleetOverview', 'refreshEvents',
   'renderEvents', 'toggleAlertPanel', 'ackAllEvents', 'buildSparkPoints',
   'esc', 'fmtRate', 'fmtMiB', 'historySectionHTML', 'historyRowValues',
-  'downsamplePoints', 'formatAxisTime', 'renderHistoryChart',
+  'downsamplePoints', 'formatAxisTime', 'formatAxisDateTime', 'renderHistoryChart',
   'renderHistoryTable', 'renderHistorySection', 'historyLegendHTML',
   'loadHistory', 'gpuTrendChartSVG', 'trendTickLabel', 'refreshHistoryChart',
   'emptyStateHTML', 'bindHistoryHover', 'fmtEventClock', 'fleetAggregates',
@@ -192,6 +192,10 @@ if (sandbox.trendTickLabel('16:09:30') !== '16:09:30') {
 }
 if (!secondsPattern.test(sandbox.formatAxisTime(now))) {
   console.error('history axis label lacks seconds');
+  process.exit(1);
+}
+if (!/^\d{2}\/\d{2} \d{2}:\d{2}$/.test(sandbox.formatAxisDateTime(now))) {
+  console.error('long-range axis label lacks month/day hour/minute');
   process.exit(1);
 }
 if (!secondsPattern.test(sandbox.fmtHistoryTime(now))) {

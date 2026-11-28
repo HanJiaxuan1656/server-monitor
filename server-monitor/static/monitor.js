@@ -133,10 +133,11 @@ let consecutiveErrors = 0;
 // 局部刷新签名与用户展开状态保留
 let lastViewSig = '';
 let lastTabsKeys = '';
-let lastGpuUsersSig = '';
 let lastUsersStructSig = '';
 let lastProcSigs = {};
 const expandedCmdKeys = new Set();
+// 次要区块默认折叠；key 存在于集合中表示折叠。跨节点切换保持。
+const collapsedDetailGroups = new Set(['sys-disk', 'users', 'gpu-usage']);
 
 const ICONS = {
   cpu: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>`,
@@ -175,23 +176,19 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 function initDelegates() {
-  // 涟漪效果
-  document.addEventListener('pointerdown', e => {
-    const btn = e.target.closest('.ripple-btn');
-    if (!btn || btn.disabled) return;
-    const rect = btn.getBoundingClientRect();
-    const size = Math.max(rect.width, rect.height);
-    const wave = document.createElement('span');
-    wave.className = 'ripple-wave';
-    wave.style.width = wave.style.height = size + 'px';
-    wave.style.left = (e.clientX - rect.left - size / 2) + 'px';
-    wave.style.top = (e.clientY - rect.top - size / 2) + 'px';
-    btn.appendChild(wave);
-    setTimeout(() => wave.remove(), 600);
-  });
-
   // 统一点击委托（安全处理复制、命令行展开与节点切换）
   document.addEventListener('click', e => {
+    const detailToggle = e.target.closest('[data-detail-toggle]');
+    if (detailToggle) {
+      e.preventDefault();
+      const key = detailToggle.dataset.detailToggle;
+      const group = document.querySelector(`[data-detail-group="${CSS.escape(key)}"]`);
+      const willOpen = !group || !group.open;
+      if (group) group.open = willOpen;
+      if (willOpen) collapsedDetailGroups.delete(key);
+      else collapsedDetailGroups.add(key);
+      return;
+    }
     if (eventsOpen && !e.target.closest('.alert-wrap')) toggleAlertPanel(false);
     if (e.target.closest('#alertAckBtn')) {
       ackAllEvents();
@@ -980,19 +977,17 @@ function renderDashboard(d) {
 
   if (lastViewSig !== viewSig) {
     lastViewSig = viewSig;
-    lastGpuUsersSig = '';
     lastUsersStructSig = '';
     lastProcSigs = {};
+    const historyBlock = historySectionHTML(d);
+    const gpuUsageBlock = historyBlock + gpuUsageSectionHTML(d);
     el.innerHTML =
       serverInfoHTML(d) +
       overviewHTML(d) +
       gpuSectionHTML(d) +
-      `<div id="gpu-users-wrap">${gpuUsersHTML(d, true)}</div>` +
-      gpuUsageSectionHTML(d) +
-      sysAndDiskHTML(d, disks) +
-      `<div id="users-wrap">${usersHTML(d, true)}</div>` +
-      historySectionHTML(d);
-    lastGpuUsersSig = computeGpuUsersSig(d);
+      detailGroupHTML('gpu-usage', 'GPU 历史趋势与明细', '', gpuUsageBlock) +
+      detailGroupHTML('users', '在线用户', `${(d.users || []).length} 会话`, `<div id="users-wrap">${usersHTML(d, true)}</div>`) +
+      detailGroupHTML('sys-disk', '系统资源与磁盘', `${disks.length} 分区`, sysAndDiskHTML(d, disks));
     lastUsersStructSig = computeUsersStructSig(d);
     (d.gpus || []).forEach(g => { lastProcSigs[g.index] = computeProcsSig(g.processes); });
     loadHistory();
@@ -1000,6 +995,21 @@ function renderDashboard(d) {
   } else {
     patchDashboard(d, disks);
   }
+}
+
+function detailGroupHTML(key, title, count, inner) {
+  const open = !collapsedDetailGroups.has(key);
+  return `<details class="detail-group" data-detail-group="${esc(key)}"${open ? ' open' : ''}>
+    <summary class="detail-summary" data-detail-toggle="${esc(key)}">
+      <span class="detail-summary-title">${title}</span>
+      <span class="detail-summary-tail">
+        ${count !== '' ? `<span class="detail-summary-count" id="detail-count-${esc(key)}">${esc(count)}</span>` : ''}
+        <span class="detail-summary-hint">收起</span>
+        <span class="detail-summary-hint closed">展开</span>
+      </span>
+    </summary>
+    <div class="detail-body">${inner}</div>
+  </details>`;
 }
 
 function getFilteredDisks(d) {
@@ -1118,13 +1128,9 @@ function patchDashboard(d, disks) {
   });
   setHTMLIfChanged('gpu-cuda-copy-wrap', freeGpuButtonHTML(gpus));
 
-  // GPU Users Summary
-  const guSig = computeGpuUsersSig(d);
-  if (guSig !== lastGpuUsersSig) {
-    lastGpuUsersSig = guSig;
-    const wrap = document.getElementById('gpu-users-wrap');
-    if (wrap) wrap.innerHTML = gpuUsersHTML(d, false);
-  }
+  // Collapsible group summary counts
+  setText('detail-count-sys-disk', `${disks.length} 分区`);
+  setText('detail-count-users', `${(d.users || []).length} 会话`);
 
   // System Resources & Network
   setText('sys-cpu-detail', cpuPct.toFixed(1) + '%');
@@ -1531,48 +1537,6 @@ function gpuCardHTML(g, arrIdx, history = []) {
   </div>`;
 }
 
-function gpuUsersHTML(d, animate = false) {
-  if (!d.gpus || d.gpus.length === 0) return '';
-  const userMap = {};
-  d.gpus.forEach(g => g.processes.forEach(p => {
-    if (!userMap[p.user]) userMap[p.user] = [];
-    userMap[p.user].push({ gpu: g.index, pid: p.pid, mem: p.gpu_memory, cpu: p.cpu_percent, cmd: p.command, cwd: p.cwd });
-  }));
-  const entries = Object.entries(userMap);
-  if (entries.length === 0) return '';
-  const rows = entries.map(([user, tasks]) => {
-    const totalMem = tasks.reduce((s, t) => s + t.mem, 0);
-    return `<div class="gpu-user-row">
-      <div class="gpu-user-meta">
-        <span class="user-badge ${userColorClass(user)}">${esc(user)}</span>
-        <div class="gpu-user-total num">总显存: ${totalMem} MiB</div>
-      </div>
-      <div class="gpu-user-tasks">
-        ${tasks.map(t => {
-          const cmdKey = `gu-${t.gpu}-${t.pid}`;
-          const expCls = expandedCmdKeys.has(cmdKey) ? ' expanded' : '';
-          const cwdPill = t.cwd ? `<span class="cwd-pill mono" title="点击复制完整目录: ${esc(t.cwd)}" data-copy="${esc(t.cwd)}" data-copy-label="工作目录">📁 ${esc(shortCwd(t.cwd))}</span>` : '';
-          return `<div class="gpu-user-task">
-            <span class="gpu-tag">GPU ${t.gpu}</span>
-            <span class="mono" style="font-weight:700;color:var(--text)">${t.mem} MiB</span>
-            <span class="mono text-muted" style="font-size:.71rem">CPU ${Number(t.cpu || 0).toFixed(0)}%</span>
-            ${cwdPill}
-            <span class="cmd-cell mono${expCls}" data-cmd-key="${esc(cmdKey)}" title="${esc(t.cmd)}">${esc(shortCmd(t.cmd))}</span>
-          </div>`;
-        }).join('')}
-      </div>
-    </div>`;
-  }).join('');
-  return `<div class="section${animate ? ' anim-enter' : ''}"${animate ? ' style="--stagger:7"' : ''}>
-    <div class="section-head">
-      <h2 class="section-title"><span class="section-icon">${ICONS.users}</span>GPU 用户汇总</h2>
-      <span class="count-pill num">${entries.length} 人在用</span>
-      <span class="section-line"></span>
-    </div>
-    <div class="card" style="padding:1rem 1.35rem">${rows}</div>
-  </div>`;
-}
-
 function sysAndDiskHTML(d, disks) {
   const history = d.history || [];
   const net = d.network || { rx_bps: 0, tx_bps: 0 };
@@ -1691,9 +1655,6 @@ function pbarHTML(label, pct, detail, idPrefix) {
 function computeProcsSig(procs) {
   return (procs || []).map(p => `${p.pid}:${p.type || 'compute'}:${p.user}:${p.gpu_memory}:${p.cwd || ''}:${p.command}`).join('|');
 }
-function computeGpuUsersSig(d) {
-  return (d.gpus || []).map(g => `${g.index}:` + computeProcsSig(g.processes)).join('||');
-}
 function computeUsersStructSig(d) {
   return (d.users || []).map(u => `${u.name}:${u.tty}:${u.from}:${u.login}`).join('|');
 }
@@ -1749,7 +1710,10 @@ function historySectionHTML(d) {
       <button class="hist-range ${historyHours === 1 ? 'active' : ''}" data-hist-hours="1">1 小时</button>
       <button class="hist-range ${historyHours === 6 ? 'active' : ''}" data-hist-hours="6">6 小时</button>
       <button class="hist-range ${historyHours === 24 ? 'active' : ''}" data-hist-hours="24">24 小时</button>
-      <span class="hist-hint">X 轴：采集时间　·　Y 轴：利用率 (%)　·　本地 SQLite，默认保留 7 天</span>
+      <button class="hist-range ${historyHours === 72 ? 'active' : ''}" data-hist-hours="72">近 3 天</button>
+      <button class="hist-range ${historyHours === 168 ? 'active' : ''}" data-hist-hours="168">近 7 天</button>
+      <button class="hist-range ${historyHours === 360 ? 'active' : ''}" data-hist-hours="360">近 15 天</button>
+      <span class="hist-hint">X 轴：采集时间　·　Y 轴：利用率 (%)　·　本地 SQLite，默认保留 15 天</span>
     </div>
     <div class="hist-chart-stage">
       <div class="hist-chart-wrap" id="hist-chart"><div class="alert-empty">正在加载历史数据...</div></div>
@@ -1784,6 +1748,16 @@ function formatAxisTime(ts) {
   const mm = String(d.getMinutes()).padStart(2, '0');
   const ss = String(d.getSeconds()).padStart(2, '0');
   return `${hh}:${mm}:${ss}`;
+}
+
+function formatAxisDateTime(ts) {
+  const d = new Date(Number(ts));
+  if (isNaN(d.getTime())) return '';
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${mo}/${day} ${hh}:${mm}`;
 }
 
 function downsamplePoints(points, max) {
@@ -1829,11 +1803,12 @@ function renderHistoryChart(points) {
   const tickCount = Math.min(6, n);
   const vGrid = [];
   const xLabels = [];
+  const axisLabel = historyHours >= 24 ? formatAxisDateTime : formatAxisTime;
   for (let i = 0; i < tickCount; i++) {
     const idx = tickCount === 1 ? 0 : Math.round(i * (n - 1) / (tickCount - 1));
     const x = xAt(idx);
     vGrid.push(`<line x1="${x}" y1="${m.t}" x2="${x}" y2="${m.t + ph}" style="stroke:var(--grid-line)" stroke-width="1" stroke-dasharray="4 4"/>`);
-    xLabels.push(`<text x="${x}" y="${m.t + ph + 20}" text-anchor="middle" class="hist-axis-text">${esc(formatAxisTime(enriched[idx].ts))}</text>`);
+    xLabels.push(`<text x="${x}" y="${m.t + ph + 20}" text-anchor="middle" class="hist-axis-text">${esc(axisLabel(enriched[idx].ts))}</text>`);
   }
 
   const visibleSeries = HIST_SERIES.filter(s => !hiddenHistorySeries.has(s.key));
@@ -1942,11 +1917,11 @@ function renderHistoryTable(points) {
   </table></div>`;
 }
 
-function renderHistorySection(points) {
+function renderHistorySection(points, total) {
   const countEl = document.getElementById('hist-count');
   const chartEl = document.getElementById('hist-chart');
   const tableEl = document.getElementById('hist-table');
-  if (countEl) countEl.textContent = points.length + ' 点';
+  if (countEl) countEl.textContent = (Number.isFinite(total) ? total : points.length) + ' 点';
   lastHistoryPoints = points;
   if (!points.length) {
     if (chartEl) chartEl.innerHTML = emptyStateHTML('该时间范围内暂无采样数据', '稍后再试，或切换到更长的时间范围');
@@ -1961,7 +1936,7 @@ function renderHistorySection(points) {
 function gpuUsageSectionHTML(d) {
   return `<div class="section anim-enter" style="--stagger:6">
     <div class="section-head">
-      <h2 class="section-title"><span class="section-icon">${ICONS.users}</span><span id="gpu-usage-title">近 ${gpuUsageHours} 小时 GPU 使用明细</span></h2>
+      <h2 class="section-title"><span class="section-icon">${ICONS.users}</span><span id="gpu-usage-title">近期 GPU 使用明细</span></h2>
       <div class="hist-range-group">
         <button class="hist-range ${gpuUsageHours === 1 ? 'active' : ''}" data-gpu-usage-hours="1">1 小时</button>
         <button class="hist-range ${gpuUsageHours === 6 ? 'active' : ''}" data-gpu-usage-hours="6">6 小时</button>
@@ -2019,7 +1994,7 @@ function gpuUsageTableHTML(items) {
 
 function renderGpuUsage(items) {
   lastGpuUsageItems = items || [];
-  setText('gpu-usage-title', `近 ${gpuUsageHours} 小时 GPU 使用明细`);
+  setText('gpu-usage-title', '近期 GPU 使用明细');
   setText('gpu-usage-count', lastGpuUsageItems.length + ' 条');
   if (!lastGpuUsageItems.length) {
     setText('gpu-usage-summary', '当前时间范围内没有 GPU 进程记录');
@@ -2066,7 +2041,7 @@ async function loadHistory(force) {
     const res = await apiFetch('/api/history/' + encodeURIComponent(current) + '?hours=' + historyHours);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const payload = await res.json();
-    renderHistorySection(payload.points || []);
+    renderHistorySection(payload.points || [], payload.total);
   } catch (_) {
     const chart = document.getElementById('hist-chart');
     const table = document.getElementById('hist-table');

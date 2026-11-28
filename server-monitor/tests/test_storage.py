@@ -18,7 +18,9 @@ def fresh_storage(tmp_path, monkeypatch):
     """每个用例使用独立数据库，避免模块级状态串扰。"""
     monkeypatch.setattr(storage, '_last_written', {})
     monkeypatch.setattr(storage, '_event_seen', {})
+    monkeypatch.setattr(storage, '_latched', set())
     monkeypatch.setattr(storage, '_initialized', False)
+    monkeypatch.setattr(monitor_app, '_active_health', {})
     db = tmp_path / 'monitor.db'
     storage.init_storage({
         'storage_path': str(db),
@@ -133,22 +135,66 @@ def test_persistent_dedup_survives_memory_reset(fresh_storage):
     assert len(rows) == 1
 
 
-def test_disk_warning_uses_daily_persistent_dedup(monkeypatch):
-    seen = {}
+def test_health_warning_latches_until_recovery(monkeypatch):
+    added = []
+    resolved = []
 
-    def fake_add_event(*args, **kwargs):
-        seen['args'] = args
-        seen['kwargs'] = kwargs
-        return True
-
-    monkeypatch.setattr(monitor_app.storage, 'add_event', fake_add_event)
-    monkeypatch.setitem(monitor_app.CONFIG, 'disk_warn_dedup_hours', 24)
-    monitor_app.evaluate_health_events(
-        'n1', {'name': 'n1', 'gpus': [], 'disks': [{'mount': '/', 'percent': 95}]}
+    monkeypatch.setattr(
+        monitor_app.storage, 'add_event',
+        lambda *args, **kwargs: added.append((args, kwargs)) or True,
     )
-    assert seen['kwargs']['dedup_seconds'] == 86400
-    assert seen['kwargs']['persistent'] is True
-    assert seen['kwargs']['log'] is False
+    monkeypatch.setattr(
+        monitor_app.storage, 'resolve_event',
+        lambda sid, kind: resolved.append((sid, kind)) or 1,
+    )
+
+    hot = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 88}], 'disks': []}
+    normal = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 60}], 'disks': []}
+
+    monitor_app.evaluate_health_events('n1', hot)
+    monitor_app.evaluate_health_events('n1', hot)
+    assert len(added) == 1
+    assert added[0][1]['latch'] is True
+
+    monitor_app.evaluate_health_events('n1', normal)
+    assert ('n1', 'gpu_temp_0') in resolved
+
+    monitor_app.evaluate_health_events('n1', hot)
+    assert len(added) == 2
+
+
+def test_health_warnings_are_per_server_and_disk_is_silent(monkeypatch):
+    added = []
+    monkeypatch.setattr(
+        monitor_app.storage, 'add_event',
+        lambda *args, **kwargs: added.append((args, kwargs)) or True,
+    )
+    monkeypatch.setattr(monitor_app.storage, 'resolve_event', lambda sid, kind: 0)
+
+    full = {'name': 'node', 'gpus': [], 'disks': [{'mount': '/', 'percent': 95}]}
+    monitor_app.evaluate_health_events('47', full)
+    monitor_app.evaluate_health_events('182', full)
+
+    assert [args[0] for args, _ in added] == ['47', '182']
+    assert all(kwargs['latch'] is True and kwargs['log'] is False
+               for _, kwargs in added)
+
+
+def test_latched_event_survives_until_resolved(fresh_storage):
+    kwargs = {'latch': True}
+    assert storage.add_event('n1', 'warning', 'offline', '连接失败', **kwargs) is True
+    assert storage.add_event('n1', 'warning', 'offline', '连接失败', **kwargs) is False
+    assert storage.resolve_event('n1', 'offline') == 1
+    assert storage.add_event('n1', 'warning', 'offline', '连接失败', **kwargs) is True
+
+
+def test_latched_event_survives_memory_reset(fresh_storage):
+    kwargs = {'latch': True}
+    assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is True
+    storage._latched.clear()
+    assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is False
+    assert storage.resolve_event('n1', 'disk_/') == 1
+    assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is True
 
 
 def test_health_events_triggered_by_thresholds(fresh_storage, monkeypatch):
@@ -200,6 +246,24 @@ def test_history_api_expands_limit_for_long_range(client, monkeypatch):
 
     client.get('/api/history/182?hours=24&limit=300')
     assert seen['limit'] == 300
+
+
+def test_history_api_covers_15_days_and_downsamples(client, monkeypatch):
+    seen = {}
+
+    def fake_get_history(server_id, hours=24, limit=2000):
+        seen.update({'hours': hours, 'limit': limit})
+        return [{'ts_ms': i} for i in range(3000)]
+
+    monkeypatch.setattr(monitor_app.storage, 'get_history', fake_get_history)
+
+    resp = client.get('/api/history/182?hours=360')
+    body = resp.get_json()
+    assert seen['hours'] == 360
+    assert seen['limit'] >= 129000
+    assert body['total'] == 3000
+    assert len(body['points']) <= 2000
+    assert body['points'][-1]['ts_ms'] == 2999
 
 
 def test_parser_module_is_shared_with_app():

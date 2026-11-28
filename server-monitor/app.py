@@ -52,13 +52,12 @@ DEFAULT_CONFIG = {
     'offline_retry_interval': 30,
     'history_size': 60,
     'storage_path': '',
-    'history_retention_days': 7,
+    'history_retention_days': 15,
     'storage_interval': 10,
     'gpu_free_util_threshold': 10,
     'gpu_free_mem_ratio': 0.05,
     'gpu_temp_threshold': 80,
     'disk_warn_percent': 90,
-    'disk_warn_dedup_hours': 24,
     'ssh_host_key_policy': 'tofu',
     'ssh': {
         'username': '',
@@ -84,6 +83,10 @@ prev_samples = {}
 history_cache = {}
 last_probe_mono = {}
 cache_lock = threading.Lock()
+
+# 每节点当前处于告警状态的 kind 集合；恢复后清除闩锁，允许下次再告警
+_active_health = {}
+_health_lock = threading.Lock()
 
 server_locks = {}
 server_locks_guard = threading.Lock()
@@ -455,7 +458,8 @@ def collect_server_data(server_id):
                 history_cache[server_id].append(_build_history_point(data))
             storage.record_sample(server_id, data, now_mono)
             evaluate_health_events(server_id, data)
-            if prev_status == 'offline':
+            offline_cleared = storage.resolve_event(server_id, 'offline')
+            if prev_status == 'offline' or offline_cleared:
                 logger.info('节点 %s (%s) 已恢复在线', server_id, data.get('host', ''))
                 storage.add_event(server_id, 'info', 'online',
                                   '%s 已恢复在线' % data.get('name', server_id))
@@ -477,37 +481,65 @@ def collect_server_data(server_id):
                 prev_samples.pop(server_id, None)
                 static_cache.pop(server_id, None)
                 server_cache[server_id] = offline_data
+            _resolve_active_health(server_id)
             if prev_status != 'offline':
                 logger.warning('节点 %s (%s) 转为离线: %s', server_id, srv.get('host', ''), exc)
-                storage.add_event(server_id, 'warning', 'offline',
-                                  '%s 无法连接: %s' % (srv.get('name', server_id), str(exc)[:200]))
             else:
                 logger.debug('节点 %s 仍离线: %s', server_id, exc)
+            storage.add_event(server_id, 'warning', 'offline',
+                              '%s 无法连接: %s' % (srv.get('name', server_id), str(exc)[:200]),
+                              latch=True)
             return offline_data
 
 
+def _resolve_active_health(server_id):
+    """节点不可用时解除该节点所有 GPU/磁盘告警闩锁。"""
+    with _health_lock:
+        kinds = list(_active_health.get(server_id, ()))
+        _active_health[server_id] = set()
+    for kind in kinds:
+        storage.resolve_event(server_id, kind)
+
+
 def evaluate_health_events(server_id, data):
-    """基于可配置阈值产生 GPU 高温与磁盘将满事件（内部按 kind 去重）。"""
+    """阈值告警按“服务器 + 类型”闩锁：故障期间只告警一次，恢复后解锁。"""
     temp_limit = _cfg_float(CONFIG.get('gpu_temp_threshold', 80), 80)
     disk_limit = _cfg_float(CONFIG.get('disk_warn_percent', 90), 90)
     name = data.get('name', server_id)
+
+    desired = set()
+    gpu_alerts = {}
     for gpu in data.get('gpus', []):
         temp = gpu.get('temperature')
         if temp is not None and temp > temp_limit:
-            storage.add_event(
-                server_id, 'warning', 'gpu_temp_%s' % gpu.get('index'),
-                '%s GPU%s 温度 %s°C 超过 %s°C' % (name, gpu.get('index'), temp, temp_limit),
-            )
-    dedup_hours = max(1, _cfg_int(CONFIG.get('disk_warn_dedup_hours', 24), 24))
+            kind = 'gpu_temp_%s' % gpu.get('index')
+            desired.add(kind)
+            gpu_alerts[kind] = ('%s GPU%s 温度 %s°C 超过 %s°C'
+                                % (name, gpu.get('index'), temp, temp_limit))
+
+    disk_alerts = {}
     for disk in data.get('disks', []):
         if (disk.get('percent') or 0) >= disk_limit:
-            storage.add_event(
-                server_id, 'warning', 'disk_%s' % disk.get('mount'),
-                '%s 挂载点 %s 已用 %s%%' % (name, disk.get('mount'), disk.get('percent')),
-                dedup_seconds=dedup_hours * 3600,
-                persistent=True,
-                log=False,
-            )
+            kind = 'disk_%s' % disk.get('mount')
+            desired.add(kind)
+            disk_alerts[kind] = ('%s 挂载点 %s 已用 %s%%'
+                                 % (name, disk.get('mount'), disk.get('percent')))
+
+    with _health_lock:
+        active = _active_health.setdefault(server_id, set())
+        new_kinds = desired - active
+        gone_kinds = active - desired
+        active.clear()
+        active.update(desired)
+
+    for kind in gone_kinds:
+        storage.resolve_event(server_id, kind)
+    for kind in sorted(new_kinds):
+        if kind in gpu_alerts:
+            storage.add_event(server_id, 'warning', kind, gpu_alerts[kind], latch=True)
+        else:
+            storage.add_event(server_id, 'warning', kind, disk_alerts[kind],
+                              latch=True, log=False)
 
 
 def shutdown_resources():
@@ -809,11 +841,29 @@ def api_server_refresh(server_id):
     return jsonify(payload)
 
 
+HISTORY_API_MAX_POINTS = 200000
+
+
 def _history_point_limit(hours):
-    """按查询时长与落盘间隔估算需要的点数，避免 2000 点截断长时间窗口。"""
+    """按查询时长与落盘间隔估算需要的点数，覆盖近 15 天窗口。"""
     interval = max(1.0, safe_float(CONFIG.get('storage_interval', 10), 10))
     needed = int(hours * 3600 / interval) + 120
-    return max(2000, min(70000, needed))
+    return max(2000, min(HISTORY_API_MAX_POINTS, needed))
+
+
+def _downsample_history(points, max_points=2000, keep_tail=48):
+    """长区间传输降采样：保留最近 keep_tail 个原始点，其余等步长抽样。"""
+    n = len(points)
+    if n <= max_points:
+        return points
+    tail_n = min(keep_tail, max_points)
+    head = points[:-tail_n] if tail_n else points
+    tail = points[-tail_n:] if tail_n else []
+    budget = max(1, max_points - tail_n)
+    if len(head) <= budget:
+        return head + tail
+    step = (len(head) + budget - 1) // budget
+    return head[::step][:budget] + tail
 
 
 @app.route('/api/history/<server_id>')
@@ -821,13 +871,15 @@ def api_history(server_id):
     if server_id not in SERVERS:
         return jsonify({'error': 'Unknown server'}), 404
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
-    limit = max(1, min(70000, safe_int(request.args.get('limit'), _history_point_limit(hours))))
+    limit = max(1, min(HISTORY_API_MAX_POINTS,
+                       safe_int(request.args.get('limit'), _history_point_limit(hours))))
     points = storage.get_history(server_id, hours=hours, limit=limit)
     return jsonify({
         'server_id': server_id,
         'hours': hours,
         'limit': limit,
-        'points': points,
+        'total': len(points),
+        'points': _downsample_history(points),
     })
 
 

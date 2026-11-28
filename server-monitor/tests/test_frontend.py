@@ -181,7 +181,7 @@ def test_gpu_usage_history_section():
                 'data-gpu-usage-hours', '/api/gpu-usage/',
                 'gpu-usage-title', 'gpu-usage-table', 'gpu-usage-summary'):
         assert key in js
-    assert 'gpuUsageSectionHTML(d) +' in js
+    assert 'gpuUsageSectionHTML(d)' in js
     assert 'loadGpuUsage();' in js
     for token in ('.gpu-usage-summary', '.gpu-usage-cmd', '.gpu-usage-cwd'):
         assert token in css

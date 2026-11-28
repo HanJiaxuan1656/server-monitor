@@ -18,6 +18,7 @@ _RETENTION_DAYS = 7
 _SAMPLE_INTERVAL = 10.0
 _last_written = {}
 _event_seen = {}
+_latched = set()
 _lock = threading.Lock()
 _initialized = False
 
@@ -40,7 +41,8 @@ CREATE TABLE IF NOT EXISTS events (
     level TEXT NOT NULL,
     kind TEXT NOT NULL,
     message TEXT NOT NULL,
-    acknowledged INTEGER NOT NULL DEFAULT 0
+    acknowledged INTEGER NOT NULL DEFAULT 0,
+    resolved INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_events_unread ON events(acknowledged, ts_ms DESC);
@@ -102,6 +104,9 @@ def init_storage(cfg, base_dir):
         conn = _connect()
         try:
             conn.executescript(SCHEMA)
+            cols = {r['name'] for r in conn.execute('PRAGMA table_info(events)').fetchall()}
+            if 'resolved' not in cols:
+                conn.execute('ALTER TABLE events ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0')
             conn.commit()
         finally:
             conn.close()
@@ -186,10 +191,12 @@ def record_sample(server_id, data, now_mono=None):
 
 
 def add_event(server_id, level, kind, message, dedup_seconds=300,
-              persistent=False, log=True):
-    """记录事件；同一节点同类事件在去重窗口内只记一条。
+              persistent=False, log=True, latch=False):
+    """记录事件。
 
-    persistent=True 时额外查询数据库，保证重启后长窗口去重仍然有效。
+    latch=True：按“服务器 + 类型”闩锁，故障期间只记一条，直到 resolve_event()
+    显式解锁；数据库中的未解决事件同样会抑制告警，因此重启后仍然有效。
+    否则按 dedup_seconds 时间窗口去重；persistent=True 时结合数据库去重。
     log=False 用于抑制高噪音事件的控制台输出，事件仍会写入数据库供前端展示。
     """
     if not _initialized:
@@ -197,6 +204,31 @@ def add_event(server_id, level, kind, message, dedup_seconds=300,
     key = (server_id, kind)
     now = time.monotonic()
     with _lock:
+        if latch:
+            if key in _latched:
+                return False
+            unresolved = _execute(
+                'SELECT id FROM events WHERE server_id = ? AND kind = ? AND resolved = 0 '
+                'ORDER BY ts_ms DESC LIMIT 1',
+                (server_id, kind), fetch=True,
+            )
+            if unresolved:
+                _latched.add(key)
+                return False
+            try:
+                _execute(
+                    'INSERT INTO events (ts_ms, server_id, level, kind, message, '
+                    'acknowledged, resolved) VALUES (?, ?, ?, ?, ?, 0, 0)',
+                    (int(time.time() * 1000), server_id, level, kind, message),
+                )
+            except Exception as exc:
+                logger.warning('写入事件失败: %s', exc)
+                return False
+            _latched.add(key)
+            if log:
+                logger.info('事件 [%s] %s: %s', level, server_id, message)
+            return True
+
         if now - _event_seen.get(key, -1e9) < dedup_seconds:
             return False
         if persistent:
@@ -223,6 +255,29 @@ def add_event(server_id, level, kind, message, dedup_seconds=300,
     except Exception as exc:
         logger.warning('写入事件失败: %s', exc)
         return False
+
+
+def resolve_event(server_id, kind):
+    """故障恢复：解除闩锁并把数据库中未解决事件标记为已恢复。"""
+    if not _initialized:
+        return 0
+    with _lock:
+        _latched.discard((server_id, kind))
+    try:
+        conn = _connect()
+        try:
+            cur = conn.execute(
+                'UPDATE events SET resolved = 1 '
+                'WHERE server_id = ? AND kind = ? AND resolved = 0',
+                (server_id, kind),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning('解除事件闩锁失败: %s', exc)
+        return 0
 
 
 def get_history(server_id, hours=24, limit=2000):
