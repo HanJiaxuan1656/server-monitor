@@ -115,6 +115,11 @@ let lastHistoryKey = '';
 let lastHistoryAt = 0;
 var hiddenHistorySeries = new Set();
 let lastHistoryPoints = [];
+let gpuUsageHours = 24;
+let gpuUsageLoading = false;
+let lastGpuUsageKey = '';
+let lastGpuUsageAt = 0;
+let lastGpuUsageItems = [];
 let servers = {};
 let cache = {};
 let probing = new Set();
@@ -157,6 +162,7 @@ document.addEventListener('DOMContentLoaded', () => {
   refreshEvents();
   setInterval(refreshEvents, 10000);
   setInterval(() => { if (current !== OVERVIEW_ID) loadHistory(); }, 30000);
+  setInterval(() => { if (current !== OVERVIEW_ID) loadGpuUsage(); }, 60000);
   window.addEventListener('resize', updateTabIndicator);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -201,6 +207,14 @@ function initDelegates() {
       document.querySelectorAll('[data-hist-hours]').forEach(b =>
         b.classList.toggle('active', Number(b.dataset.histHours) === historyHours));
       loadHistory(true);
+      return;
+    }
+    const usageRangeEl = e.target.closest('[data-gpu-usage-hours]');
+    if (usageRangeEl) {
+      gpuUsageHours = Number(usageRangeEl.dataset.gpuUsageHours) || 24;
+      document.querySelectorAll('[data-gpu-usage-hours]').forEach(b =>
+        b.classList.toggle('active', Number(b.dataset.gpuUsageHours) === gpuUsageHours));
+      loadGpuUsage(true);
       return;
     }
     const seriesEl = e.target.closest('[data-hist-series]');
@@ -974,6 +988,7 @@ function renderDashboard(d) {
       overviewHTML(d) +
       gpuSectionHTML(d) +
       `<div id="gpu-users-wrap">${gpuUsersHTML(d, true)}</div>` +
+      gpuUsageSectionHTML(d) +
       sysAndDiskHTML(d, disks) +
       `<div id="users-wrap">${usersHTML(d, true)}</div>` +
       historySectionHTML(d);
@@ -981,6 +996,7 @@ function renderDashboard(d) {
     lastUsersStructSig = computeUsersStructSig(d);
     (d.gpus || []).forEach(g => { lastProcSigs[g.index] = computeProcsSig(g.processes); });
     loadHistory();
+    loadGpuUsage();
   } else {
     patchDashboard(d, disks);
   }
@@ -1940,6 +1956,102 @@ function renderHistorySection(points) {
   if (chartEl) chartEl.innerHTML = renderHistoryChart(downsamplePoints(points, 120)) + historyLegendHTML();
   if (tableEl) tableEl.innerHTML = renderHistoryTable(points);
   bindHistoryHover();
+}
+
+function gpuUsageSectionHTML(d) {
+  return `<div class="section anim-enter" style="--stagger:6">
+    <div class="section-head">
+      <h2 class="section-title"><span class="section-icon">${ICONS.users}</span><span id="gpu-usage-title">近 ${gpuUsageHours} 小时 GPU 使用明细</span></h2>
+      <div class="hist-range-group">
+        <button class="hist-range ${gpuUsageHours === 1 ? 'active' : ''}" data-gpu-usage-hours="1">1 小时</button>
+        <button class="hist-range ${gpuUsageHours === 6 ? 'active' : ''}" data-gpu-usage-hours="6">6 小时</button>
+        <button class="hist-range ${gpuUsageHours === 24 ? 'active' : ''}" data-gpu-usage-hours="24">24 小时</button>
+      </div>
+      <span class="count-pill num" id="gpu-usage-count">--</span>
+      <span class="section-line"></span>
+    </div>
+    <div class="card">
+      <div class="gpu-usage-summary" id="gpu-usage-summary">正在加载 GPU 进程历史...</div>
+      <div id="gpu-usage-table"><div class="state-desc">首次加载需要一点时间</div></div>
+    </div>
+  </div>`;
+}
+
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (s < 60) return s + ' 秒';
+  if (s < 3600) return Math.floor(s / 60) + ' 分 ' + String(s % 60).padStart(2, '0') + ' 秒';
+  return Math.floor(s / 3600) + ' 小时 ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ' 分';
+}
+
+function gpuUsageTableHTML(items) {
+  if (!items.length) {
+    return emptyStateHTML(
+      `近 ${gpuUsageHours} 小时没有 GPU 进程记录`,
+      '有任务运行后会自动按用户、命令与显存聚合'
+    );
+  }
+  const rows = items.slice(0, 200).map(x => {
+    const timeRange = esc(fmtEventClock(x.first_seen)) + ' ~ ' + esc(fmtEventClock(x.last_seen));
+    const command = esc(x.command || '');
+    const cwd = esc(x.cwd || '');
+    return `<tr>
+      <td class="mono" title="${timeRange}">${timeRange}</td>
+      <td class="num">${x.gpu_index}</td>
+      <td>${esc(x.user || 'unknown')}</td>
+      <td class="mono">${x.pid}</td>
+      <td>
+        <div class="gpu-usage-cmd mono copyable" data-copy="${command}" data-copy-label="命令" title="${command}">${command || '-'}</div>
+        ${cwd ? `<div class="gpu-usage-cwd mono copyable" data-copy="${cwd}" data-copy-label="工作目录" title="${cwd}">${cwd}</div>` : ''}
+      </td>
+      <td class="num">${fmtMiB(x.peak_gpu_mem)}<span class="gpu-usage-sub"> / ${fmtMiB(x.last_gpu_mem)}</span></td>
+      <td class="num">${fmtDuration(x.duration_ms)}</td>
+      <td>${esc(x.type || 'compute')}<span class="gpu-usage-sub"> · ${x.samples} 次</span></td>
+    </tr>`;
+  }).join('');
+  const more = items.length > 200
+    ? `<div class="gpu-usage-more">仅显示最近 200 条，共 ${items.length} 条</div>` : '';
+  return `<div class="hist-table-scroll"><table class="hist-table gpu-usage-table"><thead><tr>
+    <th>时间段</th><th class="num">GPU</th><th>用户</th><th class="num">PID</th>
+    <th>命令 / 工作目录</th><th class="num">显存峰值 / 末次</th><th class="num">持续</th><th>类型 / 采样</th>
+  </tr></thead><tbody>${rows}</tbody></table></div>${more}`;
+}
+
+function renderGpuUsage(items) {
+  lastGpuUsageItems = items || [];
+  setText('gpu-usage-title', `近 ${gpuUsageHours} 小时 GPU 使用明细`);
+  setText('gpu-usage-count', lastGpuUsageItems.length + ' 条');
+  if (!lastGpuUsageItems.length) {
+    setText('gpu-usage-summary', '当前时间范围内没有 GPU 进程记录');
+    setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML([]));
+    return;
+  }
+  const users = new Set(lastGpuUsageItems.map(x => x.user));
+  const peak = lastGpuUsageItems.reduce((a, x) => Math.max(a, x.peak_gpu_mem || 0), 0);
+  setText('gpu-usage-summary',
+    `${lastGpuUsageItems.length} 个任务 · ${users.size} 位用户 · 峰值显存 ${fmtMiB(peak)}`);
+  setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML(lastGpuUsageItems));
+}
+
+async function loadGpuUsage(force) {
+  if (current === OVERVIEW_ID || gpuUsageLoading) return;
+  if (!document.getElementById('gpu-usage-table')) return;
+  const key = current + '|' + gpuUsageHours;
+  if (!force && key === lastGpuUsageKey && Date.now() - lastGpuUsageAt < 25000) return;
+  gpuUsageLoading = true;
+  lastGpuUsageKey = key;
+  lastGpuUsageAt = Date.now();
+  try {
+    const res = await apiFetch('/api/gpu-usage/' + encodeURIComponent(current) + '?hours=' + gpuUsageHours);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const payload = await res.json();
+    renderGpuUsage(payload.items || []);
+  } catch (_) {
+    const box = document.getElementById('gpu-usage-table');
+    if (box) box.innerHTML = '<div class="alert-empty">GPU 进程历史读取失败</div>';
+  } finally {
+    gpuUsageLoading = false;
+  }
 }
 
 async function loadHistory(force) {

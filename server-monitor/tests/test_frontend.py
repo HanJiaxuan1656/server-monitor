@@ -173,6 +173,20 @@ def test_fleet_overview_insights():
         assert token in css
 
 
+def test_gpu_usage_history_section():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    css = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.css')).read_text(encoding='utf-8')
+    for key in ('function gpuUsageSectionHTML(', 'function renderGpuUsage(',
+                'function loadGpuUsage(', 'function gpuUsageTableHTML(',
+                'data-gpu-usage-hours', '/api/gpu-usage/',
+                'gpu-usage-title', 'gpu-usage-table', 'gpu-usage-summary'):
+        assert key in js
+    assert 'gpuUsageSectionHTML(d) +' in js
+    assert 'loadGpuUsage();' in js
+    for token in ('.gpu-usage-summary', '.gpu-usage-cmd', '.gpu-usage-cwd'):
+        assert token in css
+
+
 def test_modules_are_separated():
     import monitor_security
     import monitor_ssh

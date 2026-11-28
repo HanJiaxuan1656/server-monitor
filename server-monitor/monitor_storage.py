@@ -45,6 +45,22 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_events_unread ON events(acknowledged, ts_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_events_server_kind_ts ON events(server_id, kind, ts_ms DESC);
+CREATE TABLE IF NOT EXISTS gpu_procs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server_id TEXT NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    gpu_index INTEGER NOT NULL,
+    pid INTEGER NOT NULL,
+    user TEXT,
+    gpu_mem INTEGER,
+    type TEXT,
+    cpu_percent REAL,
+    mem_percent REAL,
+    cwd TEXT,
+    cmd TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_gpu_procs_server_ts ON gpu_procs(server_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_gpu_procs_key ON gpu_procs(server_id, gpu_index, pid, ts_ms DESC);
 """
 
 
@@ -59,7 +75,10 @@ def _connect():
 def _execute(query, params=(), fetch=False):
     conn = _connect()
     try:
-        cur = conn.execute(query, params)
+        if isinstance(params, (list, tuple)) and params and isinstance(params[0], (list, tuple)):
+            cur = conn.executemany(query, params)
+        else:
+            cur = conn.execute(query, params)
         rows = [dict(r) for r in cur.fetchall()] if fetch else None
         conn.commit()
         return rows
@@ -105,6 +124,7 @@ def cleanup():
         cutoff = int((time.time() - _RETENTION_DAYS * 86400) * 1000)
         _execute('DELETE FROM samples WHERE ts_ms < ?', (cutoff,))
         _execute('DELETE FROM events WHERE ts_ms < ?', (cutoff,))
+        _execute('DELETE FROM gpu_procs WHERE ts_ms < ?', (cutoff,))
     except Exception as exc:
         logger.warning('清理历史数据失败: %s', exc)
 
@@ -142,6 +162,23 @@ def record_sample(server_id, data, now_mono=None):
                 json.dumps(gpus, ensure_ascii=False),
             ),
         )
+        procs = []
+        for g in data.get('gpus', []):
+            for p in (g.get('processes') or []):
+                procs.append((
+                    server_id, ts_ms, int(g.get('index') or 0), int(p.get('pid') or 0),
+                    str(p.get('user') or 'unknown'), int(p.get('gpu_memory') or 0),
+                    str(p.get('type') or 'compute'),
+                    float(p.get('cpu_percent') or 0), float(p.get('mem_percent') or 0),
+                    str(p.get('cwd') or ''), str(p.get('command') or ''),
+                ))
+        if procs:
+            _execute(
+                'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
+                'type, cpu_percent, mem_percent, cwd, cmd) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                procs,
+            )
         return True
     except Exception as exc:
         logger.warning('写入节点 %s 采样失败: %s', server_id, exc)
@@ -208,6 +245,63 @@ def get_history(server_id, hours=24, limit=2000):
         return list(reversed(rows))
     except Exception as exc:
         logger.warning('读取历史失败: %s', exc)
+        return []
+
+
+def get_gpu_usage(server_id, hours=24, limit=60000):
+    """聚合近 N 小时的 GPU 进程快照，按 (GPU, PID, 命令) 分组返回。"""
+    if not _initialized:
+        return []
+    try:
+        since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
+        rows = _execute(
+            'SELECT ts_ms, gpu_index, pid, user, gpu_mem, type, '
+            'cpu_percent, mem_percent, cwd, cmd FROM gpu_procs '
+            'WHERE server_id = ? AND ts_ms >= ? ORDER BY ts_ms ASC LIMIT ?',
+            (server_id, since, int(limit)), fetch=True,
+        )
+        groups = {}
+        for r in rows:
+            key = (r['gpu_index'], r['pid'], r['cmd'])
+            item = groups.get(key)
+            if item is None:
+                groups[key] = {
+                    'gpu_index': r['gpu_index'],
+                    'pid': r['pid'],
+                    'user': r['user'] or 'unknown',
+                    'command': r['cmd'] or '',
+                    'cwd': r['cwd'] or '',
+                    'type': r['type'] or 'compute',
+                    'first_seen': r['ts_ms'],
+                    'last_seen': r['ts_ms'],
+                    'samples': 1,
+                    'peak_gpu_mem': r['gpu_mem'] or 0,
+                    'last_gpu_mem': r['gpu_mem'] or 0,
+                    'peak_cpu': r['cpu_percent'] or 0,
+                    'peak_mem': r['mem_percent'] or 0,
+                }
+                continue
+            item['last_seen'] = r['ts_ms']
+            item['samples'] += 1
+            item['peak_gpu_mem'] = max(item['peak_gpu_mem'], r['gpu_mem'] or 0)
+            item['last_gpu_mem'] = r['gpu_mem'] or 0
+            item['peak_cpu'] = max(item['peak_cpu'], r['cpu_percent'] or 0)
+            item['peak_mem'] = max(item['peak_mem'], r['mem_percent'] or 0)
+            if r['user'] and r['user'] != 'unknown':
+                item['user'] = r['user']
+            if r['cwd']:
+                item['cwd'] = r['cwd']
+            if r['type'] and r['type'] != 'compute':
+                item['type'] = r['type']
+        result = sorted(groups.values(), key=lambda x: x['last_seen'], reverse=True)
+        for item in result:
+            item['duration_ms'] = max(
+                int(_SAMPLE_INTERVAL * 1000),
+                item['last_seen'] - item['first_seen'],
+            )
+        return result
+    except Exception as exc:
+        logger.warning('读取 GPU 进程历史失败: %s', exc)
         return []
 
 

@@ -74,6 +74,8 @@ const required = [
   'loadHistory', 'gpuTrendChartSVG', 'trendTickLabel', 'refreshHistoryChart',
   'emptyStateHTML', 'bindHistoryHover', 'fmtEventClock', 'fleetAggregates',
   'freeGpuPoolHTML', 'userOccupancyHTML', 'renderOverviewEvents',
+  'gpuUsageSectionHTML', 'gpuUsageTableHTML', 'renderGpuUsage',
+  'loadGpuUsage', 'fmtDuration',
 ];
 for (const name of required) {
   if (typeof sandbox[name] !== 'function') {
@@ -256,6 +258,31 @@ const overviewEventsHtml = documentStub.getElementById('fl-events-wrap').innerHT
 for (const marker of ['fleet-event-row', 'GPU0 88C', '>a<']) {
   if (!overviewEventsHtml.includes(marker)) {
     console.error('overview events missing: ' + marker);
+    process.exit(1);
+  }
+}
+
+const usageSection = sandbox.gpuUsageSectionHTML({ name: '182 服务器' });
+for (const marker of ['gpu-usage-title', 'gpu-usage-table', 'data-gpu-usage-hours="24"']) {
+  if (!usageSection.includes(marker)) {
+    console.error('GPU usage section missing: ' + marker);
+    process.exit(1);
+  }
+}
+if (sandbox.fmtDuration(60000) !== '1 分 00 秒') {
+  console.error('fmtDuration() output is broken: ' + sandbox.fmtDuration(60000));
+  process.exit(1);
+}
+sandbox.renderGpuUsage([{
+  gpu_index: 0, pid: 1234, user: 'alice', command: 'python train.py',
+  cwd: '/home/alice', type: 'compute',
+  first_seen: now - 60000, last_seen: now, duration_ms: 60000, samples: 6,
+  peak_gpu_mem: 1024, last_gpu_mem: 512,
+}]);
+const usageTable = documentStub.getElementById('gpu-usage-table').innerHTML;
+for (const marker of ['python train.py', 'alice', '1.0 GB', '512.0 MB', '1 分 00 秒', 'data-copy']) {
+  if (!usageTable.includes(marker)) {
+    console.error('GPU usage table missing: ' + marker);
     process.exit(1);
   }
 }

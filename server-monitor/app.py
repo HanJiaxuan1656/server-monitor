@@ -831,6 +831,19 @@ def api_history(server_id):
     })
 
 
+@app.route('/api/gpu-usage/<server_id>')
+def api_gpu_usage(server_id):
+    if server_id not in SERVERS:
+        return jsonify({'error': 'Unknown server'}), 404
+    hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
+    limit = max(1, min(100000, safe_int(request.args.get('limit'), 60000)))
+    return jsonify({
+        'server_id': server_id,
+        'hours': hours,
+        'items': storage.get_gpu_usage(server_id, hours=hours, limit=limit),
+    })
+
+
 @app.route('/api/events')
 def api_events():
     limit = max(1, min(200, safe_int(request.args.get('limit', 30), 30)))

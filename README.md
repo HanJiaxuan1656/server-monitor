@@ -73,7 +73,8 @@
 - GPU 上运行的计算/图形进程：PID、用户、CPU%、内存%、**完整命令行**与工作目录；
 - 按卡聚合的进程用户列表，快速判断“谁占着这张卡”；
 - GPU 空闲状态由 `gpu_free_util_threshold` 与 `gpu_free_mem_ratio` 两个阈值判定，可在配置中调整；
-- **算力利用率趋势图**：最近 60 次采样，带横纵坐标轴、时间刻度、网格线与渐变面积。
+- **算力利用率趋势图**：最近 60 次采样，带横纵坐标轴、时间刻度、网格线与渐变面积；
+- **近 24 小时 GPU 使用明细**：按「GPU + PID + 命令」聚合，展示用户、开始/结束时间、命令与工作目录、显存峰值/末次、持续时长与采样次数，支持 1 / 6 / 24 小时切换。
 
 ### 2.3 集群总览与多节点切换
 
@@ -213,7 +214,7 @@ CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络
         ├── test_parser.py           # 解析器测试
         ├── test_security.py         # 鉴权、CSRF、限流、启动策略
         ├── test_reliability.py      # 采集调度、超时、分隔符
-        ├── test_storage.py          # SQLite 与事件 API
+        ├── test_storage.py          # SQLite、事件与 GPU 进程 API
         ├── test_frontend.py         # 静态资源、CSP、Node 检查
         └── js_smoke.js              # Node + DOM stub 前端冒烟
 ```
@@ -578,6 +579,7 @@ Cache-Control: no-store
 | `GET` | `/api/server/<id>` | 单节点完整数据 + 内存历史 |
 | `POST` | `/api/server/<id>/refresh` | 立即探测该节点（有限流） |
 | `GET` | `/api/history/<id>?hours=24&limit=8760` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 70000） |
+| `GET` | `/api/gpu-usage/<id>?hours=24` | 近 N 小时 GPU 进程明细，按 GPU + PID + 命令聚合，含用户、时间、显存峰值、时长 |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数 |
 | `POST` | `/api/events/ack` | 全部标记已读 |
 
@@ -633,6 +635,17 @@ Cache-Control: no-store
 | `rx_bps` / `tx_bps` | 上下行速率（字节/秒） |
 | `gpu_json` | 每卡利用率、温度等明细 |
 
+**`gpu_procs`** — GPU 进程快照
+
+| 列 | 说明 |
+|---|---|
+| `ts_ms` / `server_id` | 采样时间与节点 |
+| `gpu_index` / `pid` | 显卡序号与进程 PID |
+| `user` / `type` | 进程用户与类型（compute / graphics） |
+| `gpu_mem` | 该进程占用的显存（MiB） |
+| `cpu_percent` / `mem_percent` | 进程 CPU / 系统内存占用 |
+| `cwd` / `cmd` | 工作目录与完整命令行 |
+
 **`events`** — 告警事件
 
 | 列 | 说明 |
@@ -685,14 +698,14 @@ node tests/js_smoke.js
 node --check static/monitor.js
 ```
 
-当前状态：**67 项 pytest 全部通过**，Node DOM stub 冒烟通过。
+当前状态：**73 项 pytest 全部通过**，Node DOM stub 冒烟通过。
 
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `test_parser.py` | `N/A`、管道符、7 列 `w`、GPU/进程/网络解析 |
 | `test_security.py` | 口令哈希、登录、CSRF、限流、启动策略、CLI 改密 |
 | `test_reliability.py` | 请求超时、随机分隔符、调度与配置校验 |
-| `test_storage.py` | 节流落盘、事件去重、三个数据 API |
+| `test_storage.py` | 节流落盘、事件去重、GPU 进程历史聚合、数据 API |
 | `test_frontend.py` | 静态资源、CSP、缓存头、模块拆分、Node 检查 |
 | `js_smoke.js` | 19 个关键函数、时间格式化、坐标轴刻度、曲线显隐 |
 

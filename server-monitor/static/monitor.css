@@ -774,6 +774,12 @@ body{
 .hist-table tbody tr:hover{background:var(--accent-soft)}
 .hist-table tbody tr:last-child td{border-bottom:0}
 .hist-table .peak{color:var(--danger);font-weight:500}
+.gpu-usage-summary{font-size:.82rem;color:var(--text2);padding:.2rem 0 .8rem}
+.gpu-usage-table td{white-space:normal;vertical-align:top}
+.gpu-usage-cmd{max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.gpu-usage-cwd{margin-top:3px;font-size:.7rem;color:var(--text3);max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.gpu-usage-sub{display:block;font-size:.7rem;color:var(--text3)}
+.gpu-usage-more{padding:.6rem 0 0;font-size:.74rem;color:var(--text3);text-align:right}
 .hist-table tfoot td{background:var(--bg-muted);font-weight:500;border-top:1px solid var(--border);border-bottom:0}
 .hist-stat-row td:first-child{color:var(--text2)}
 

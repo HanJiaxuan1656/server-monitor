@@ -78,6 +78,52 @@ def test_event_dedup_and_ack(fresh_storage):
     assert storage.get_events(unread_only=True)[0] == []
 
 
+def _gpu_sample(command='python train.py --x 1', gpu_mem=8000):
+    return {
+        'timestamp_ms': int(time.time() * 1000),
+        'cpu': {'usage': 12.5},
+        'memory': {'percent': 40.0},
+        'network': {'rx_bps': 1024.0, 'tx_bps': 512.0},
+        'gpus': [{
+            'index': 0, 'utilization': 88, 'temperature': 70,
+            'memory_used': 8000, 'memory_total': 24576,
+            'processes': [{
+                'pid': 1234, 'user': 'alice', 'gpu_memory': gpu_mem,
+                'type': 'compute', 'cpu_percent': 30.0, 'mem_percent': 5.0,
+                'cwd': '/home/alice/exp', 'command': command,
+            }],
+        }],
+    }
+
+
+def test_gpu_process_history_recorded_and_aggregated(fresh_storage):
+    assert storage.record_sample('182', _gpu_sample(), now_mono=100.0) is True
+    assert storage.record_sample('182', _gpu_sample(gpu_mem=16000), now_mono=102.0) is True
+    items = storage.get_gpu_usage('182', hours=1)
+    assert len(items) == 1
+    item = items[0]
+    assert item['user'] == 'alice'
+    assert item['pid'] == 1234
+    assert item['command'] == 'python train.py --x 1'
+    assert item['cwd'] == '/home/alice/exp'
+    assert item['samples'] == 2
+    assert item['peak_gpu_mem'] == 16000
+    assert item['last_gpu_mem'] == 16000
+    assert item['duration_ms'] >= 1000
+
+
+def test_gpu_usage_api_returns_grouped_items(client, fresh_storage):
+    storage.record_sample('182', _gpu_sample(command='python a.py'), now_mono=100.0)
+    storage.record_sample('182', _gpu_sample(command='python b.py'), now_mono=102.0)
+    r = client.get('/api/gpu-usage/182?hours=2')
+    assert r.status_code == 200
+    payload = r.get_json()
+    assert payload['hours'] == 2
+    assert len(payload['items']) == 2
+    assert {x['command'] for x in payload['items']} == {'python a.py', 'python b.py'}
+    assert client.get('/api/gpu-usage/nope').status_code == 404
+
+
 def test_persistent_dedup_survives_memory_reset(fresh_storage):
     kwargs = {'dedup_seconds': 86400, 'persistent': True}
     assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is True
