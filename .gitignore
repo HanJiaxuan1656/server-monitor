@@ -7,6 +7,7 @@ server-monitor/auth.local.json
 server-monitor/.env
 .env
 server-monitor/monitor.db
+server-monitor/monitor.db.bak-*
 server-monitor/monitor.db-wal
 server-monitor/monitor.db-shm
 server-monitor/*.log

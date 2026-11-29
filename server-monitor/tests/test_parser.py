@@ -4,6 +4,8 @@ import json
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import app as monitor_app
@@ -290,4 +292,155 @@ def test_tofu_known_hosts_merges_concurrent_writes(tmp_path):
     verifier.load_host_keys(str(kh))
     assert '10.0.0.1' in verifier.get_host_keys()
     assert '10.0.0.2' in verifier.get_host_keys()
+
+
+def _raw_metrics(cpu="cpu 200 0 0 800 0 0 0 0",
+                 cpu_prev="cpu 100 0 0 700 0 0 0 0",
+                 memory="MemTotal: 1000 kB\nMemAvailable: 500 kB",
+                 network="eth0: 200 0 0 0 0 0 0 0 400 0 0 0 0 0 0 0",
+                 gpu=None):
+    sections = [("cpu_stat_prev", cpu_prev), ("cpu_stat", cpu),
+                ("meminfo", memory), ("net_dev", network), ("gpu_info", gpu)]
+    return "".join("##S:%s##\n%s\n" % (name, value)
+                   for name, value in sections if value is not None) + "##S:end##\n"
+
+
+@pytest.mark.parametrize("previous,current,valid", [
+    ("cpu 100 0 0 700", "cpu 200 0 0 800", True),
+    (None, "cpu 200 0 0 800", False),
+    ("cpu 100 0 0 700", None, False),
+    ("cpu 100 0 0 700", "cpu 100 0 0 700", False),
+    ("cpu 100 0 0 700", "cpu 90 0 0 600", False),
+    ("cpu 100 0 0 700", "cpu 400 0 0 600", False),
+    ("cpu 100 0 0 700", "cpu 50 0 0 900", False),
+    ("cpu 100 0 0 700 0", "cpu 200 0 0 800 -1", False),
+])
+def test_cpu_usage_validity_requires_sensible_two_sample_delta(previous, current, valid):
+    data, _, _ = monitor_app.parse_server_data(
+        _raw_metrics(cpu=current, cpu_prev=previous), "n1", now_mono=1)
+    assert data["cpu"].get("usage_valid") is valid
+    assert isinstance(data["cpu"]["usage"], (int, float))
+
+
+@pytest.mark.parametrize("memory,valid", [
+    (None, False),
+    ("", False),
+    ("MemTotal: 1000 kB", False),
+    ("MemTotal: 0 kB\nMemAvailable: 0 kB", False),
+    ("MemTotal: 1000 kB\nMemAvailable: -5 kB", False),
+    ("MemTotal: 1000 kB\nMemAvailable: 1001 kB", False),
+    ("MemTotal: 1000 kB\nMemAvailable: 0 kB", True),
+    ("MemTotal: 1000 kB\nMemFree: 500 kB\nCached: 100 kB", True),
+])
+def test_memory_percentage_validity_requires_trustworthy_input(memory, valid):
+    data, _, _ = monitor_app.parse_server_data(_raw_metrics(memory=memory), "n1")
+    assert data["memory"].get("percent_valid") is valid
+    assert isinstance(data["memory"]["percent"], (int, float))
+
+
+@pytest.mark.parametrize("util,used,total,util_valid,memory_valid", [
+    ("N/A", "N/A", "100", False, False),
+    ("[Not Supported]", "10", "N/A", False, False),
+    ("nan", "nan", "100", False, False),
+    ("inf", "10", "inf", False, False),
+    ("-1", "-1", "100", False, False),
+    ("101", "101", "100", False, False),
+    ("95", "0", "0", True, False),
+    ("0", "0", "100", True, True),
+    ("100", "100", "100", True, True),
+])
+def test_gpu_alert_metric_validity_preserves_numeric_fallbacks(
+        util, used, total, util_valid, memory_valid):
+    gpu = "0, PCI:0, GPU, 40, 20, 50, 100, %s, %s, %s" % (used, total, util)
+    data, _, _ = monitor_app.parse_server_data(_raw_metrics(gpu=gpu), "n1")
+    parsed = data["gpus"][0]
+    assert parsed.get("utilization_valid") is util_valid
+    assert parsed.get("memory_valid") is memory_valid
+    for field in ("utilization", "memory_used", "memory_total"):
+        assert isinstance(parsed[field], (int, float))
+
+
+@pytest.mark.parametrize("used,total,util,expected", [
+    ("90.0", "100.0", "95.0", (90.0, 100.0, 95.0)),
+    ("0.5", "1.0", "0.5", (0.5, 1.0, 0.5)),
+    ("90.5", "100.5", "95.5", (90.5, 100.5, 95.5)),
+])
+def test_gpu_decimal_strings_preserve_the_values_checked_for_validity(used, total, util, expected):
+    gpu = "0, PCI:0, GPU, 40, 20, 50, 100, %s, %s, %s" % (used, total, util)
+    data, _, _ = monitor_app.parse_server_data(_raw_metrics(gpu=gpu), "n1")
+    parsed = data["gpus"][0]
+    assert (parsed["memory_used"], parsed["memory_total"], parsed["utilization"]) == expected
+    assert parsed["memory_valid"] is True
+    assert parsed["utilization_valid"] is True
+
+
+@pytest.mark.parametrize("raw", ["N/A", "nan", "inf"])
+def test_gpu_unknown_or_nonfinite_metric_values_keep_zero_fallbacks(raw):
+    gpu = "0, PCI:0, GPU, 40, 20, 50, 100, %s, %s, %s" % (raw, raw, raw)
+    data, _, _ = monitor_app.parse_server_data(_raw_metrics(gpu=gpu), "n1")
+    parsed = data["gpus"][0]
+    assert (parsed["memory_used"], parsed["memory_total"], parsed["utilization"]) == (0, 0, 0)
+    assert parsed["memory_valid"] is False
+    assert parsed["utilization_valid"] is False
+
+
+def test_network_validity_requires_baseline_and_tracks_directions_independently():
+    first, _, previous = monitor_app.parse_server_data(_raw_metrics(), "n1", now_mono=1)
+    assert first["network"].get("rx_valid") is False
+    assert first["network"].get("tx_valid") is False
+    reset_rx = "eth0: 100 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0"
+    data, _, sample = monitor_app.parse_server_data(
+        _raw_metrics(network=reset_rx), "n1", prev_sample=previous, now_mono=3)
+    assert data["network"]["rx_valid"] is False
+    assert data["network"]["tx_valid"] is True
+    assert data["network"]["tx_bps"] == 100
+    reset_tx = "eth0: 300 0 0 0 0 0 0 0 500 0 0 0 0 0 0 0"
+    data, _, _ = monitor_app.parse_server_data(
+        _raw_metrics(network=reset_tx), "n1", prev_sample=sample, now_mono=5)
+    assert data["network"]["rx_valid"] is True
+    assert data["network"]["tx_valid"] is False
+    assert data["network"]["rx_bps"] == 100
+
+
+@pytest.mark.parametrize("network", [None, "", "eth0: malformed",
+    "eth0: N/A 0 0 0 0 0 0 0 N/A 0 0 0 0 0 0 0"])
+def test_missing_network_sample_cannot_bridge_recovery_baseline(network):
+    _, _, previous = monitor_app.parse_server_data(_raw_metrics(), "n1", now_mono=1)
+    missing, _, gap = monitor_app.parse_server_data(
+        _raw_metrics(network=network), "n1", prev_sample=previous, now_mono=3)
+    assert missing["network"].get("rx_valid") is False
+    assert missing["network"].get("tx_valid") is False
+    returned, _, sample = monitor_app.parse_server_data(
+        _raw_metrics(), "n1", prev_sample=gap, now_mono=5)
+    assert returned["network"]["rx_valid"] is False
+    assert returned["network"]["tx_valid"] is False
+    stable, _, _ = monitor_app.parse_server_data(
+        _raw_metrics(), "n1", prev_sample=sample, now_mono=7)
+    assert stable["network"]["rx_valid"] is True
+    assert stable["network"]["tx_valid"] is True
+
+
+@pytest.mark.parametrize("now", [0, 1, 1.01, float("nan"), float("inf")])
+def test_network_invalid_interval_never_supplies_valid_rate(now):
+    _, _, previous = monitor_app.parse_server_data(_raw_metrics(), "n1", now_mono=1)
+    data, _, _ = monitor_app.parse_server_data(
+        _raw_metrics(), "n1", prev_sample=previous, now_mono=now)
+    assert data["network"].get("rx_valid") is False
+    assert data["network"].get("tx_valid") is False
+
+
+def test_malformed_network_direction_and_interface_changes_invalidate_only_trustworthy_deltas():
+    _, _, previous = monitor_app.parse_server_data(_raw_metrics(), "n1", now_mono=1)
+    malformed = "eth0: N/A 0 0 0 0 0 0 0 600 0 0 0 0 0 0 0"
+    data, _, _ = monitor_app.parse_server_data(
+        _raw_metrics(network=malformed), "n1", prev_sample=previous, now_mono=3)
+    assert data["network"].get("rx_valid") is False
+    assert data["network"].get("tx_valid") is True
+    assert data["network"]["tx_bps"] == 100
+    changed = "eth1: 200 0 0 0 0 0 0 0 400 0 0 0 0 0 0 0"
+    data, _, _ = monitor_app.parse_server_data(
+        _raw_metrics(network=changed), "n1", prev_sample=previous, now_mono=3)
+    assert data["network"]["rx_valid"] is False
+    assert data["network"]["tx_valid"] is False
+    assert monitor_app.parse_net_dev(changed.splitlines()) == (200, 400)
 

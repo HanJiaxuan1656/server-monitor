@@ -1,7 +1,10 @@
 """SQLite 历史持久化、事件告警与第三批接线回归测试"""
+import io
 import os
 import pathlib
+import sqlite3
 import sys
+import threading
 import time
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,14 +24,24 @@ def fresh_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, '_latched', set())
     monkeypatch.setattr(storage, '_initialized', False)
     monkeypatch.setattr(monitor_app, '_active_health', {})
+    monkeypatch.setattr(monitor_app, '_alert_pending', {}, raising=False)
+    monkeypatch.setattr(monitor_app, '_recovery_pending', {})
+    monkeypatch.setattr(monitor_app, '_storage_maintenance_stop', threading.Event(), raising=False)
+    monkeypatch.setattr(monitor_app, '_storage_maintenance_thread', None, raising=False)
     db = tmp_path / 'monitor.db'
     storage.init_storage({
         'storage_path': str(db),
         'storage_interval': 1,
         'history_retention_days': 7,
     }, str(tmp_path))
-    yield db
-    storage._initialized = False
+    try:
+        yield db
+    finally:
+        monitor_app._storage_maintenance_stop.set()
+        worker = monitor_app._storage_maintenance_thread
+        if worker:
+            worker.join(timeout=1)
+        storage._initialized = False
 
 
 @pytest.fixture
@@ -47,6 +60,20 @@ def _sample(ts_ms=None):
         'gpus': [{'index': 0, 'utilization': 55, 'temperature': 60,
                   'memory_used': 8000, 'memory_total': 24576}],
     }
+
+
+@pytest.fixture
+def alert_clock(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(monitor_app.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setitem(monitor_app.CONFIG, 'alert_trigger_minutes', 5)
+    return clock
+
+
+def _sustain_health_warning(clock, server_id, data):
+    monitor_app.evaluate_health_events(server_id, data)
+    clock[0] += 300
+    monitor_app.evaluate_health_events(server_id, data)
 
 
 def test_init_storage_creates_schema(fresh_storage):
@@ -78,6 +105,288 @@ def test_event_dedup_and_ack(fresh_storage):
     assert unread == 0
     assert all(r['acknowledged'] == 1 for r in rows)
     assert storage.get_events(unread_only=True)[0] == []
+
+
+def test_add_event_write_failures_do_not_poison_dedup_state(fresh_storage, monkeypatch):
+    real_execute = storage._execute
+    key = ('n1', 'ordinary')
+
+    def fail_insert(query, *args, **kwargs):
+        if query.startswith('INSERT INTO events'):
+            raise sqlite3.OperationalError('disk unavailable')
+        return real_execute(query, *args, **kwargs)
+
+    monkeypatch.setattr(storage, '_execute', fail_insert)
+    assert storage.add_event('n1', 'warning', 'ordinary', 'failed') is None
+    assert key not in storage._event_seen
+    monkeypatch.setattr(storage, '_execute', real_execute)
+    assert storage.add_event('n1', 'warning', 'ordinary', 'retry') is True
+
+
+def test_add_latched_event_select_and_insert_failures_are_retryable(fresh_storage, monkeypatch):
+    real_execute = storage._execute
+    key = ('n1', 'latched')
+
+    def fail_select(query, *args, **kwargs):
+        if query.startswith('SELECT id FROM events'):
+            raise sqlite3.OperationalError('database is locked')
+        return real_execute(query, *args, **kwargs)
+
+    monkeypatch.setattr(storage, '_execute', fail_select)
+    assert storage.add_event('n1', 'warning', 'latched', 'first', latch=True) is None
+    assert key not in storage._latched
+
+    def fail_insert(query, *args, **kwargs):
+        if query.startswith('INSERT INTO events'):
+            raise sqlite3.OperationalError('disk unavailable')
+        return real_execute(query, *args, **kwargs)
+
+    monkeypatch.setattr(storage, '_execute', fail_insert)
+    assert storage.add_event('n1', 'warning', 'latched', 'second', latch=True) is None
+    assert key not in storage._latched
+    monkeypatch.setattr(storage, '_execute', real_execute)
+    assert storage.add_event('n1', 'warning', 'latched', 'retry', latch=True) is True
+
+
+def test_persistent_event_select_failure_is_retryable(fresh_storage, monkeypatch):
+    real_execute = storage._execute
+
+    def fail_select(query, *args, **kwargs):
+        if query.startswith('SELECT ts_ms FROM events'):
+            raise sqlite3.OperationalError('database unavailable')
+        return real_execute(query, *args, **kwargs)
+
+    monkeypatch.setattr(storage, '_execute', fail_select)
+    assert storage.add_event('n1', 'warning', 'persistent', 'test', persistent=True) is None
+    assert ('n1', 'persistent') not in storage._event_seen
+    monkeypatch.setattr(storage, '_execute', real_execute)
+    assert storage.add_event('n1', 'warning', 'persistent', 'retry', persistent=True) is True
+
+
+def test_disabled_storage_reports_event_write_unavailable(monkeypatch):
+    monkeypatch.setattr(storage, '_initialized', False)
+    assert storage.add_event('n1', 'warning', 'offline', 'test', latch=True) is None
+
+
+def test_health_warning_retries_after_storage_recovers(fresh_storage, monkeypatch, alert_clock):
+    hot = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 88}], 'disks': []}
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(storage, '_initialized', False)
+        _sustain_health_warning(alert_clock, 'n1', hot)
+    assert 'gpu_temp_0' not in monitor_app._active_health.get('n1', set())
+    monitor_app.evaluate_health_events('n1', hot)
+    assert [row['kind'] for row in storage.get_events()[0]] == ['gpu_temp_0']
+
+
+def test_collection_stays_online_and_retries_alert_after_event_select_failure(fresh_storage, monkeypatch, alert_clock):
+    for name in ('server_cache', 'static_cache', 'prev_samples', 'history_cache',
+                 'last_probe_mono', 'server_locks'):
+        monkeypatch.setattr(monitor_app, name, {})
+    monkeypatch.setattr(monitor_app, 'SERVERS', {
+        'n1': {'name': 'Fake node', 'host': '127.0.0.1'},
+    })
+    monkeypatch.setitem(monitor_app.CONFIG, 'gpu_temp_threshold', 80)
+    closed = []
+    data = _sample()
+    data.update({
+        'status': 'online', 'server_id': 'n1', 'name': 'Fake node',
+        'host': '127.0.0.1', 'timestamp': '12:00:00', 'disks': [],
+    })
+    data['gpus'][0]['temperature'] = 88
+
+    class FakeSSHClient:
+        def exec_command(self, command, timeout):
+            return None, io.BytesIO(b'fake collected output'), None
+
+    def parse(output, server_id, **kwargs):
+        assert output == 'fake collected output'
+        assert server_id == 'n1'
+        return dict(data), {'hostname': 'fake-node'}, {'cpu_stat': [1, 2, 3]}
+
+    real_execute = storage._execute
+
+    def fail_event_select(query, *args, **kwargs):
+        if query.startswith('SELECT id FROM events'):
+            raise sqlite3.OperationalError('event storage temporarily locked')
+        return real_execute(query, *args, **kwargs)
+
+    monkeypatch.setattr(monitor_app, 'get_ssh_client', lambda sid: FakeSSHClient())
+    monkeypatch.setattr(monitor_app, '_close_ssh_client', lambda sid: closed.append(sid))
+    monkeypatch.setattr(monitor_app, 'parse_server_data', parse)
+    monkeypatch.setattr(storage, '_execute', fail_event_select)
+
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    alert_clock[0] += 300
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    assert monitor_app.server_cache['n1']['status'] == 'online'
+    assert not closed
+    assert storage.get_events()[0] == []
+
+    monkeypatch.setattr(storage, '_execute', real_execute)
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    assert monitor_app.server_cache['n1']['status'] == 'online'
+    assert not closed
+    assert [row['kind'] for row in storage.get_events()[0]] == ['gpu_temp_0']
+
+
+def test_blocked_event_sql_does_not_block_sample_writes(fresh_storage, monkeypatch):
+    real_execute = storage._execute
+    event_query_started = threading.Event()
+    release_event_query = threading.Event()
+    sample_query_started = threading.Event()
+    results = {}
+
+    def execute(query, *args, **kwargs):
+        if query.startswith('SELECT id FROM events'):
+            event_query_started.set()
+            release_event_query.wait(2)
+        elif query.startswith('INSERT INTO samples'):
+            sample_query_started.set()
+        return real_execute(query, *args, **kwargs)
+
+    monkeypatch.setattr(storage, '_execute', execute)
+    event_worker = threading.Thread(target=lambda: results.update(event=storage.add_event(
+        'n1', 'warning', 'offline', 'test', latch=True,
+    )), daemon=True)
+    sample_worker = threading.Thread(target=lambda: results.update(sample=storage.record_sample(
+        'n2', _sample(), now_mono=100.0,
+    )), daemon=True)
+    event_worker.start()
+    try:
+        assert event_query_started.wait(1)
+        sample_worker.start()
+        assert sample_query_started.wait(1)
+    finally:
+        release_event_query.set()
+        event_worker.join(timeout=3)
+        if sample_worker.ident is not None:
+            sample_worker.join(timeout=3)
+    assert results == {'event': True, 'sample': True}
+
+
+def test_failed_recovery_preserves_latch_and_retries_next_safe_tick(fresh_storage):
+    key = ('n1', 'gpu_temp_0')
+    assert storage.add_event('n1', 'warning', key[1], 'hot', latch=True) is True
+    assert monitor_app._note_recovery(*key) == 0
+    monitor_app._recovery_pending[key] -= monitor_app._alert_recovery_seconds(key[1]) + 1
+    since = monitor_app._recovery_pending[key]
+    storage._execute(
+        "CREATE TRIGGER reject_resolve BEFORE UPDATE ON events "
+        "BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END"
+    )
+
+    assert monitor_app._note_recovery(*key) is None
+    assert key in storage._latched
+    assert monitor_app._recovery_pending[key] == since
+    storage._execute('DROP TRIGGER reject_resolve')
+    assert monitor_app._note_recovery(*key) == 1
+    assert key not in storage._latched
+    assert key not in monitor_app._recovery_pending
+    assert storage._execute('SELECT resolved FROM events', fetch=True) == [{'resolved': 1}]
+
+
+def test_cleanup_failure_rolls_back_all_retention_deletes(fresh_storage):
+    old_ts = int((time.time() - 10 * 86400) * 1000)
+    storage._execute(
+        'INSERT INTO samples (server_id, ts_ms, cpu, mem) VALUES (?, ?, ?, ?)',
+        ('n1', old_ts, 1, 1),
+    )
+    storage._execute(
+        'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid) VALUES (?, ?, ?, ?)',
+        ('n1', old_ts, 0, 1),
+    )
+    conn = sqlite3.connect(str(fresh_storage))
+    try:
+        conn.execute(
+            "CREATE TRIGGER reject_gpu_cleanup BEFORE DELETE ON gpu_procs "
+            "BEGIN SELECT RAISE(ABORT, 'cleanup rejected'); END"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    storage.cleanup()
+    rows = storage._execute('SELECT ts_ms FROM samples WHERE server_id = ?', ('n1',), fetch=True)
+    assert rows == [{'ts_ms': old_ts}]
+
+
+def test_storage_maintenance_runs_cleanup_and_stops_on_shutdown(fresh_storage, monkeypatch):
+    cleaned = threading.Event()
+    monkeypatch.setattr(monitor_app, '_STORAGE_MAINTENANCE_INTERVAL', 0.001, raising=False)
+    monkeypatch.setattr(monitor_app.storage, 'cleanup', cleaned.set)
+    monkeypatch.setattr(monitor_app.ssh_manager, 'close_all', lambda: None)
+
+    monitor_app.start_storage_maintenance()
+    assert cleaned.wait(1)
+    worker = monitor_app._storage_maintenance_thread
+    monitor_app.shutdown_resources()
+    assert monitor_app._storage_maintenance_stop.is_set()
+    assert worker is not None and not worker.is_alive()
+
+
+def test_cleanup_removes_only_expired_rows_from_each_table(fresh_storage):
+    now = int(time.time() * 1000)
+    old = now - 10 * 86400 * 1000
+    for ts in (old, now):
+        storage._execute(
+            'INSERT INTO samples (server_id, ts_ms) VALUES (?, ?)', ('n1', ts),
+        )
+        storage._execute(
+            'INSERT INTO events (ts_ms, server_id, level, kind, message) VALUES (?, ?, ?, ?, ?)',
+            (ts, 'n1', 'info', 'test', 'test'),
+        )
+        storage._execute(
+            'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid) VALUES (?, ?, ?, ?)',
+            ('n1', ts, 0, 1),
+        )
+    storage.cleanup()
+    for table in ('samples', 'events', 'gpu_procs'):
+        assert storage._execute('SELECT ts_ms FROM ' + table, fetch=True) == [{'ts_ms': now}]
+
+
+def test_maintenance_survives_cleanup_error(fresh_storage, monkeypatch):
+    retried = threading.Event()
+    attempts = []
+
+    def cleanup():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise sqlite3.OperationalError('temporary failure')
+        retried.set()
+
+    monkeypatch.setattr(monitor_app, '_STORAGE_MAINTENANCE_INTERVAL', 0.001)
+    monkeypatch.setattr(monitor_app.storage, 'cleanup', cleanup)
+    monitor_app.start_storage_maintenance()
+    assert retried.wait(1)
+
+
+def test_blocked_cleanup_does_not_block_collector_tick(fresh_storage, monkeypatch):
+    cleaning = threading.Event()
+    release = threading.Event()
+    tick_done = threading.Event()
+
+    def cleanup():
+        cleaning.set()
+        release.wait(2)
+
+    def tick():
+        assert monitor_app.collector_tick(now=100.0) == []
+        tick_done.set()
+
+    monkeypatch.setattr(monitor_app, '_STORAGE_MAINTENANCE_INTERVAL', 0.001)
+    monkeypatch.setattr(monitor_app.storage, 'cleanup', cleanup)
+    monkeypatch.setattr(monitor_app, 'SERVERS', {})
+    monkeypatch.setattr(monitor_app, '_inflight', {})
+    monitor_app.start_storage_maintenance()
+    tick_thread = threading.Thread(target=tick, daemon=True)
+    try:
+        assert cleaning.wait(1)
+        tick_thread.start()
+        assert tick_done.wait(1)
+    finally:
+        release.set()
+        if tick_thread.ident is not None:
+            tick_thread.join(timeout=1)
 
 
 def _gpu_sample(command='python train.py --x 1', gpu_mem=8000):
@@ -126,6 +435,96 @@ def test_gpu_usage_api_returns_grouped_items(client, fresh_storage):
     assert client.get('/api/gpu-usage/nope').status_code == 404
 
 
+def _insert_gpu_rows(rows):
+    storage._execute(
+        'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
+        'type, cpu_percent, mem_percent, cwd, cmd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        rows,
+    )
+
+
+def test_gpu_history_limit_applies_after_complete_window_aggregation(fresh_storage):
+    now = int(time.time() * 1000)
+    _insert_gpu_rows([
+        ('n1', now - 2000, 0, 11, 'alice', 9000, 'compute', 80, 12, '/early', 'a'),
+        ('n1', now - 1000, 0, 22, 'bob', 500, 'compute', 1, 1, '/other', 'b'),
+        ('n1', now, 0, 11, 'alice', 1000, 'graphics', 2, 3, '/latest', 'a'),
+    ])
+    items = storage.get_gpu_usage('n1', hours=1, limit=1)
+    assert len(items) == 1
+    assert items[0] == {
+        'gpu_index': 0, 'pid': 11, 'user': 'alice', 'command': 'a',
+        'cwd': '/latest', 'type': 'graphics', 'first_seen': now - 2000,
+        'last_seen': now, 'samples': 2, 'peak_gpu_mem': 9000,
+        'last_gpu_mem': 1000, 'peak_cpu': 80, 'peak_mem': 12, 'duration_ms': 2000,
+    }
+    page = storage.get_gpu_usage_page('n1', hours=1, limit=1)
+    assert page == {'items': items, 'total': 2, 'truncated': True}
+
+
+def test_gpu_history_default_limit_covers_more_than_60000_snapshots(fresh_storage):
+    now = int(time.time() * 1000)
+    first_seen = now - 600010
+    rows = [
+        ('n1', first_seen + i * 10, 0, 11, 'alice', 1000,
+         'compute', 2, 3, '/job', 'long-running')
+        for i in range(60000)
+    ]
+    # 超出旧版快照上限的行包含峰值，随后还有一个刚出现的任务。
+    rows.extend([
+        ('n1', now - 10, 0, 11, 'alice', 16000, 'compute', 95, 15, '/job', 'long-running'),
+        ('n1', now, 0, 22, 'bob', 500, 'compute', 1, 1, '/new', 'recent'),
+    ])
+    _insert_gpu_rows(rows)
+
+    items = storage.get_gpu_usage('n1', hours=1)
+    assert [item['command'] for item in items] == ['recent', 'long-running']
+    task = items[1]
+    assert task['first_seen'] == first_seen
+    assert task['last_seen'] == now - 10
+    assert task['samples'] == 60001
+    assert task['peak_gpu_mem'] == 16000
+    assert task['last_gpu_mem'] == 16000
+    assert task['peak_cpu'] == 95
+    assert task['peak_mem'] == 15
+
+
+def test_gpu_history_latest_row_ties_use_insert_order(fresh_storage):
+    now = int(time.time() * 1000)
+    _insert_gpu_rows([
+        ('n1', now, 0, 11, 'old', 9000, 'graphics', 80, 12, '/old', 'a'),
+        ('n1', now, 0, 11, 'new', 1000, 'compute', 2, 3, '/new', 'a'),
+        ('n1', now - 7200 * 1000, 0, 11, 'outside', 99999, 'compute', 99, 99, '/outside', 'a'),
+        ('other', now, 0, 11, 'outside', 99999, 'compute', 99, 99, '/outside', 'a'),
+    ])
+    page = storage.get_gpu_usage_page('n1', hours=1, limit=10)
+    assert page['total'] == 1
+    assert page['truncated'] is False
+    item = page['items'][0]
+    assert (item['user'], item['cwd'], item['type'], item['last_gpu_mem']) == ('new', '/new', 'graphics', 1000)
+    assert (item['samples'], item['peak_gpu_mem'], item['peak_cpu'], item['peak_mem']) == (2, 9000, 80, 12)
+
+
+def test_gpu_history_retains_latest_valid_metadata_per_field(fresh_storage):
+    now = int(time.time() * 1000)
+    _insert_gpu_rows([
+        ('n1', now - 1000, 0, 11, 'alice', 9000, 'graphics', 80, 12, '/job', 'a'),
+        ('n1', now, 0, 11, 'unknown', 1000, 'compute', 2, 3, '', 'a'),
+    ])
+    item = storage.get_gpu_usage('n1', hours=1)[0]
+    assert (item['user'], item['cwd'], item['type']) == ('alice', '/job', 'graphics')
+    assert (item['last_seen'], item['last_gpu_mem'], item['samples']) == (now, 1000, 2)
+
+
+def test_gpu_usage_api_exposes_group_total_and_truncation(client, fresh_storage):
+    storage.record_sample('182', _gpu_sample(command='python a.py'), now_mono=100.0)
+    storage.record_sample('182', _gpu_sample(command='python b.py'), now_mono=102.0)
+    payload = client.get('/api/gpu-usage/182?hours=2&limit=1').get_json()
+    assert len(payload['items']) == 1
+    assert payload['total'] == 2
+    assert payload['truncated'] is True
+
+
 def test_persistent_dedup_survives_memory_reset(fresh_storage):
     kwargs = {'dedup_seconds': 86400, 'persistent': True}
     assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is True
@@ -135,7 +534,7 @@ def test_persistent_dedup_survives_memory_reset(fresh_storage):
     assert len(rows) == 1
 
 
-def test_health_warning_latches_until_recovery(monkeypatch):
+def test_health_warning_latches_until_recovery(monkeypatch, alert_clock):
     added = []
     resolved = []
 
@@ -151,19 +550,62 @@ def test_health_warning_latches_until_recovery(monkeypatch):
     hot = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 88}], 'disks': []}
     normal = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 60}], 'disks': []}
 
-    monitor_app.evaluate_health_events('n1', hot)
+    _sustain_health_warning(alert_clock, 'n1', hot)
     monitor_app.evaluate_health_events('n1', hot)
     assert len(added) == 1
     assert added[0][1]['latch'] is True
 
+    # 刚回到安全区时闩锁仍保持，需持续 10 分钟才解锁
+    monitor_app.evaluate_health_events('n1', normal)
+    assert not resolved
+    monitor_app._recovery_pending[('n1', 'gpu_temp_0')] -= monitor_app._alert_recovery_seconds('gpu_temp_0') + 1
     monitor_app.evaluate_health_events('n1', normal)
     assert ('n1', 'gpu_temp_0') in resolved
 
-    monitor_app.evaluate_health_events('n1', hot)
+    _sustain_health_warning(alert_clock, 'n1', hot)
     assert len(added) == 2
 
 
-def test_health_warnings_are_per_server_and_disk_is_silent(monkeypatch):
+def test_temperature_flapping_does_not_spam_alerts(fresh_storage, monkeypatch, alert_clock):
+    """温度在阈值附近抖动只告警一次，连续 10 分钟安全才解锁。"""
+    resolved = []
+    real_resolve = storage.resolve_event
+    monkeypatch.setattr(
+        monitor_app.storage, 'resolve_event',
+        lambda sid, kind: resolved.append((sid, kind)) or real_resolve(sid, kind),
+    )
+
+    hot = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 81}], 'disks': []}
+    edge = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 80}], 'disks': []}
+    safe = {'name': 'n1', 'gpus': [{'index': 0, 'temperature': 76}], 'disks': []}
+
+    _sustain_health_warning(alert_clock, 'n1', hot)
+    for payload in (hot, edge, hot, edge, hot):
+        monitor_app.evaluate_health_events('n1', payload)
+    rows, _ = storage.get_events()
+    assert len([r for r in rows if r['kind'] == 'gpu_temp_0']) == 1
+    assert not resolved
+
+    # 进入安全线但未满 10 分钟：不解锁
+    monitor_app.evaluate_health_events('n1', safe)
+    assert not resolved
+    # 中途回升：重置计时
+    monitor_app.evaluate_health_events('n1', hot)
+    monitor_app.evaluate_health_events('n1', safe)
+    assert not resolved
+
+    # 连续满 10 分钟：解锁
+    monitor_app._recovery_pending[('n1', 'gpu_temp_0')] -= monitor_app._alert_recovery_seconds('gpu_temp_0') + 1
+    monitor_app.evaluate_health_events('n1', safe)
+    assert ('n1', 'gpu_temp_0') in resolved
+
+    # 解锁后再次超温：重新告警
+    _sustain_health_warning(alert_clock, 'n1', hot)
+    rows, _ = storage.get_events()
+    assert len([r for r in rows if r['kind'] == 'gpu_temp_0']) == 2
+
+
+def test_health_warnings_are_per_server_and_disk_is_silent(monkeypatch, alert_clock):
     added = []
     monkeypatch.setattr(
         monitor_app.storage, 'add_event',
@@ -172,12 +614,30 @@ def test_health_warnings_are_per_server_and_disk_is_silent(monkeypatch):
     monkeypatch.setattr(monitor_app.storage, 'resolve_event', lambda sid, kind: 0)
 
     full = {'name': 'node', 'gpus': [], 'disks': [{'mount': '/', 'percent': 95}]}
-    monitor_app.evaluate_health_events('47', full)
-    monitor_app.evaluate_health_events('182', full)
+    _sustain_health_warning(alert_clock, '47', full)
+    _sustain_health_warning(alert_clock, '182', full)
 
     assert [args[0] for args, _ in added] == ['47', '182']
     assert all(kwargs['latch'] is True and kwargs['log'] is False
                for _, kwargs in added)
+
+
+def test_each_alert_kind_has_its_own_recovery_gate(monkeypatch):
+    monkeypatch.setitem(monitor_app.CONFIG, 'offline_recovery_minutes', 2)
+    monkeypatch.setitem(monitor_app.CONFIG, 'gpu_temp_recovery_minutes', 10)
+    monkeypatch.setitem(monitor_app.CONFIG, 'disk_recovery_minutes', 30)
+    assert monitor_app._alert_recovery_seconds('offline') == 2 * 60
+    assert monitor_app._alert_recovery_seconds('gpu_temp_0') == 10 * 60
+    assert monitor_app._alert_recovery_seconds('disk_/') == 30 * 60
+
+
+def test_recovery_gate_is_shared_by_all_alert_kinds(fresh_storage):
+    """离线 / GPU / 磁盘告警共用同一恢复闩：未满时长不解锁。"""
+    for kind in ('offline', 'gpu_temp_0', 'disk_/'):
+        assert storage.add_event('n1', 'warning', kind, 'test', latch=True) is True
+        assert monitor_app._note_recovery('n1', kind) == 0
+        monitor_app._recovery_pending[('n1', kind)] -= monitor_app._alert_recovery_seconds(kind) + 1
+        assert monitor_app._note_recovery('n1', kind) == 1
 
 
 def test_latched_event_survives_until_resolved(fresh_storage):
@@ -197,10 +657,10 @@ def test_latched_event_survives_memory_reset(fresh_storage):
     assert storage.add_event('n1', 'warning', 'disk_/', '根分区 95%', **kwargs) is True
 
 
-def test_health_events_triggered_by_thresholds(fresh_storage, monkeypatch):
+def test_health_events_triggered_by_thresholds(fresh_storage, monkeypatch, alert_clock):
     monkeypatch.setitem(monitor_app.CONFIG, 'gpu_temp_threshold', 80)
     monkeypatch.setitem(monitor_app.CONFIG, 'disk_warn_percent', 90)
-    monitor_app.evaluate_health_events('n1', {
+    _sustain_health_warning(alert_clock, 'n1', {
         'name': 'N1',
         'gpus': [{'index': 0, 'temperature': 88}],
         'disks': [{'mount': '/data', 'percent': 95}],
@@ -216,7 +676,10 @@ def test_api_events_history_and_health(client, fresh_storage):
     assert r.status_code == 200
     assert r.get_json()['unread'] == 1
 
-    ack = client.post('/api/events/ack')
+    assert client.post('/api/events/ack').status_code == 403
+    with client.session_transaction() as browser_session:
+        token = browser_session['csrf_token']
+    ack = client.post('/api/events/ack', headers={'X-CSRF-Token': token})
     assert ack.status_code == 200
     assert ack.get_json()['acknowledged'] == 1
 

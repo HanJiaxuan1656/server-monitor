@@ -4,6 +4,7 @@
 本模块不依赖 Flask、SSH 或任何运行时全局状态，可独立单元测试。
 """
 from datetime import datetime
+import math
 import re
 import time
 
@@ -83,6 +84,11 @@ def parse_optional_float(val):
         return None
 
 
+def _finite_optional_float(val):
+    number = parse_optional_float(val)
+    return number if number is not None and math.isfinite(number) else None
+
+
 def _first(section_lines, default=''):
     return section_lines[0] if section_lines else default
 
@@ -93,7 +99,7 @@ def parse_cpu_stat_line(line):
     if len(parts) < 5 or parts[0] != 'cpu':
         return None
     nums = [safe_int(x, -1) for x in parts[1:]]
-    if any(n < 0 for n in nums[:4]):
+    if any(n < 0 for n in nums[:8]):
         return None
     idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
     # Linux /proc/stat 列顺序: user nice system idle iowait irq softirq steal [guest guest_nice]
@@ -122,10 +128,14 @@ def calc_cpu_usage(prev_stat, curr_stat):
 def parse_meminfo(lines):
     """解析 /proc/meminfo 键值，返回 (memory_dict, swap_dict)，单位字节。"""
     kv = {}
+    trusted = {}
     for line in lines:
         if ':' not in line:
             continue
         key, rest = line.split(':', 1)
+        key = key.strip()
+        match = re.fullmatch(r'\s*(\d+)\s*(?:kB)?\s*', rest)
+        trusted[key] = int(match.group(1)) * 1024 if match else None
         nums = re.findall(r'\d+', rest)
         if nums:
             kv[key.strip()] = int(nums[0]) * 1024
@@ -141,6 +151,16 @@ def parse_meminfo(lines):
         )
     mem_used = max(0, mem_total - mem_avail) if mem_total else 0
     mem_pct = round(mem_used / mem_total * 100, 1) if mem_total else 0.0
+    total_valid = trusted.get('MemTotal') is not None and mem_total > 0
+    if 'MemAvailable' in trusted:
+        percent_valid = (total_valid and trusted['MemAvailable'] is not None
+                         and 0 <= trusted['MemAvailable'] <= mem_total)
+    else:
+        fallback_keys = ('MemFree', 'Buffers', 'Cached', 'SReclaimable')
+        percent_valid = (total_valid and trusted.get('MemFree') is not None
+                         and all(trusted.get(key, 0) is not None
+                                 and 0 <= trusted.get(key, 0) <= mem_total
+                                 for key in fallback_keys))
 
     swap_total = kv.get('SwapTotal', 0)
     swap_free = kv.get('SwapFree', 0)
@@ -154,6 +174,7 @@ def parse_meminfo(lines):
             'free': mem_free,
             'available': mem_avail,
             'percent': mem_pct,
+            'percent_valid': percent_valid,
         },
         {
             'total': swap_total,
@@ -166,9 +187,13 @@ def parse_meminfo(lines):
 
 def parse_net_dev(lines):
     """解析 /proc/net/dev，汇总物理/主网卡收发累计字节 (rx_bytes, tx_bytes)。"""
-    primary_rx, primary_tx = 0, 0
-    fallback_rx, fallback_tx = 0, 0
-    has_primary = False
+    rx, tx, _, _ = _parse_net_counters(lines)
+    return rx, tx
+
+
+def _parse_net_counters(lines):
+    """Retain per-direction validity and interface identity beside numeric totals."""
+    interfaces = []
 
     for line in lines:
         if ':' not in line:
@@ -179,22 +204,20 @@ def parse_net_dev(lines):
             continue
         fields = rest.split()
         if len(fields) < 9:
-            continue
-        rx = safe_int(fields[0], -1)
-        tx = safe_int(fields[8], -1)
-        if rx < 0 or tx < 0:
-            continue
+            rx, tx = -1, -1
+        else:
+            rx = safe_int(fields[0], -1)
+            tx = safe_int(fields[8], -1)
+        interfaces.append((iface, rx, tx))
 
-        fallback_rx += rx
-        fallback_tx += tx
-        if not iface.startswith(IGNORED_NET_PREFIXES):
-            primary_rx += rx
-            primary_tx += tx
-            has_primary = True
-
-    if has_primary:
-        return primary_rx, primary_tx
-    return fallback_rx, fallback_tx
+    primary = [row for row in interfaces if not row[0].startswith(IGNORED_NET_PREFIXES)]
+    selected = primary or interfaces
+    rx_valid = bool(selected) and all(row[1] >= 0 for row in selected)
+    tx_valid = bool(selected) and all(row[2] >= 0 for row in selected)
+    rx = sum(max(0, row[1]) for row in selected)
+    tx = sum(max(0, row[2]) for row in selected)
+    names = tuple(sorted(row[0] for row in selected))
+    return rx, tx, (rx_valid, tx_valid), names
 
 
 def parse_who_login_map(lines):
@@ -330,6 +353,11 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
     curr_cpu_stat = parse_cpu_stat_line(_first(sec.get('cpu_stat', []), ''))
     baseline_cpu_stat = inline_prev or prev_sample.get('cpu_stat')
     cpu_usage = calc_cpu_usage(baseline_cpu_stat, curr_cpu_stat)
+    usage_valid = False
+    if baseline_cpu_stat and curr_cpu_stat:
+        delta_total = curr_cpu_stat[0] - baseline_cpu_stat[0]
+        delta_idle = curr_cpu_stat[1] - baseline_cpu_stat[1]
+        usage_valid = delta_total > 0 and 0 <= delta_idle <= delta_total
 
     loadavg_line = _first(sec.get('loadavg', []), '').strip()
     la = loadavg_line.split()[:3]
@@ -339,6 +367,7 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
         'model': static_info.get('cpu_model', ''),
         'cores': static_info.get('cpu_cores', 0),
         'usage': cpu_usage,
+        'usage_valid': usage_valid,
         'load_avg': load_avg,
     }
 
@@ -373,20 +402,29 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
     data['disks'] = list(disk_by_dev.values())
 
     # 网络 I/O 实时速率
-    rx_total, tx_total = parse_net_dev(sec.get('net_dev', []))
+    rx_total, tx_total, net_valid, net_interfaces = _parse_net_counters(sec.get('net_dev', []))
     rx_bps, tx_bps = 0.0, 0.0
+    rx_valid, tx_valid = False, False
     prev_net = prev_sample.get('net')
     if prev_net:
         prev_ts, prev_rx, prev_tx = prev_net
         dt = now_mono - prev_ts
-        if dt > 0.05 and rx_total >= prev_rx and tx_total >= prev_tx:
-            rx_bps = round((rx_total - prev_rx) / dt, 1)
-            tx_bps = round((tx_total - prev_tx) / dt, 1)
+        prev_valid = prev_sample.get('net_valid', (True, True))
+        same_interfaces = prev_sample.get('net_interfaces', net_interfaces) == net_interfaces
+        if math.isfinite(dt) and dt > 0.05 and same_interfaces:
+            rx_valid = net_valid[0] and prev_valid[0] and rx_total >= prev_rx
+            tx_valid = net_valid[1] and prev_valid[1] and tx_total >= prev_tx
+            if rx_valid:
+                rx_bps = round((rx_total - prev_rx) / dt, 1)
+            if tx_valid:
+                tx_bps = round((tx_total - prev_tx) / dt, 1)
     data['network'] = {
         'rx_bps': rx_bps,
         'tx_bps': tx_bps,
         'rx_total': rx_total,
         'tx_total': tx_total,
+        'rx_valid': rx_valid,
+        'tx_valid': tx_valid,
     }
 
     # GPU 信息（index 与 gpu_bus_id 合并采集，非数值字段保留为 None）
@@ -402,6 +440,12 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 continue
             bus_id = p[1]
             bus_map[bus_id] = idx
+            utilization = _finite_optional_float(p[9])
+            memory_used = _finite_optional_float(p[7])
+            memory_total = _finite_optional_float(p[8])
+            utilization_valid = utilization is not None and 0 <= utilization <= 100
+            memory_valid = (memory_used is not None and memory_total is not None
+                            and 0 <= memory_used <= memory_total and memory_total > 0)
             data['gpus'].append({
                 'index': idx,
                 'name': p[2],
@@ -409,9 +453,11 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 'fan_speed': parse_optional_int(p[4]),
                 'power_draw': parse_optional_float(p[5]),
                 'power_limit': parse_optional_float(p[6]),
-                'memory_used': safe_int(p[7]),
-                'memory_total': safe_int(p[8]),
-                'utilization': max(0, min(100, safe_int(p[9]))),
+                'memory_used': memory_used if memory_used is not None else 0,
+                'memory_total': memory_total if memory_total is not None else 0,
+                'utilization': max(0, min(100, utilization)) if utilization is not None else 0,
+                'utilization_valid': utilization_valid,
+                'memory_valid': memory_valid,
                 'processes': [],
             })
 
@@ -470,8 +516,10 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
     data['users'] = parse_users(sec.get('w', []), sec.get('who', []))
 
     new_sample = {
-        'cpu_stat': curr_cpu_stat or prev_sample.get('cpu_stat'),
+        'cpu_stat': curr_cpu_stat,
         'net': (now_mono, rx_total, tx_total),
+        'net_valid': tuple(valid and math.isfinite(now_mono) for valid in net_valid),
+        'net_interfaces': net_interfaces,
     }
     return data, static_info, new_sample
 

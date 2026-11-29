@@ -10,6 +10,7 @@ import hmac
 import atexit
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -21,6 +22,10 @@ from flask import Flask, jsonify, redirect, render_template, request, session, u
 import paramiko
 
 import monitor_storage as storage
+from monitor_config import (
+    DEFAULT_CONFIG as _DEFAULT_CONFIG,
+    load_config as _load_config, load_dotenv as _load_dotenv,
+)
 from monitor_security import (
     PBKDF2_ITERATIONS, hash_password, verify_password, SlidingWindowLimiter,
     is_loopback_host, configure_logging as _configure_logging,
@@ -44,35 +49,7 @@ PBKDF2_ITERATIONS = 200_000
 app = Flask(__name__)
 
 # ============ 默认配置与状态容器 ============
-DEFAULT_CONFIG = {
-    'listen_host': '127.0.0.1',
-    'listen_port': 5000,
-    'server': 'auto',
-    'poll_interval': 1,
-    'offline_retry_interval': 30,
-    'history_size': 60,
-    'storage_path': '',
-    'history_retention_days': 15,
-    'storage_interval': 10,
-    'gpu_free_util_threshold': 10,
-    'gpu_free_mem_ratio': 0.05,
-    'gpu_temp_threshold': 80,
-    'disk_warn_percent': 90,
-    'ssh_host_key_policy': 'tofu',
-    'ssh': {
-        'username': '',
-        'password': '',
-        'key_filename': '',
-        'timeout': 4,
-    },
-    'auth': {
-        'enabled': True,
-        'username': 'admin',
-        'password_hash': '',
-        'session_hours': 12,
-    },
-    'servers': {},
-}
+DEFAULT_CONFIG = _DEFAULT_CONFIG
 
 CONFIG = {}
 SERVERS = {}
@@ -84,15 +61,30 @@ history_cache = {}
 last_probe_mono = {}
 cache_lock = threading.Lock()
 
-# 每节点当前处于告警状态的 kind 集合；恢复后清除闩锁，允许下次再告警
+# 每节点当前处于告警状态的 kind 集合；持续恢复后清除闩锁，允许下次再告警
 _active_health = {}
+# key = (server_id, kind) -> 第一次有效超限的单调时钟
+_alert_pending = {}
 _health_lock = threading.Lock()
+
+# 告警恢复闩：指标连续处于安全区达到设定时长才解锁，避免阈值附近抖动刷屏
+# key = (server_id, kind) -> 首次进入安全区的单调时钟
+_recovery_pending = {}
+_recovery_lock = threading.Lock()
+
+# 安全线需比告警线低一档，否则在告警线附近抖动会不断重置恢复计时
+TEMP_RECOVERY_MARGIN = 2    # 温度需 <= 阈值 - 2°C
+DISK_RECOVERY_MARGIN = 5    # 磁盘需 <= 阈值 - 5%
 
 server_locks = {}
 server_locks_guard = threading.Lock()
 
 _collector_pool = None
 _pool_lock = threading.Lock()
+
+_STORAGE_MAINTENANCE_INTERVAL = 3600
+_storage_maintenance_stop = threading.Event()
+_storage_maintenance_thread = None
 
 # 采集调度：每节点独立在途任务，慢节点不阻塞其他节点
 _inflight = {}
@@ -130,74 +122,13 @@ def _cfg_float(val, default):
 
 def load_dotenv(path=None):
     """从被 gitignore 覆盖的 .env 注入凭据，不覆盖已有的进程环境变量。"""
-    env_path = path or DOTENV_PATH
-    if not os.path.exists(env_path):
-        return
-    try:
-        with open(env_path, 'r', encoding='utf-8-sig') as f:
-            for raw in f:
-                line = raw.strip()
-                if not line or line.startswith('#') or '=' not in line:
-                    continue
-                key, val = line.split('=', 1)
-                key = key.strip()
-                val = val.strip()
-                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
-                    val = val[1:-1]
-                if key and key not in os.environ:
-                    os.environ[key] = val
-    except Exception as exc:
-        logger.warning('读取凭据文件 %s 失败: %s', env_path, exc)
+    return _load_dotenv(path or DOTENV_PATH)
 
 
 def load_config(config_path=None):
     """加载配置文件并应用环境变量覆盖，避免源码硬编码凭据。"""
-    load_dotenv()
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    path = config_path or os.environ.get('SERVER_MONITOR_CONFIG') or DEFAULT_CONFIG_PATH
-
-    if os.path.exists(path):
-        try:
-            with open(path, 'r', encoding='utf-8') as f:
-                user_cfg = json.load(f)
-            if isinstance(user_cfg, dict):
-                ssh_cfg = user_cfg.pop('ssh', None)
-                auth_cfg = user_cfg.pop('auth', None)
-                cfg.update(user_cfg)
-                if isinstance(ssh_cfg, dict):
-                    cfg['ssh'].update(ssh_cfg)
-                if isinstance(auth_cfg, dict):
-                    cfg['auth'].update(auth_cfg)
-        except Exception as exc:
-            logger.warning('读取配置文件 %s 失败: %s', path, exc)
-    else:
-        logger.warning('未找到配置文件 %s，请参考 config.example.json 创建配置', path)
-
-    # 环境变量覆盖（便于容器或临时调试使用）
-    if os.environ.get('SERVER_MONITOR_HOST'):
-        cfg['listen_host'] = os.environ['SERVER_MONITOR_HOST']
-    if os.environ.get('SERVER_MONITOR_PORT'):
-        cfg['listen_port'] = _cfg_int(os.environ['SERVER_MONITOR_PORT'], cfg['listen_port'])
-    if os.environ.get('SERVER_MONITOR_POLL_INTERVAL'):
-        cfg['poll_interval'] = max(1, _cfg_int(os.environ['SERVER_MONITOR_POLL_INTERVAL'], 1))
-    if os.environ.get('SERVER_MONITOR_SSH_USER'):
-        cfg['ssh']['username'] = os.environ['SERVER_MONITOR_SSH_USER']
-    if os.environ.get('SERVER_MONITOR_SSH_PASS'):
-        cfg['ssh']['password'] = os.environ['SERVER_MONITOR_SSH_PASS']
-    if os.environ.get('SERVER_MONITOR_SSH_KEY'):
-        cfg['ssh']['key_filename'] = os.environ['SERVER_MONITOR_SSH_KEY']
-    if os.environ.get('SERVER_MONITOR_AUTH_USER'):
-        cfg['auth']['username'] = os.environ['SERVER_MONITOR_AUTH_USER']
-    if os.environ.get('SERVER_MONITOR_AUTH_ENABLED'):
-        cfg['auth']['enabled'] = str(os.environ['SERVER_MONITOR_AUTH_ENABLED']).strip().lower() in (
-            '1', 'true', 'yes', 'on',
-        )
-    if os.environ.get('SERVER_MONITOR_AUTH_SESSION_HOURS'):
-        cfg['auth']['session_hours'] = max(
-            1, _cfg_int(os.environ['SERVER_MONITOR_AUTH_SESSION_HOURS'], 12)
-        )
-
-    return cfg
+    return _load_config(config_path, dotenv_path=DOTENV_PATH,
+                        defaults=DEFAULT_CONFIG, default_path=DEFAULT_CONFIG_PATH)
 
 
 def apply_config(cfg):
@@ -447,7 +378,6 @@ def collect_server_data(server_id):
             )
             hist_limit = max(10, safe_int(CONFIG.get('history_size', 60), 60))
             with cache_lock:
-                prev_status = (server_cache.get(server_id) or {}).get('status')
                 static_cache[server_id] = new_static
                 prev_samples[server_id] = new_sample
                 server_cache[server_id] = data
@@ -458,8 +388,8 @@ def collect_server_data(server_id):
                 history_cache[server_id].append(_build_history_point(data))
             storage.record_sample(server_id, data, now_mono)
             evaluate_health_events(server_id, data)
-            offline_cleared = storage.resolve_event(server_id, 'offline')
-            if prev_status == 'offline' or offline_cleared:
+            offline_cleared = _note_recovery(server_id, 'offline')
+            if offline_cleared:
                 logger.info('节点 %s (%s) 已恢复在线', server_id, data.get('host', ''))
                 storage.add_event(server_id, 'info', 'online',
                                   '%s 已恢复在线' % data.get('name', server_id))
@@ -492,58 +422,205 @@ def collect_server_data(server_id):
             return offline_data
 
 
+def _alert_trigger_seconds():
+    """资源指标连续超限多久后触发告警，默认 5 分钟。"""
+    return max(1, _cfg_int(CONFIG.get('alert_trigger_minutes', 5), 5)) * 60
+
+
+def _alert_recovery_seconds(kind):
+    """按告警类型取连续正常多久才解锁的分钟数（默认 10 分钟）。
+
+    各指标分别使用其恢复等待时间，网络的两个方向共享配置、独立计时。
+    """
+    if kind == 'offline':
+        key = 'offline_recovery_minutes'
+    elif kind.startswith('gpu_temp_'):
+        key = 'gpu_temp_recovery_minutes'
+    elif kind == 'cpu_usage':
+        key = 'cpu_recovery_minutes'
+    elif kind == 'memory_usage':
+        key = 'memory_recovery_minutes'
+    elif kind.startswith('gpu_util_'):
+        key = 'gpu_util_recovery_minutes'
+    elif kind.startswith('gpu_mem_'):
+        key = 'gpu_memory_recovery_minutes'
+    elif kind in ('network_rx', 'network_tx'):
+        key = 'network_recovery_minutes'
+    else:
+        key = 'disk_recovery_minutes'
+    return max(1, _cfg_int(CONFIG.get(key, 10), 10)) * 60
+
+
+def _reset_recovery(server_id, kind):
+    """指标重新越界或回到中间地带时，重置恢复计时。"""
+    with _recovery_lock:
+        _recovery_pending.pop((server_id, kind), None)
+
+
+def _note_recovery(server_id, kind):
+    """持续安全后解锁；写入失败保留计时，下一次安全采样立即重试。"""
+    key = (server_id, kind)
+    now = time.monotonic()
+    with _recovery_lock:
+        since = _recovery_pending.get(key)
+        if since is None:
+            _recovery_pending[key] = now
+            return 0
+        if now - since < _alert_recovery_seconds(kind):
+            return 0
+    resolved = storage.resolve_event(server_id, kind)
+    if resolved is not None:
+        with _recovery_lock:
+            if _recovery_pending.get(key) == since:
+                _recovery_pending.pop(key, None)
+    return resolved
+
+
 def _resolve_active_health(server_id):
-    """节点不可用时解除该节点所有 GPU/磁盘告警闩锁。"""
+    """节点不可用时清空健康状态与恢复计时，但保留已活动的告警闩锁。"""
     with _health_lock:
-        kinds = list(_active_health.get(server_id, ()))
         _active_health[server_id] = set()
-    for kind in kinds:
-        storage.resolve_event(server_id, kind)
+        for key in [key for key in _alert_pending if key[0] == server_id]:
+            _alert_pending.pop(key, None)
+    with _recovery_lock:
+        for key in [key for key in _recovery_pending if key[0] == server_id]:
+            _recovery_pending.pop(key, None)
+
+
+def _alert_reading(value, maximum=None):
+    """无效或缺失的读数不能被当作正常值推进恢复计时。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0 or (maximum is not None and number > maximum):
+        return None
+    return number
 
 
 def evaluate_health_events(server_id, data):
-    """阈值告警按“服务器 + 类型”闩锁：故障期间只告警一次，恢复后解锁。"""
-    temp_limit = _cfg_float(CONFIG.get('gpu_temp_threshold', 80), 80)
-    disk_limit = _cfg_float(CONFIG.get('disk_warn_percent', 90), 90)
+    """连续有效越界达到等待时间后触发，持续故障去重，连续安全后解锁。"""
     name = data.get('name', server_id)
+    desired, safe, present = set(), set(), set()
+    alerts = {}
 
-    desired = set()
-    gpu_alerts = {}
+    def check(kind, value, limit, recovery, label, unit='%', *, strict=False, log=True, maximum=None):
+        value = _alert_reading(value, maximum)
+        if value is None:
+            return
+        present.add(kind)
+        triggered = value > limit if strict else value >= limit
+        if triggered:
+            desired.add(kind)
+            alerts[kind] = ('%s %s %g%s' % (name, label, value, unit), log)
+        elif value <= recovery:
+            safe.add(kind)
+
+    for block, field, validity, kind, key, default, label in (
+        ('cpu', 'usage', 'usage_valid', 'cpu_usage', 'cpu_warn_percent', 90, 'CPU 使用率'),
+        ('memory', 'percent', 'percent_valid', 'memory_usage', 'memory_warn_percent', 90, '内存使用率'),
+    ):
+        metric = data.get(block) or {}
+        if metric.get(validity, True):
+            limit = _cfg_float(CONFIG.get(key, default), default)
+            check(kind, metric.get(field), limit, max(0, limit - 5), label, maximum=100)
+
+    temp_limit = _cfg_float(CONFIG.get('gpu_temp_threshold', 80), 80)
+    util_limit = _cfg_float(CONFIG.get('gpu_util_warn_percent', 95), 95)
+    mem_limit = _cfg_float(CONFIG.get('gpu_memory_warn_percent', 90), 90)
     for gpu in data.get('gpus', []):
-        temp = gpu.get('temperature')
-        if temp is not None and temp > temp_limit:
-            kind = 'gpu_temp_%s' % gpu.get('index')
-            desired.add(kind)
-            gpu_alerts[kind] = ('%s GPU%s 温度 %s°C 超过 %s°C'
-                                % (name, gpu.get('index'), temp, temp_limit))
+        index = gpu.get('index')
+        check('gpu_temp_%s' % index, gpu.get('temperature'), temp_limit,
+              max(0, temp_limit - TEMP_RECOVERY_MARGIN), 'GPU%s 温度' % index, '°C', strict=True)
+        if gpu.get('utilization_valid', True):
+            check('gpu_util_%s' % index, gpu.get('utilization'), util_limit,
+                  max(0, util_limit - 5), 'GPU%s 利用率' % index, maximum=100)
+        total = _alert_reading(gpu.get('memory_total'))
+        used = _alert_reading(gpu.get('memory_used'))
+        if gpu.get('memory_valid', True) and total and used is not None:
+            check('gpu_mem_%s' % index, used / total * 100, mem_limit,
+                  max(0, mem_limit - 5), 'GPU%s 显存使用率' % index, maximum=100)
 
-    disk_alerts = {}
+    disk_limit = _cfg_float(CONFIG.get('disk_warn_percent', 90), 90)
     for disk in data.get('disks', []):
-        if (disk.get('percent') or 0) >= disk_limit:
-            kind = 'disk_%s' % disk.get('mount')
-            desired.add(kind)
-            disk_alerts[kind] = ('%s 挂载点 %s 已用 %s%%'
-                                 % (name, disk.get('mount'), disk.get('percent')))
+        check('disk_%s' % disk.get('mount'), disk.get('percent'), disk_limit,
+              max(0, disk_limit - DISK_RECOVERY_MARGIN), '挂载点 %s 已用' % disk.get('mount'),
+              log=False)
 
+    network = data.get('network') or {}
+    net_limit = _cfg_float(CONFIG.get('network_warn_mib_s', 100), 100)
+    for direction, label in (('rx', '网络下行速率'), ('tx', '网络上行速率')):
+        rate = _alert_reading(network.get(direction + '_bps'))
+        if network.get(direction + '_valid', True) and rate is not None:
+            check('network_' + direction, rate / (1024 * 1024), net_limit,
+                  net_limit * 0.8, label, ' MiB/s')
+
+    now = time.monotonic()
+    trigger_seconds = _alert_trigger_seconds()
     with _health_lock:
         active = _active_health.setdefault(server_id, set())
-        new_kinds = desired - active
-        gone_kinds = active - desired
-        active.clear()
-        active.update(desired)
+        active.intersection_update(desired)
+        # 未满足触发条件（含中间区、缺失和无效值）即中断连续超限计时。
+        for key in [key for key in _alert_pending
+                    if key[0] == server_id and key[1] not in desired]:
+            _alert_pending.pop(key, None)
+        new_kinds = set()
+        for kind in desired - active:
+            since = _alert_pending.setdefault((server_id, kind), now)
+            if now - since >= trigger_seconds:
+                new_kinds.add(kind)
 
-    for kind in gone_kinds:
-        storage.resolve_event(server_id, kind)
     for kind in sorted(new_kinds):
-        if kind in gpu_alerts:
-            storage.add_event(server_id, 'warning', kind, gpu_alerts[kind], latch=True)
+        _reset_recovery(server_id, kind)
+        message, log = alerts[kind]
+        result = storage.add_event(server_id, 'warning', kind, message, latch=True, log=log)
+        # False 也表示数据库中已有该告警；None 必须留待下次采样重试。
+        if result is not None:
+            with _health_lock:
+                _active_health.setdefault(server_id, set()).add(kind)
+                _alert_pending.pop((server_id, kind), None)
+
+    with _recovery_lock:
+        missing = [kind for sid, kind in _recovery_pending
+                   if sid == server_id and kind != 'offline' and kind not in present]
+    for kind in missing:
+        _reset_recovery(server_id, kind)
+    for kind in present:
+        if kind in safe:
+            _note_recovery(server_id, kind)
         else:
-            storage.add_event(server_id, 'warning', kind, disk_alerts[kind],
-                              latch=True, log=False)
+            _reset_recovery(server_id, kind)
+
+
+def _storage_maintenance_loop():
+    """低频清理与实时采集独立；等待可被退出信号立即唤醒。"""
+    while not _storage_maintenance_stop.wait(_STORAGE_MAINTENANCE_INTERVAL):
+        try:
+            storage.cleanup()
+        except Exception as exc:
+            logger.warning('历史存储维护失败: %s', exc)
+
+
+def start_storage_maintenance():
+    global _storage_maintenance_thread
+    if _storage_maintenance_thread and _storage_maintenance_thread.is_alive():
+        return _storage_maintenance_thread
+    _storage_maintenance_stop.clear()
+    _storage_maintenance_thread = threading.Thread(
+        target=_storage_maintenance_loop, name='storage-maintenance', daemon=True,
+    )
+    _storage_maintenance_thread.start()
+    return _storage_maintenance_thread
 
 
 def shutdown_resources():
-    """进程退出时关闭采集线程池与所有 SSH 连接。"""
+    """进程退出时唤醒维护线程，关闭采集线程池与所有 SSH 连接。"""
+    _storage_maintenance_stop.set()
+    worker = _storage_maintenance_thread
+    if worker and worker is not threading.current_thread():
+        worker.join(timeout=6)
     try:
         pool = _collector_pool
         if pool:
@@ -558,6 +635,8 @@ def _record_future_failure(sid, exc):
     srv = SERVERS.get(sid, {'name': sid, 'host': ''})
     logger.error('节点 %s 采集任务异常: %s', sid, exc)
     with cache_lock:
+        prev_samples.pop(sid, None)
+        static_cache.pop(sid, None)
         server_cache[sid] = {
             'status': 'offline',
             'server_id': sid,
@@ -566,6 +645,10 @@ def _record_future_failure(sid, exc):
             'error': str(exc),
             'timestamp': datetime.now().strftime('%H:%M:%S'),
         }
+    _resolve_active_health(sid)
+    storage.add_event(sid, 'warning', 'offline',
+                      '%s 无法连接: %s' % (srv.get('name', sid), str(exc)[:200]),
+                      latch=True)
 
 
 def _drain_inflight(now):
@@ -696,16 +779,13 @@ def security_gate():
     if 'csrf_token' not in session:
         session['csrf_token'] = secrets.token_urlsafe(24)
 
-    # 本机免登录模式：无跨站登录态可伪造，跳过 CSRF 与鉴权，仅保留接口限流
-    if not AUTH_STATE['enabled']:
-        return None
-
     if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
         expected = str(session.get('csrf_token', ''))
         provided = str(
             request.headers.get('X-CSRF-Token') or request.form.get('csrf_token') or ''
         )
-        if not expected or not provided or not hmac.compare_digest(expected, provided):
+        if not expected or not provided or not hmac.compare_digest(
+                expected.encode('utf-8'), provided.encode('utf-8')):
             if request.path.startswith('/api/'):
                 return jsonify({'error': 'CSRF 校验失败，请刷新页面后重试'}), 403
             return render_template(
@@ -714,6 +794,9 @@ def security_gate():
                 username=AUTH_STATE['username'],
             ), 403
 
+    # 免登录只跳过登录态检查，写请求仍需由本页面提供 CSRF 令牌。
+    if not AUTH_STATE['enabled']:
+        return None
     if request.endpoint in AUTH_EXEMPT_ENDPOINTS or request.path == '/favicon.ico':
         return None
     if session.get('auth_user') == AUTH_STATE['username']:
@@ -753,7 +836,7 @@ def login():
         else:
             username = request.form.get('username', '')
             password = request.form.get('password', '')
-            if (hmac.compare_digest(username, AUTH_STATE['username'])
+            if (hmac.compare_digest(username.encode('utf-8'), AUTH_STATE['username'].encode('utf-8'))
                     and verify_password(password, AUTH_STATE['password_hash'])):
                 session.clear()
                 session['auth_user'] = username
@@ -889,16 +972,17 @@ def api_gpu_usage(server_id):
         return jsonify({'error': 'Unknown server'}), 404
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
     limit = max(1, min(100000, safe_int(request.args.get('limit'), 60000)))
+    page = storage.get_gpu_usage_page(server_id, hours=hours, limit=limit)
     return jsonify({
         'server_id': server_id,
         'hours': hours,
-        'items': storage.get_gpu_usage(server_id, hours=hours, limit=limit),
+        **page,
     })
 
 
 @app.route('/api/events')
 def api_events():
-    limit = max(1, min(200, safe_int(request.args.get('limit', 30), 30)))
+    limit = max(1, min(2000, safe_int(request.args.get('limit', 30), 30)))
     unread = str(request.args.get('unread', '')).lower() in ('1', 'true', 'yes')
     rows, count = storage.get_events(limit=limit, unread_only=unread)
     return jsonify({'events': rows, 'unread': count})
@@ -955,7 +1039,8 @@ if __name__ == '__main__':
         CONFIG.get('gpu_free_util_threshold', 10),
         CONFIG.get('gpu_free_mem_ratio', 0.05),
     )
-    storage.init_storage(CONFIG, BASE_DIR)
+    if storage.init_storage(CONFIG, BASE_DIR) is not None:
+        start_storage_maintenance()
     atexit.register(shutdown_resources)
 
     listen_host = CONFIG.get('listen_host', '127.0.0.1')

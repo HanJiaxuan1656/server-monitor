@@ -40,9 +40,18 @@ const documentStub = {
   createElement(tag) { return makeEl(tag); },
 };
 
-const pending = new Promise(() => {});
+const fetchCalls = [];
 const windowStub = {
-  fetch() { return pending; },
+  fetch(url) {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    const call = { url: String(url), promise, resolve, reject, settled: false };
+    call.resolve = value => { call.settled = true; resolve(value); };
+    call.reject = error => { call.settled = true; reject(error); };
+    fetchCalls.push(call);
+    return promise;
+  },
   location: { href: '' },
   isSecureContext: false,
   matchMedia() { return { matches: false }; },
@@ -58,6 +67,7 @@ const sandbox = {
   Date, Number, Math, JSON, String, Array, Object, Set, Map, Promise, Error, RegExp, isNaN,
   setInterval() { return 0; }, clearInterval() {},
   setTimeout() { return 0; }, clearTimeout() {},
+  requestAnimationFrame() { return 0; },
   AbortController: class { constructor() { this.signal = {}; } abort() {} },
 };
 sandbox.globalThis = sandbox;
@@ -70,7 +80,7 @@ const required = [
   'renderEvents', 'toggleAlertPanel', 'ackAllEvents', 'buildSparkPoints',
   'esc', 'fmtRate', 'fmtMiB', 'historySectionHTML', 'historyRowValues',
   'downsamplePoints', 'formatAxisTime', 'formatAxisDateTime', 'renderHistoryChart',
-  'renderHistoryTable', 'renderHistorySection', 'historyLegendHTML',
+  'renderHistorySection', 'historyLegendHTML',
   'loadHistory', 'gpuTrendChartSVG', 'trendTickLabel', 'refreshHistoryChart',
   'emptyStateHTML', 'bindHistoryHover', 'fmtEventClock', 'fleetAggregates',
   'freeGpuPoolHTML', 'userOccupancyHTML', 'renderOverviewEvents',
@@ -122,20 +132,13 @@ for (const marker of ['<svg', '<polyline', 'hist-axis-text', '0%', '100%', '纵�
     process.exit(1);
   }
 }
-const tableHtml = documentStub.getElementById('hist-table').innerHTML;
-for (const marker of ['<table', '<tfoot', '区间均值', 'CPU %', '区间峰值']) {
-  if (!tableHtml.includes(marker)) {
-    console.error('table missing: ' + marker);
-    process.exit(1);
-  }
-}
 if (documentStub.getElementById('hist-count').textContent !== '2 点') {
   console.error('history point count not rendered');
   process.exit(1);
 }
 
 const sectionHtml = sandbox.historySectionHTML({ name: '182 服务器' });
-for (const marker of ['hist-section', 'data-hist-hours', 'hist-chart', 'hist-table', 'X 轴', 'Y 轴']) {
+for (const marker of ['hist-section', 'data-hist-hours', 'hist-chart', 'X 轴', 'Y 轴']) {
   if (!sectionHtml.includes(marker)) {
     console.error('history section missing: ' + marker);
     process.exit(1);
@@ -202,8 +205,8 @@ if (!secondsPattern.test(sandbox.fmtHistoryTime(now))) {
   console.error('history table time lacks seconds');
   process.exit(1);
 }
-if (!secondsPattern.test(gpuTrend) || !secondsPattern.test(chartHtml) || !secondsPattern.test(tableHtml)) {
-  console.error('rendered chart or table lacks second-level timestamps');
+if (!secondsPattern.test(gpuTrend) || !secondsPattern.test(chartHtml)) {
+  console.error('rendered chart lacks second-level timestamps');
   process.exit(1);
 }
 
@@ -246,6 +249,35 @@ for (const marker of ['CUDA_VISIBLE_DEVICES=1', 'data-copy', 'GPU 1', 'fleet-ins
     console.error('free GPU pool missing: ' + marker);
     process.exit(1);
   }
+}
+const perNodePoolHtml = sandbox.freeGpuPoolHTML([
+  { id: 'alpha', index: 1, name: 'NVIDIA RTX 3090', mem: 100, total: 1000 },
+  { id: 'alpha', index: 3, name: 'NVIDIA RTX 3090', mem: 200, total: 1000 },
+  { id: 'beta', index: 0, name: 'NVIDIA A100', mem: 0, total: 800 },
+]);
+for (const marker of [
+  'data-copy="CUDA_VISIBLE_DEVICES=1,3"',
+  'data-copy="CUDA_VISIBLE_DEVICES=0"',
+  'alpha', 'beta',
+]) {
+  if (!perNodePoolHtml.includes(marker)) {
+    console.error('per-node free GPU copy missing: ' + marker);
+    process.exit(1);
+  }
+}
+if (perNodePoolHtml.includes('CUDA_VISIBLE_DEVICES=1,3,0')) {
+  console.error('free GPU copy command combines IDs from different nodes');
+  process.exit(1);
+}
+const poolRows = [...perNodePoolHtml.matchAll(/<div class="fleet-insight-row">([\s\S]*?)<\/div>/g)]
+  .map(match => match[1]);
+if (poolRows.length !== 2 || !poolRows[0].includes('alpha')
+    || !poolRows[0].includes('data-copy="CUDA_VISIBLE_DEVICES=1,3"')
+    || !poolRows[1].includes('beta')
+    || !poolRows[1].includes('data-copy="CUDA_VISIBLE_DEVICES=0"')
+    || (perNodePoolHtml.match(/data-copy=/g) || []).length !== 2) {
+  console.error('each free GPU node row must contain its own local-card copy button');
+  process.exit(1);
 }
 const rankHtml = sandbox.userOccupancyHTML(agg.rank);
 for (const marker of ['alice', '1 卡', 'fleet-user-bar']) {
@@ -290,5 +322,247 @@ for (const marker of ['python train.py', 'alice', '1.0 GB', '512.0 MB', '1 分 0
     process.exit(1);
   }
 }
+const usageItem = {
+  gpu_index: 0, pid: 1234, user: 'alice', command: 'python train.py',
+  first_seen: now - 60000, last_seen: now, duration_ms: 60000, samples: 6,
+  peak_gpu_mem: 1024, last_gpu_mem: 512,
+};
+sandbox.renderGpuUsage([usageItem], 523, true);
+if (documentStub.getElementById('gpu-usage-count').textContent !== '523 条'
+    || !documentStub.getElementById('gpu-usage-table').innerHTML.includes('仅显示最近 1 条，共 523 条')) {
+  console.error('server-truncated GPU usage must show the true total and displayed count');
+  process.exit(1);
+}
+sandbox.renderGpuUsage(Array.from({ length: 201 }, () => usageItem), 350, false);
+if (!documentStub.getElementById('gpu-usage-table').innerHTML.includes('仅显示最近 200 条，共 350 条')) {
+  console.error('client-limited GPU usage must show its 200-row cap and true total');
+  process.exit(1);
+}
+sandbox.renderGpuUsage([usageItem]);
+if (documentStub.getElementById('gpu-usage-count').textContent !== '1 条'
+    || documentStub.getElementById('gpu-usage-table').innerHTML.includes('gpu-usage-more')) {
+  console.error('GPU usage must remain compatible with payloads without total/truncated');
+  process.exit(1);
+}
 
-console.log('JS smoke OK');
+function pendingFetch(url) {
+  return fetchCalls.filter(call => !call.settled && call.url.includes(url)).slice(-1)[0];
+}
+function response(payload, ok = true, status = 200) {
+  return { ok, status, async json() { return payload; } };
+}
+async function testStaleHistoryAndUsageResponses() {
+  vm.runInContext("current = 'alpha'; historyHours = 1; gpuUsageHours = 24; switchEpoch = 20;", sandbox);
+
+  const oldHistory = sandbox.loadHistory(true);
+  const oldHistoryCall = pendingFetch('/api/history/alpha?hours=1');
+  if (!oldHistoryCall) throw new Error('first history request was not issued');
+  vm.runInContext('historyHours = 6; switchEpoch++;', sandbox);
+  const newHistory = sandbox.loadHistory(true);
+  const newHistoryCall = pendingFetch('/api/history/alpha?hours=6');
+  if (!newHistoryCall) throw new Error('range switch did not issue a new history request while the old one was pending');
+  newHistoryCall.resolve(response({ points: [], total: 6 }));
+  await newHistory;
+  oldHistoryCall.resolve(response({ points: [], total: 1 }));
+  await oldHistory;
+  if (documentStub.getElementById('hist-count').textContent !== '6 点') {
+    throw new Error('stale history response overwrote the selected time range');
+  }
+  vm.runInContext("current = 'alpha'; gpuUsageHours = 24; switchEpoch++;", sandbox);
+  const oldUsage = sandbox.loadGpuUsage(true);
+  const oldUsageCall = pendingFetch('/api/gpu-usage/alpha?hours=24');
+  if (!oldUsageCall) throw new Error('first GPU usage request was not issued');
+  vm.runInContext("current = 'beta'; gpuUsageHours = 6; switchEpoch++;", sandbox);
+  const newUsage = sandbox.loadGpuUsage(true);
+  const newUsageCall = pendingFetch('/api/gpu-usage/beta?hours=6');
+  if (!newUsageCall) throw new Error('node/range switch did not issue a new GPU usage request while the old one was pending');
+  newUsageCall.resolve(response({ items: [{
+    gpu_index: 2, pid: 222, user: 'beta-user', command: 'new-view',
+    first_seen: Date.now() - 1000, last_seen: Date.now(), duration_ms: 1000, samples: 1,
+    peak_gpu_mem: 1024, last_gpu_mem: 512,
+  }] }));
+  await newUsage;
+  oldUsageCall.resolve(response({ items: [{
+    gpu_index: 0, pid: 111, user: 'alpha-user', command: 'old-view',
+    first_seen: Date.now() - 2000, last_seen: Date.now(), duration_ms: 2000, samples: 2,
+    peak_gpu_mem: 2048, last_gpu_mem: 1024,
+  }] }));
+  await oldUsage;
+  const usageTableAfterOldSuccess = documentStub.getElementById('gpu-usage-table').innerHTML;
+  if (!usageTableAfterOldSuccess.includes('new-view') || usageTableAfterOldSuccess.includes('old-view')) {
+    throw new Error('stale GPU usage response overwrote the current node and range');
+  }
+  vm.runInContext("current = 'alpha'; gpuUsageHours = 1; switchEpoch++;", sandbox);
+  const staleUsageError = sandbox.loadGpuUsage(true);
+  const staleErrorCall = pendingFetch('/api/gpu-usage/alpha?hours=1');
+  if (!staleErrorCall) throw new Error('GPU usage error-case request was not issued');
+  vm.runInContext("current = 'beta'; gpuUsageHours = 6; switchEpoch++;", sandbox);
+  const currentUsage = sandbox.loadGpuUsage(true);
+  const currentUsageCall = pendingFetch('/api/gpu-usage/beta?hours=6');
+  if (!currentUsageCall) throw new Error('current GPU usage request was not issued after a view switch');
+  currentUsageCall.resolve(response({ items: [{
+    gpu_index: 2, pid: 333, user: 'current-user', command: 'current-view',
+    first_seen: Date.now() - 1000, last_seen: Date.now(), duration_ms: 1000, samples: 1,
+    peak_gpu_mem: 1024, last_gpu_mem: 512,
+  }] }));
+  await currentUsage;
+  staleErrorCall.resolve(response({}, false, 500));
+  await staleUsageError;
+  const usageTableAfterOldError = documentStub.getElementById('gpu-usage-table').innerHTML;
+  if (usageTableAfterOldError.includes('GPU 进程历史读取失败') || !usageTableAfterOldError.includes('current-view')) {
+    throw new Error('stale GPU usage error replaced the current view');
+  }
+}
+
+function selectRange(selector, datasetKey, hours) {
+  const target = {
+    dataset: { [datasetKey]: String(hours) },
+    closest(value) { return value === selector ? this : null; },
+  };
+  handlers.click({ target, preventDefault() {}, stopPropagation() {} });
+}
+
+async function flushRequests() {
+  await new Promise(setImmediate);
+}
+
+async function testHistoryAndUsageViewTransitions() {
+  const configs = [
+    {
+      name: 'history', load: sandbox.loadHistory, endpoint: '/api/history/',
+      hours: 'historyHours', selector: '[data-hist-hours]', datasetKey: 'histHours',
+      box: 'hist-chart', payload: { points: [], total: 37 },
+      assertCurrent() {
+        if (documentStub.getElementById('hist-count').textContent !== '37 点') {
+          throw new Error('current history response did not render');
+        }
+      },
+    },
+    {
+      name: 'GPU usage', load: sandbox.loadGpuUsage, endpoint: '/api/gpu-usage/',
+      hours: 'gpuUsageHours', selector: '[data-gpu-usage-hours]', datasetKey: 'gpuUsageHours',
+      box: 'gpu-usage-table', payload: { items: [{
+        gpu_index: 1, pid: 555, user: 'latest-user', command: 'latest-view',
+        first_seen: now - 1000, last_seen: now, duration_ms: 1000, samples: 1,
+        peak_gpu_mem: 1024, last_gpu_mem: 512,
+      }], total: 101, truncated: true },
+      assertCurrent() {
+        if (!documentStub.getElementById('gpu-usage-table').innerHTML.includes('latest-view')) {
+          throw new Error('current GPU usage response did not render');
+        }
+        if (documentStub.getElementById('gpu-usage-count').textContent !== '101 条'
+            || !documentStub.getElementById('gpu-usage-table').innerHTML.includes('仅显示最近 1 条，共 101 条')) {
+          throw new Error('GPU usage API total/truncated metadata did not reach the rendered view');
+        }
+      },
+    },
+  ];
+  for (const cfg of configs) {
+    for (const transition of ['node', 'range', 'node round trip', 'range round trip', 'overview']) {
+      for (const outcome of ['success', 'HTTP error', 'network error', 'JSON error']) {
+        vm.runInContext("current = 'alpha'; " + cfg.hours + ' = 1; switchEpoch++;', sandbox);
+        const start = fetchCalls.length;
+        const oldRun = cfg.load(true);
+        const oldCall = pendingFetch(cfg.endpoint + 'alpha?hours=1');
+        if (!oldCall) throw new Error(cfg.name + ': first request missing');
+        if (transition.startsWith('node')) {
+          sandbox.switchServer('beta');
+          if (transition === 'node round trip') sandbox.switchServer('alpha');
+        } else if (transition.startsWith('range')) {
+          selectRange(cfg.selector, cfg.datasetKey, 6);
+          if (transition === 'range round trip') selectRange(cfg.selector, cfg.datasetKey, 1);
+        } else {
+          sandbox.switchServer('__overview__');
+        }
+        const latestRun = cfg.load(true);
+        const calls = fetchCalls.slice(start).filter(call => call.url.startsWith(cfg.endpoint));
+        const latestCall = calls[calls.length - 1];
+        if (transition !== 'overview' && latestCall === oldCall) {
+          throw new Error(cfg.name + ': ' + transition + ' blocked the current-view request');
+        }
+        const box = documentStub.getElementById(cfg.box);
+        box.innerHTML = 'current-view-placeholder';
+        if (outcome === 'success') oldCall.resolve(response({ points: [], total: 999, items: [] }));
+        else if (outcome === 'HTTP error') oldCall.resolve(response({}, false, 500));
+        else if (outcome === 'network error') oldCall.reject(new Error('old network failure'));
+        else oldCall.resolve({ ok: true, status: 200, async json() { throw new Error('old JSON failure'); } });
+        await oldRun;
+        if (box.innerHTML !== 'current-view-placeholder') {
+          throw new Error(cfg.name + ': stale ' + outcome + ' rendered after ' + transition);
+        }
+        if (transition === 'overview') {
+          if (calls.length !== 1) throw new Error(cfg.name + ': overview issued a detail request');
+          continue;
+        }
+        const countBeforeDuplicate = fetchCalls.length;
+        selectRange(cfg.selector, cfg.datasetKey, vm.runInContext(cfg.hours, sandbox));
+        if (fetchCalls.length !== countBeforeDuplicate) {
+          throw new Error(cfg.name + ': clicking the selected range duplicated its pending request');
+        }
+        await cfg.load(true);
+        if (fetchCalls.length !== countBeforeDuplicate) {
+          throw new Error(cfg.name + ': stale completion released the current request lock');
+        }
+        latestCall.resolve(response(cfg.payload));
+        await latestRun;
+        await flushRequests();
+        cfg.assertCurrent();
+        const currentHtml = box.innerHTML;
+        for (const call of calls) {
+          if (!call.settled) call.resolve(response({ points: [], total: 999, items: [] }));
+        }
+        await flushRequests();
+        if (box.innerHTML !== currentHtml) throw new Error(cfg.name + ': intermediate range response rendered');
+        const countBeforeCached = fetchCalls.length;
+        await cfg.load();
+        if (fetchCalls.length !== countBeforeCached) {
+          throw new Error(cfg.name + ': unchanged view did not retain its refresh throttle');
+        }
+      }
+    }
+    vm.runInContext("current = 'alpha'; " + cfg.hours + ' = 1; switchEpoch++;', sandbox);
+    const failingRun = cfg.load(true);
+    pendingFetch(cfg.endpoint + 'alpha?hours=1').resolve(response({}, false, 500));
+    await failingRun;
+    if (!documentStub.getElementById(cfg.box).innerHTML.includes('读取失败')) {
+      throw new Error(cfg.name + ': current-view error did not render');
+    }
+    const countBeforeForced = fetchCalls.length;
+    const forcedRun = cfg.load(true);
+    const forcedCall = pendingFetch(cfg.endpoint + 'alpha?hours=1');
+    if (fetchCalls.length !== countBeforeForced + 1 || !forcedCall) {
+      throw new Error(cfg.name + ': force refresh did not bypass the completed-view throttle');
+    }
+    forcedCall.resolve(response(cfg.payload));
+    await forcedRun;
+    const actualNow = Date.now;
+    try {
+      const later = actualNow() + 26000;
+      Date.now = () => later;
+      const countBeforeExpired = fetchCalls.length;
+      const expiredRun = cfg.load();
+      const expiredCall = pendingFetch(cfg.endpoint + 'alpha?hours=1');
+      if (fetchCalls.length !== countBeforeExpired + 1 || !expiredCall) {
+        throw new Error(cfg.name + ': refresh throttle did not expire after 25 seconds');
+      }
+      expiredCall.resolve(response(cfg.payload));
+      await expiredRun;
+    } finally {
+      Date.now = actualNow;
+    }
+  }
+  console.log('JS async regression OK (40 stale-response cases, current errors, and refresh throttle)');
+}
+
+const smokeWatchdog = setTimeout(() => {
+  console.error('async smoke did not finish resolving its controlled requests');
+  process.exitCode = 1;
+}, 5000);
+testStaleHistoryAndUsageResponses().then(testHistoryAndUsageViewTransitions).then(() => {
+  console.log('JS smoke OK');
+}).catch(error => {
+  console.error(error.stack || error);
+  process.exitCode = 1;
+}).finally(() => {
+  clearTimeout(smokeWatchdog);
+});

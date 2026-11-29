@@ -7,6 +7,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -20,6 +21,7 @@ _last_written = {}
 _event_seen = {}
 _latched = set()
 _lock = threading.Lock()
+_event_lock = threading.Lock()
 _initialized = False
 
 SCHEMA = """
@@ -34,6 +36,7 @@ CREATE TABLE IF NOT EXISTS samples (
     gpu_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON samples(server_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts_ms);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts_ms INTEGER NOT NULL,
@@ -62,6 +65,7 @@ CREATE TABLE IF NOT EXISTS gpu_procs (
     cmd TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_server_ts ON gpu_procs(server_id, ts_ms);
+CREATE INDEX IF NOT EXISTS idx_gpu_procs_ts ON gpu_procs(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_key ON gpu_procs(server_id, gpu_index, pid, ts_ms DESC);
 """
 
@@ -122,14 +126,19 @@ def init_storage(cfg, base_dir):
 
 
 def cleanup():
-    """删除超过保留期的采样与事件。"""
+    """在同一事务中删除超过保留期的采样、事件与 GPU 进程快照。"""
     if not _initialized and not _DB_PATH:
         return
     try:
         cutoff = int((time.time() - _RETENTION_DAYS * 86400) * 1000)
-        _execute('DELETE FROM samples WHERE ts_ms < ?', (cutoff,))
-        _execute('DELETE FROM events WHERE ts_ms < ?', (cutoff,))
-        _execute('DELETE FROM gpu_procs WHERE ts_ms < ?', (cutoff,))
+        conn = _connect()
+        try:
+            with conn:
+                conn.execute('DELETE FROM samples WHERE ts_ms < ?', (cutoff,))
+                conn.execute('DELETE FROM events WHERE ts_ms < ?', (cutoff,))
+                conn.execute('DELETE FROM gpu_procs WHERE ts_ms < ?', (cutoff,))
+        finally:
+            conn.close()
     except Exception as exc:
         logger.warning('清理历史数据失败: %s', exc)
 
@@ -198,86 +207,77 @@ def add_event(server_id, level, kind, message, dedup_seconds=300,
     显式解锁；数据库中的未解决事件同样会抑制告警，因此重启后仍然有效。
     否则按 dedup_seconds 时间窗口去重；persistent=True 时结合数据库去重。
     log=False 用于抑制高噪音事件的控制台输出，事件仍会写入数据库供前端展示。
+    返回 True 表示已提交新事件，False 表示已确认重复，None 表示存储不可用或失败。
     """
     if not _initialized:
-        return False
+        return None
     key = (server_id, kind)
     now = time.monotonic()
-    with _lock:
-        if latch:
-            if key in _latched:
-                return False
-            unresolved = _execute(
-                'SELECT id FROM events WHERE server_id = ? AND kind = ? AND resolved = 0 '
-                'ORDER BY ts_ms DESC LIMIT 1',
-                (server_id, kind), fetch=True,
-            )
-            if unresolved:
-                _latched.add(key)
-                return False
-            try:
-                _execute(
-                    'INSERT INTO events (ts_ms, server_id, level, kind, message, '
-                    'acknowledged, resolved) VALUES (?, ?, ?, ?, ?, 0, 0)',
-                    (int(time.time() * 1000), server_id, level, kind, message),
-                )
-            except Exception as exc:
-                logger.warning('写入事件失败: %s', exc)
-                return False
-            _latched.add(key)
-            if log:
-                logger.info('事件 [%s] %s: %s', level, server_id, message)
-            return True
-
-        if now - _event_seen.get(key, -1e9) < dedup_seconds:
-            return False
-        if persistent:
-            cutoff = int((time.time() - dedup_seconds) * 1000)
-            recent = _execute(
-                'SELECT ts_ms FROM events '
-                'WHERE server_id = ? AND kind = ? AND ts_ms >= ? '
-                'ORDER BY ts_ms DESC LIMIT 1',
-                (server_id, kind, cutoff), fetch=True,
-            )
-            if recent:
-                _event_seen[key] = now
-                return False
-        _event_seen[key] = now
     try:
-        _execute(
-            'INSERT INTO events (ts_ms, server_id, level, kind, message, acknowledged) '
-            'VALUES (?, ?, ?, ?, ?, 0)',
-            (int(time.time() * 1000), server_id, level, kind, message),
-        )
+        with _event_lock:
+            if latch:
+                if key in _latched:
+                    return False
+                unresolved = _execute(
+                    'SELECT id FROM events WHERE server_id = ? AND kind = ? AND resolved = 0 '
+                    'ORDER BY ts_ms DESC LIMIT 1',
+                    (server_id, kind), fetch=True,
+                )
+                if unresolved:
+                    _latched.add(key)
+                    return False
+            else:
+                if now - _event_seen.get(key, -1e9) < dedup_seconds:
+                    return False
+                if persistent:
+                    cutoff = int((time.time() - dedup_seconds) * 1000)
+                    recent = _execute(
+                        'SELECT ts_ms FROM events '
+                        'WHERE server_id = ? AND kind = ? AND ts_ms >= ? '
+                        'ORDER BY ts_ms DESC LIMIT 1',
+                        (server_id, kind, cutoff), fetch=True,
+                    )
+                    if recent:
+                        _event_seen[key] = now
+                        return False
+            _execute(
+                'INSERT INTO events (ts_ms, server_id, level, kind, message, '
+                'acknowledged, resolved) VALUES (?, ?, ?, ?, ?, 0, 0)',
+                (int(time.time() * 1000), server_id, level, kind, message),
+            )
+            if latch:
+                _latched.add(key)
+            else:
+                _event_seen[key] = now
         if log:
             logger.info('事件 [%s] %s: %s', level, server_id, message)
         return True
     except Exception as exc:
         logger.warning('写入事件失败: %s', exc)
-        return False
+        return None
 
 
 def resolve_event(server_id, kind):
-    """故障恢复：解除闩锁并把数据库中未解决事件标记为已恢复。"""
+    """提交恢复状态后解除闩锁；失败返回 None，保留闩锁供下次重试。"""
     if not _initialized:
-        return 0
-    with _lock:
-        _latched.discard((server_id, kind))
+        return None
     try:
-        conn = _connect()
-        try:
-            cur = conn.execute(
-                'UPDATE events SET resolved = 1 '
-                'WHERE server_id = ? AND kind = ? AND resolved = 0',
-                (server_id, kind),
-            )
-            conn.commit()
-            return cur.rowcount
-        finally:
-            conn.close()
+        with _event_lock:
+            conn = _connect()
+            try:
+                cur = conn.execute(
+                    'UPDATE events SET resolved = 1 '
+                    'WHERE server_id = ? AND kind = ? AND resolved = 0',
+                    (server_id, kind),
+                )
+                conn.commit()
+                _latched.discard((server_id, kind))
+                return cur.rowcount
+            finally:
+                conn.close()
     except Exception as exc:
         logger.warning('解除事件闩锁失败: %s', exc)
-        return 0
+        return None
 
 
 def get_history(server_id, hours=24, limit=2000):
@@ -304,60 +304,81 @@ def get_history(server_id, hours=24, limit=2000):
 
 
 def get_gpu_usage(server_id, hours=24, limit=60000):
-    """聚合近 N 小时的 GPU 进程快照，按 (GPU, PID, 命令) 分组返回。"""
+    """兼容列表调用；limit 限制完整聚合后的任务数量。"""
+    return get_gpu_usage_page(server_id, hours=hours, limit=limit)['items']
+
+
+def get_gpu_usage_page(server_id, hours=24, limit=60000):
+    """在 SQLite 中聚合完整时间窗口，再限制返回的任务组。"""
+    empty = {'items': [], 'total': 0, 'truncated': False}
     if not _initialized:
-        return []
+        return empty
     try:
         since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
         rows = _execute(
-            'SELECT ts_ms, gpu_index, pid, user, gpu_mem, type, '
-            'cpu_percent, mem_percent, cwd, cmd FROM gpu_procs '
-            'WHERE server_id = ? AND ts_ms >= ? ORDER BY ts_ms ASC LIMIT ?',
-            (server_id, since, int(limit)), fetch=True,
+            """
+            WITH filtered AS (
+                SELECT * FROM gpu_procs WHERE server_id = ? AND ts_ms >= ?
+            ), grouped AS (
+                SELECT gpu_index, pid, cmd, MIN(ts_ms) AS first_seen,
+                       MAX(ts_ms) AS last_seen, COUNT(*) AS samples,
+                       MAX(COALESCE(gpu_mem, 0)) AS peak_gpu_mem,
+                       MAX(COALESCE(cpu_percent, 0)) AS peak_cpu,
+                       MAX(COALESCE(mem_percent, 0)) AS peak_mem
+                FROM filtered GROUP BY gpu_index, pid, cmd
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY gpu_index, pid, cmd ORDER BY ts_ms DESC, id DESC
+                ) AS latest_rank,
+                FIRST_VALUE(user) OVER (
+                    PARTITION BY gpu_index, pid, cmd
+                    ORDER BY CASE WHEN user IS NOT NULL AND user NOT IN ('', 'unknown')
+                                  THEN 0 ELSE 1 END, ts_ms DESC, id DESC
+                ) AS valid_user,
+                FIRST_VALUE(cwd) OVER (
+                    PARTITION BY gpu_index, pid, cmd
+                    ORDER BY CASE WHEN cwd IS NOT NULL AND cwd != ''
+                                  THEN 0 ELSE 1 END, ts_ms DESC, id DESC
+                ) AS valid_cwd,
+                FIRST_VALUE(type) OVER (
+                    PARTITION BY gpu_index, pid, cmd
+                    ORDER BY CASE WHEN type IS NOT NULL AND type NOT IN ('', 'compute')
+                                  THEN 0 ELSE 1 END, ts_ms DESC, id DESC
+                ) AS valid_type
+                FROM filtered
+            )
+            SELECT g.gpu_index, g.pid, COALESCE(g.cmd, '') AS command,
+                   COALESCE(NULLIF(r.valid_user, ''), 'unknown') AS user,
+                   COALESCE(r.valid_cwd, '') AS cwd,
+                   COALESCE(NULLIF(r.valid_type, ''), 'compute') AS type,
+                   g.first_seen, g.last_seen, g.samples, g.peak_gpu_mem,
+                   COALESCE(r.gpu_mem, 0) AS last_gpu_mem, g.peak_cpu, g.peak_mem,
+                   COUNT(*) OVER () AS total
+            FROM grouped g JOIN ranked r
+              ON r.gpu_index = g.gpu_index AND r.pid = g.pid
+             AND r.cmd IS g.cmd AND r.latest_rank = 1
+            ORDER BY g.last_seen DESC, r.id DESC LIMIT ?
+            """,
+            (server_id, since, max(1, int(limit))), fetch=True,
         )
-        groups = {}
-        for r in rows:
-            key = (r['gpu_index'], r['pid'], r['cmd'])
-            item = groups.get(key)
-            if item is None:
-                groups[key] = {
-                    'gpu_index': r['gpu_index'],
-                    'pid': r['pid'],
-                    'user': r['user'] or 'unknown',
-                    'command': r['cmd'] or '',
-                    'cwd': r['cwd'] or '',
-                    'type': r['type'] or 'compute',
-                    'first_seen': r['ts_ms'],
-                    'last_seen': r['ts_ms'],
-                    'samples': 1,
-                    'peak_gpu_mem': r['gpu_mem'] or 0,
-                    'last_gpu_mem': r['gpu_mem'] or 0,
-                    'peak_cpu': r['cpu_percent'] or 0,
-                    'peak_mem': r['mem_percent'] or 0,
-                }
-                continue
-            item['last_seen'] = r['ts_ms']
-            item['samples'] += 1
-            item['peak_gpu_mem'] = max(item['peak_gpu_mem'], r['gpu_mem'] or 0)
-            item['last_gpu_mem'] = r['gpu_mem'] or 0
-            item['peak_cpu'] = max(item['peak_cpu'], r['cpu_percent'] or 0)
-            item['peak_mem'] = max(item['peak_mem'], r['mem_percent'] or 0)
-            if r['user'] and r['user'] != 'unknown':
-                item['user'] = r['user']
-            if r['cwd']:
-                item['cwd'] = r['cwd']
-            if r['type'] and r['type'] != 'compute':
-                item['type'] = r['type']
-        result = sorted(groups.values(), key=lambda x: x['last_seen'], reverse=True)
-        for item in result:
+        total = rows[0]['total'] if rows else 0
+        for item in rows:
+            item.pop('total')
             item['duration_ms'] = max(
                 int(_SAMPLE_INTERVAL * 1000),
                 item['last_seen'] - item['first_seen'],
             )
-        return result
+        return {'items': rows, 'total': total, 'truncated': total > len(rows)}
     except Exception as exc:
         logger.warning('读取 GPU 进程历史失败: %s', exc)
-        return []
+        return empty
+
+
+_THRESHOLD_SUFFIX = re.compile(
+    r'(?P<reading>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?'
+    r'[ \t]*(?P<unit>%|°C|MiB/s))[ \t]+(?:达到|超过)[ \t]+'
+    r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*(?P=unit)\Z'
+)
 
 
 def get_events(limit=30, unread_only=False):
@@ -375,6 +396,12 @@ def get_events(limit=30, unread_only=False):
         count = _execute(
             'SELECT COUNT(*) AS n FROM events WHERE acknowledged = 0', (), fetch=True
         )[0]['n']
+        for row in rows:
+            kind = row['kind']
+            if (kind in ('cpu_usage', 'memory_usage', 'network_rx', 'network_tx')
+                    or kind.startswith(('gpu_util_', 'gpu_mem_', 'gpu_temp_', 'disk_'))):
+                # 只精简返回文案，保留实测读数及数据库中的原始历史记录。
+                row['message'] = _THRESHOLD_SUFFIX.sub(r'\g<reading>', row['message'])
         return rows, count
     except Exception as exc:
         logger.warning('读取事件失败: %s', exc)

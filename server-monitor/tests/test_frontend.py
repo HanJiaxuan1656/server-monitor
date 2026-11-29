@@ -54,14 +54,22 @@ def test_history_ui_consumes_history_api():
     js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
     html = pathlib.Path(os.path.join(BASE_DIR, 'templates', 'index.html')).read_text(encoding='utf-8')
     assert '/api/history/' in js
-    assert 'limit=2000' not in js
-    assert "'?hours=' + historyHours" in js
+    assert "'?hours=' + hours" in js
     assert 'historySectionHTML(d)' in js
     assert 'renderHistoryChart' in js
-    assert 'renderHistoryTable' in js
+    assert 'renderHistoryTable' not in js
+    assert '采样明细与区间统计' not in js
     assert 'data-hist-hours' in js
     assert 'historyBtn' not in html
     assert 'data-history' not in html
+
+
+def test_events_ui_shows_unread_first_and_all_in_overview():
+    js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
+    assert "'/api/events?limit=2000'" in js
+    assert 'unreadList.length ? unreadList : all.slice(0, 5)' in js
+    assert 'const rows = events.map(e =>' in js
+    assert '警告</h2>' in js
 
 
 def test_gpu_trend_has_axes_and_series_toggle():
@@ -113,6 +121,7 @@ def test_node_dom_smoke():
     script = os.path.join(BASE_DIR, 'tests', 'js_smoke.js')
     result = subprocess.run([node, script], capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert 'JS async regression OK' in result.stdout
     assert 'JS smoke OK' in result.stdout
 
 

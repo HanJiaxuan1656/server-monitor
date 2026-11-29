@@ -1,0 +1,141 @@
+"""Shared, side-effect-free configuration and launcher regression tests."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import socket
+import pytest
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BASE_DIR))
+
+
+def _summary(tmp_path, config, extra_env=None, *args):
+    target = tmp_path / 'custom.json'
+    target.write_text(json.dumps(config), encoding='utf-8')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('SERVER_MONITOR_')}
+    env.update({
+        'SERVER_MONITOR_CONFIG': str(target),
+        'SERVER_MONITOR_ENV_FILE': str(tmp_path / 'missing.env'),
+        'SERVER_MONITOR_AUTH_FILE': str(tmp_path / 'must-not-exist.json'),
+    })
+    env.update(extra_env or {})
+    result = subprocess.run([sys.executable, '-S', str(BASE_DIR / 'monitor_config.py'),
+                             '--summary', *args], env=env, capture_output=True, text=True)
+    assert not (tmp_path / 'must-not-exist.json').exists()
+    return result
+
+
+def test_summary_uses_effective_config_and_outputs_only_public_fields(tmp_path):
+    result = _summary(tmp_path, {
+        'listen_port': 5000, 'auth': {'enabled': False},
+        'ssh': {'password': 'private-ssh-value'},
+    }, {'SERVER_MONITOR_PORT': '5101'})
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {
+        'listen_host': '127.0.0.1', 'listen_port': 5101, 'auth_enabled': False,
+    }
+    assert 'private-ssh-value' not in result.stdout + result.stderr
+
+
+def test_summary_reads_dotenv_without_overriding_process_environment(tmp_path):
+    env_file = tmp_path / '.env'
+    env_file.write_text('SERVER_MONITOR_PORT=5201\nSERVER_MONITOR_HOST=localhost\n', encoding='utf-8')
+    result = _summary(tmp_path, {'auth': {'enabled': False}}, {
+        'SERVER_MONITOR_ENV_FILE': str(env_file), 'SERVER_MONITOR_PORT': '5202',
+    })
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['listen_port'] == 5202
+    assert json.loads(result.stdout)['listen_host'] == 'localhost'
+
+
+def test_invalid_environment_port_keeps_configured_fallback(tmp_path):
+    result = _summary(tmp_path, {'listen_port': 5300, 'auth': {'enabled': False}},
+                      {'SERVER_MONITOR_PORT': 'invalid'})
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['listen_port'] == 5300
+
+
+@pytest.mark.parametrize('key,value', [
+    ('cpu_warn_percent', 101), ('memory_warn_percent', 0),
+    ('gpu_util_warn_percent', -1), ('gpu_memory_warn_percent', float('nan')),
+    ('network_warn_mib_s', 0), ('network_warn_mib_s', float('inf')),
+    ('cpu_recovery_minutes', 0), ('memory_recovery_minutes', 1441),
+    ('gpu_util_recovery_minutes', 'bad'), ('gpu_memory_recovery_minutes', 1.5),
+    ('network_recovery_minutes', -1),
+    ('alert_trigger_minutes', 0), ('alert_trigger_minutes', 1441),
+    ('alert_trigger_minutes', 1.5), ('alert_trigger_minutes', True),
+    ('alert_trigger_minutes', float('nan')), ('alert_trigger_minutes', float('inf')),
+    ('alert_trigger_minutes', 'bad'),
+])
+def test_summary_rejects_invalid_resource_alert_settings(tmp_path, key, value):
+    result = _summary(tmp_path, {'auth': {'enabled': False}, key: value})
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+
+
+def test_new_resource_defaults_are_applied_without_editing_local_config(tmp_path):
+    import monitor_config
+    from monitor_security import validate_config
+    cfg = dict(monitor_config.DEFAULT_CONFIG)
+    cfg['auth'] = {'enabled': False}
+    valid = validate_config(cfg, False)
+    assert valid['cpu_warn_percent'] == 90
+    assert valid['memory_warn_percent'] == 90
+    assert valid['gpu_util_warn_percent'] == 95
+    assert valid['gpu_memory_warn_percent'] == 90
+    assert valid['network_warn_mib_s'] == 100
+    assert valid['network_recovery_minutes'] == 10
+    assert valid['alert_trigger_minutes'] == 5
+
+
+def test_summary_rejects_unsafe_listener_and_invalid_explicit_config(tmp_path):
+    result = _summary(tmp_path, {'listen_host': '0.0.0.0', 'auth': {'enabled': False}})
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+    target = tmp_path / 'bad.json'
+    target.write_text('{invalid', encoding='utf-8')
+    result = _summary(tmp_path, {}, {'SERVER_MONITOR_CONFIG': str(target)})
+    assert result.returncode != 0
+    assert not result.stdout.strip()
+
+
+def test_summary_batch_values_are_numeric(tmp_path):
+    result = _summary(tmp_path, {'auth': {'enabled': False}}, None, '--batch')
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ['LISTEN_PORT=5000', 'AUTH_ENABLED=0']
+
+
+def test_launcher_never_terminates_port_owner_and_honors_summary():
+    script = (BASE_DIR.parent / '启动服务器监控.bat').read_text(encoding='utf-8')
+    assert 'taskkill' not in script.lower()
+    assert 'monitor_config.py --summary --batch' in script
+    assert '--no-browser' in script
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows batch launcher')
+def test_launcher_exits_on_effective_port_conflict(tmp_path):
+    target = tmp_path / 'config.json'
+    target.write_text(json.dumps({'listen_port': 5000, 'auth': {'enabled': False}}), encoding='utf-8')
+    env = {k: v for k, v in os.environ.items() if not k.startswith('SERVER_MONITOR_')}
+    env.update({
+        'SERVER_MONITOR_CONFIG': str(target),
+        'SERVER_MONITOR_ENV_FILE': str(tmp_path / 'missing.env'),
+        'SERVER_MONITOR_PYTHON': sys.executable,
+        'SERVER_MONITOR_USE_VENV': '0',
+    })
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        env['SERVER_MONITOR_PORT'] = str(port)
+        result = subprocess.run([env.get('COMSPEC', 'cmd.exe'), '/d', '/c',
+                                 str(BASE_DIR.parent / '启动服务器监控.bat'), '--no-browser'],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                encoding='utf-8', errors='replace', timeout=15)
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert str(port) in result.stdout
+        assert '已被占用' in result.stdout
+        with socket.create_connection(('127.0.0.1', port), timeout=1):
+            pass

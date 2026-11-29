@@ -11,14 +11,6 @@ if not exist "%APP_DIR%\app.py" (
 )
 cd /d "%APP_DIR%"
 
-if not exist "config.json" (
-    echo [提示] 未找到 config.json，正在从 config.example.json 创建默认配置...
-    if exist "config.example.json" copy "config.example.json" "config.json" >nul
-    echo [提示] 请先编辑 server-monitor\config.json 中的服务器 IP 与 SSH 凭据，然后重新运行此脚本。
-    pause
-    exit /b 0
-)
-
 :: 查找可用的 Python 解释器（优先级：显式指定 > 项目 venv > Conda > 系统 Python）
 set "PYTHON_EXE="
 if defined SERVER_MONITOR_PYTHON if exist "%SERVER_MONITOR_PYTHON%" (
@@ -73,12 +65,31 @@ if /i "%SERVER_MONITOR_USE_VENV%"=="1" if not exist "%APP_DIR%\.venv\Scripts\pyt
 for %%I in ("%PYTHON_EXE%") do set "PY_DIR=%%~dpI"
 set "PATH=%PY_DIR%;%PY_DIR%Scripts;%PY_DIR%Library\bin;%PATH%"
 
-:: 读取 config.json 中的监听端口（严格校验 1..65535，非法则回退 5000）
-set "LISTEN_PORT=5000"
-for /f "delims=" %%L in ('python -c "import json,os; p='config.json'; v=json.load(open(p,encoding='utf-8')).get('listen_port',5000) if os.path.exists(p) else 5000; n=int(v) if isinstance(v,(int,str)) and str(v).isdigit() else 5000; print(n if 1<=n<=65535 else 5000)" 2^>nul') do (
-    set "LISTEN_PORT=%%L"
+:: 与应用共用配置加载器，完整应用 .env、指定配置文件和环境变量。
+set "LISTEN_PORT="
+set "AUTH_ENABLED="
+set "LAUNCH_SUMMARY=%TEMP%\server-monitor-config-%RANDOM%-%RANDOM%.tmp"
+"%PYTHON_EXE%" monitor_config.py --summary --batch >"%LAUNCH_SUMMARY%"
+set "CONFIG_EXIT=%errorlevel%"
+if "%CONFIG_EXIT%"=="2" (
+    del /q "%LAUNCH_SUMMARY%" >nul 2>&1
+    echo [提示] 未找到 config.json，正在从模板创建默认配置。
+    if exist "config.example.json" copy "config.example.json" "config.json" >nul
+    echo [提示] 请编辑服务器信息后重新启动。
+    pause
+    exit /b 0
 )
-echo !LISTEN_PORT!| findstr /R "^[0-9][0-9]*$" >nul || set "LISTEN_PORT=5000"
+if not "%CONFIG_EXIT%"=="0" (
+    del /q "%LAUNCH_SUMMARY%" >nul 2>&1
+    echo [错误] 配置校验失败，未启动服务。
+    exit /b 1
+)
+for /f "usebackq tokens=1,2 delims==" %%A in ("%LAUNCH_SUMMARY%") do (
+    if "%%A"=="LISTEN_PORT" set "LISTEN_PORT=%%B"
+    if "%%A"=="AUTH_ENABLED" set "AUTH_ENABLED=%%B"
+)
+del /q "%LAUNCH_SUMMARY%" >nul 2>&1
+if not defined LISTEN_PORT exit /b 1
 
 echo ==================================================
 echo   服务器监控中心 ^(端口: %LISTEN_PORT%^)
@@ -88,19 +99,9 @@ echo [信息] 使用 Python: %PYTHON_EXE%
 :: 精确检查目标端口是否已在监听（带尾部空格避免误匹配 50001 等端口）
 netstat -ano | findstr /R /C:":%LISTEN_PORT% .*LISTENING" >nul 2>&1
 if %errorlevel%==0 (
-    echo [提示] 监控服务已经在运行中 ^(http://localhost:%LISTEN_PORT%^)
-    if /i not "%~1"=="--no-browser" start http://localhost:%LISTEN_PORT%
-    echo.
-    set /p "ACT=输入 R 重启服务，直接回车退出: "
-    if /i "!ACT!"=="R" (
-        echo [信息] 正在停止旧进程...
-        for /f "tokens=5" %%p in ('netstat -ano ^| findstr /R /C:":%LISTEN_PORT% .*LISTENING"') do (
-            taskkill /PID %%p /F >nul 2>&1
-        )
-        ping -n 2 127.0.0.1 >nul
-    ) else (
-        exit /b 0
-    )
+    echo [错误] 端口 %LISTEN_PORT% 已被占用，请关闭旧服务或修改端口后重试。
+    echo [提示] 启动脚本不会结束占用端口的进程。
+    exit /b 1
 )
 
 :: 检查必要依赖（含可选 WSGI 服务器）
@@ -117,8 +118,11 @@ if errorlevel 1 (
 
 echo [信息] 正在启动监控服务，3 秒后将自动打开浏览器...
 echo [信息] 访问地址: http://localhost:%LISTEN_PORT%
-echo [提示] 本机访问模式：已绑定 127.0.0.1，无需登录
-echo [提示] 如需局域网访问，请先将 config.json 中 auth.enabled 设为 true
+if "%AUTH_ENABLED%"=="1" (
+    echo [提示] 当前配置已启用登录鉴权。
+) else (
+    echo [提示] 当前为本机免登录模式，写操作仍校验页面令牌。
+)
 echo [提示] 可选：创建 .venv 隔离依赖，或用 SERVER_MONITOR_PYTHON 指定解释器
 echo [提示] 按 Ctrl+C 或直接关闭此窗口即可停止服务
 echo.
@@ -126,8 +130,10 @@ echo.
 if /i not "%~1"=="--no-browser" start "" /b cmd /c "ping -n 4 127.0.0.1 >nul & start http://localhost:%LISTEN_PORT%"
 
 "%PYTHON_EXE%" app.py
-if errorlevel 1 (
+set "APP_EXIT=%errorlevel%"
+if not "%APP_EXIT%"=="0" (
     echo.
     echo [错误] 服务异常退出。
     pause
 )
+exit /b %APP_EXIT%

@@ -82,10 +82,17 @@ function renderEvents(payload) {
 
 async function refreshEvents() {
   try {
-    const res = await apiFetch('/api/events?limit=30');
+    const res = await apiFetch('/api/events?limit=2000');
     if (!res.ok) return;
     const payload = await res.json();
-    renderEvents(payload);
+    const all = payload.events || [];
+    // 右上角面板：有未读就全部展示未读；全读后只展示最近 5 条
+    const unreadList = all.filter(e => !Number(e.acknowledged));
+    renderEvents({
+      events: unreadList.length ? unreadList : all.slice(0, 5),
+      unread: payload.unread,
+    });
+    // 集群总览：警告区域显示全部事件（含已读）
     renderOverviewEvents(payload);
   } catch (_) {}
 }
@@ -110,13 +117,15 @@ async function ackAllEvents() {
 const OVERVIEW_ID = '__overview__';
 let current = OVERVIEW_ID;
 let historyHours = 1;
-let historyLoading = false;
+let historyLoading = '';
+let historyRangeVersion = 0;
 let lastHistoryKey = '';
 let lastHistoryAt = 0;
 var hiddenHistorySeries = new Set();
 let lastHistoryPoints = [];
 let gpuUsageHours = 24;
-let gpuUsageLoading = false;
+let gpuUsageLoading = '';
+let gpuUsageRangeVersion = 0;
 let lastGpuUsageKey = '';
 let lastGpuUsageAt = 0;
 let lastGpuUsageItems = [];
@@ -200,7 +209,9 @@ function initDelegates() {
     }
     const rangeEl = e.target.closest('[data-hist-hours]');
     if (rangeEl) {
-      historyHours = Number(rangeEl.dataset.histHours) || 1;
+      const hours = Number(rangeEl.dataset.histHours) || 1;
+      if (hours !== historyHours) historyRangeVersion++;
+      historyHours = hours;
       document.querySelectorAll('[data-hist-hours]').forEach(b =>
         b.classList.toggle('active', Number(b.dataset.histHours) === historyHours));
       loadHistory(true);
@@ -208,7 +219,9 @@ function initDelegates() {
     }
     const usageRangeEl = e.target.closest('[data-gpu-usage-hours]');
     if (usageRangeEl) {
-      gpuUsageHours = Number(usageRangeEl.dataset.gpuUsageHours) || 24;
+      const hours = Number(usageRangeEl.dataset.gpuUsageHours) || 24;
+      if (hours !== gpuUsageHours) gpuUsageRangeVersion++;
+      gpuUsageHours = hours;
       document.querySelectorAll('[data-gpu-usage-hours]').forEach(b =>
         b.classList.toggle('active', Number(b.dataset.gpuUsageHours) === gpuUsageHours));
       loadGpuUsage(true);
@@ -667,8 +680,8 @@ function freeGpuPoolHTML(cards) {
     if (!byNode.has(c.id)) byNode.set(c.id, []);
     byNode.get(c.id).push(c);
   });
-  const envStr = 'CUDA_VISIBLE_DEVICES=' + cards.map(c => c.index).join(',');
   const rows = [...byNode.entries()].map(([id, list]) => {
+    const envStr = 'CUDA_VISIBLE_DEVICES=' + list.map(c => c.index).join(',');
     const used = list.reduce((a, c) => a + c.mem, 0);
     const total = list.reduce((a, c) => a + c.total, 0);
     const memPct = total > 0 ? Math.round(used / total * 100) : 0;
@@ -678,10 +691,10 @@ function freeGpuPoolHTML(cards) {
     return `<div class="fleet-insight-row">
       <span><i class="status-dot online"></i><span class="mono">${esc(id)}</span> · GPU ${list.map(c => c.index).join(',')} · ${esc(label)}</span>
       <span class="mono">${memPct}% 显存</span>
+      <button class="cuda-copy-btn fleet-pool-copy" data-copy="${esc(envStr)}" data-copy-label="${esc(id + ' · ' + envStr)}" title="${esc('在节点 ' + id + ' 使用，点击复制 ' + envStr)}">复制 ${esc(envStr)}</button>
     </div>`;
   }).join('');
-  return `<div class="fleet-insight-list">${rows}</div>
-    <button class="cuda-copy-btn fleet-pool-copy" data-copy="${esc(envStr)}" data-copy-label="${esc(envStr)}" title="点击复制 ${esc(envStr)}">复制 ${esc(envStr)}</button>`;
+  return `<div class="fleet-insight-list">${rows}</div>`;
 }
 
 function userOccupancyHTML(rank) {
@@ -707,7 +720,7 @@ function renderOverviewEvents(payload) {
     setHTMLIfChanged('fl-events-wrap', emptyStateHTML('暂无异常事件', '节点与温度状态正常时不会记录事件'));
     return;
   }
-  const rows = events.slice(0, 5).map(e =>
+  const rows = events.map(e =>
     `<div class="fleet-event-row ${e.level === 'warning' ? 'warn' : ''}">` +
     `<span class="mono">${esc(fmtEventClock(e.ts_ms))}</span>` +
     `<span>${esc(e.message || '')}</span>` +
@@ -812,8 +825,7 @@ function renderFleetOverview() {
       </div>
       <div class="section anim-enter" style="--stagger:9">
         <div class="section-head">
-          <h2 class="section-title"><span class="section-icon">${ICONS.offline}</span>最近异常</h2>
-          <button class="alert-ack" data-alert title="打开完整告警面板">查看全部</button>
+          <h2 class="section-title"><span class="section-icon">${ICONS.offline}</span>警告</h2>
           <span class="section-line"></span>
         </div>
         <div class="card fleet-events"><div id="fl-events-wrap"><div class="state-desc">正在加载最近事件...</div></div></div>
@@ -1720,8 +1732,6 @@ function historySectionHTML(d) {
       <div class="hist-crosshair" id="hist-crosshair"></div>
       <div class="hist-tooltip" id="hist-tooltip"></div>
     </div>
-    <div class="hist-table-title">采样明细与区间统计</div>
-    <div id="hist-table"></div>
   </div>`;
 }
 
@@ -1885,51 +1895,16 @@ function refreshHistoryChart() {
   bindHistoryHover();
 }
 
-function renderHistoryTable(points) {
-  const rows = points.slice(-24).reverse().map(p => ({
-    time: fmtHistoryTime(p.ts_ms), v: historyRowValues(p),
-  }));
-  const peaks = {};
-  HIST_COLS.forEach(c => {
-    const vals = rows.map(r => r.v[c.key]).filter(v => v !== null && Number.isFinite(v));
-    peaks[c.key] = vals.length ? Math.max(...vals) : null;
-  });
-  const statRow = (label, fn) => `<tr class="hist-stat-row"><td>${esc(label)}</td>` +
-    HIST_COLS.map(c => {
-      const vals = rows.map(r => r.v[c.key]).filter(v => v !== null && Number.isFinite(v));
-      const value = vals.length ? fn(vals) : null;
-      return `<td class="num">${value === null ? '--' : esc(c.fmt(value))}</td>`;
-    }).join('') + '</tr>';
-  const body = rows.map(r => `<tr><td class="mono">${esc(r.time)}</td>` +
-    HIST_COLS.map(c => {
-      const v = r.v[c.key];
-      const peak = peaks[c.key] !== null && v !== null && Math.abs(v - peaks[c.key]) < 1e-9;
-      return `<td class="num${peak ? ' peak' : ''}">${v === null ? '--' : esc(c.fmt(v))}</td>`;
-    }).join('') + '</tr>').join('');
-  return `<div class="hist-table-scroll"><table class="hist-table">
-    <thead><tr><th>采集时间</th>${HIST_COLS.map(c => `<th class="num">${esc(c.label)}</th>`).join('')}</tr></thead>
-    <tbody>${body}</tbody>
-    <tfoot>
-      ${statRow('区间均值', vals => vals.reduce((a, b) => a + b, 0) / vals.length)}
-      ${statRow('区间峰值', vals => Math.max(...vals))}
-      ${statRow('区间最低', vals => Math.min(...vals))}
-    </tfoot>
-  </table></div>`;
-}
-
 function renderHistorySection(points, total) {
   const countEl = document.getElementById('hist-count');
   const chartEl = document.getElementById('hist-chart');
-  const tableEl = document.getElementById('hist-table');
   if (countEl) countEl.textContent = (Number.isFinite(total) ? total : points.length) + ' 点';
   lastHistoryPoints = points;
   if (!points.length) {
     if (chartEl) chartEl.innerHTML = emptyStateHTML('该时间范围内暂无采样数据', '稍后再试，或切换到更长的时间范围');
-    if (tableEl) tableEl.innerHTML = '';
     return;
   }
   if (chartEl) chartEl.innerHTML = renderHistoryChart(downsamplePoints(points, 120)) + historyLegendHTML();
-  if (tableEl) tableEl.innerHTML = renderHistoryTable(points);
   bindHistoryHover();
 }
 
@@ -1959,7 +1934,7 @@ function fmtDuration(ms) {
   return Math.floor(s / 3600) + ' 小时 ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ' 分';
 }
 
-function gpuUsageTableHTML(items) {
+function gpuUsageTableHTML(items, total, truncated) {
   if (!items.length) {
     return emptyStateHTML(
       `近 ${gpuUsageHours} 小时没有 GPU 进程记录`,
@@ -1984,18 +1959,21 @@ function gpuUsageTableHTML(items) {
       <td>${esc(x.type || 'compute')}<span class="gpu-usage-sub"> · ${x.samples} 次</span></td>
     </tr>`;
   }).join('');
-  const more = items.length > 200
-    ? `<div class="gpu-usage-more">仅显示最近 200 条，共 ${items.length} 条</div>` : '';
+  const totalCount = Number.isFinite(total) ? Math.max(items.length, total) : items.length;
+  const displayed = Math.min(200, items.length);
+  const more = truncated || totalCount > displayed
+    ? `<div class="gpu-usage-more">仅显示最近 ${displayed} 条，共 ${totalCount} 条${truncated && !Number.isFinite(total) ? '（服务端结果已截断）' : ''}</div>` : '';
   return `<div class="hist-table-scroll"><table class="hist-table gpu-usage-table"><thead><tr>
     <th>时间段</th><th class="num">GPU</th><th>用户</th><th class="num">PID</th>
     <th>命令 / 工作目录</th><th class="num">显存峰值 / 末次</th><th class="num">持续</th><th>类型 / 采样</th>
   </tr></thead><tbody>${rows}</tbody></table></div>${more}`;
 }
 
-function renderGpuUsage(items) {
+function renderGpuUsage(items, total, truncated) {
   lastGpuUsageItems = items || [];
+  const totalCount = Number.isFinite(total) ? Math.max(lastGpuUsageItems.length, total) : lastGpuUsageItems.length;
   setText('gpu-usage-title', '近期 GPU 使用明细');
-  setText('gpu-usage-count', lastGpuUsageItems.length + ' 条');
+  setText('gpu-usage-count', totalCount + ' 条');
   if (!lastGpuUsageItems.length) {
     setText('gpu-usage-summary', '当前时间范围内没有 GPU 进程记录');
     setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML([]));
@@ -2003,52 +1981,61 @@ function renderGpuUsage(items) {
   }
   const users = new Set(lastGpuUsageItems.map(x => x.user));
   const peak = lastGpuUsageItems.reduce((a, x) => Math.max(a, x.peak_gpu_mem || 0), 0);
+  const scope = truncated || totalCount > lastGpuUsageItems.length ? '个已载入任务' : '个任务';
   setText('gpu-usage-summary',
-    `${lastGpuUsageItems.length} 个任务 · ${users.size} 位用户 · 峰值显存 ${fmtMiB(peak)}`);
-  setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML(lastGpuUsageItems));
+    `${lastGpuUsageItems.length} ${scope} · ${users.size} 位用户 · 峰值显存 ${fmtMiB(peak)}`);
+  setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML(lastGpuUsageItems, total, truncated));
 }
 
 async function loadGpuUsage(force) {
-  if (current === OVERVIEW_ID || gpuUsageLoading) return;
+  if (current === OVERVIEW_ID) return;
   if (!document.getElementById('gpu-usage-table')) return;
-  const key = current + '|' + gpuUsageHours;
+  const node = current, hours = gpuUsageHours, epoch = switchEpoch, version = gpuUsageRangeVersion;
+  const key = node + '|' + hours + '|' + epoch + '|' + version;
+  if (gpuUsageLoading === key) return;
   if (!force && key === lastGpuUsageKey && Date.now() - lastGpuUsageAt < 25000) return;
-  gpuUsageLoading = true;
+  const isCurrent = () => current === node && gpuUsageHours === hours
+    && switchEpoch === epoch && gpuUsageRangeVersion === version;
+  gpuUsageLoading = key;
   lastGpuUsageKey = key;
   lastGpuUsageAt = Date.now();
   try {
-    const res = await apiFetch('/api/gpu-usage/' + encodeURIComponent(current) + '?hours=' + gpuUsageHours);
+    const res = await apiFetch('/api/gpu-usage/' + encodeURIComponent(node) + '?hours=' + hours);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const payload = await res.json();
-    renderGpuUsage(payload.items || []);
+    if (isCurrent()) renderGpuUsage(payload.items || [], payload.total, payload.truncated);
   } catch (_) {
+    if (!isCurrent()) return;
     const box = document.getElementById('gpu-usage-table');
     if (box) box.innerHTML = '<div class="alert-empty">GPU 进程历史读取失败</div>';
   } finally {
-    gpuUsageLoading = false;
+    if (gpuUsageLoading === key) gpuUsageLoading = '';
   }
 }
 
 async function loadHistory(force) {
-  if (current === OVERVIEW_ID || historyLoading) return;
+  if (current === OVERVIEW_ID) return;
   if (!document.getElementById('hist-section')) return;
-  const key = current + '|' + historyHours;
+  const node = current, hours = historyHours, epoch = switchEpoch, version = historyRangeVersion;
+  const key = node + '|' + hours + '|' + epoch + '|' + version;
+  if (historyLoading === key) return;
   if (!force && key === lastHistoryKey && Date.now() - lastHistoryAt < 25000) return;
-  historyLoading = true;
+  const isCurrent = () => current === node && historyHours === hours
+    && switchEpoch === epoch && historyRangeVersion === version;
+  historyLoading = key;
   lastHistoryKey = key;
   lastHistoryAt = Date.now();
   try {
-    const res = await apiFetch('/api/history/' + encodeURIComponent(current) + '?hours=' + historyHours);
+    const res = await apiFetch('/api/history/' + encodeURIComponent(node) + '?hours=' + hours);
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const payload = await res.json();
-    renderHistorySection(payload.points || [], payload.total);
+    if (isCurrent()) renderHistorySection(payload.points || [], payload.total);
   } catch (_) {
+    if (!isCurrent()) return;
     const chart = document.getElementById('hist-chart');
-    const table = document.getElementById('hist-table');
     if (chart) chart.innerHTML = '<div class="alert-empty">历史图表读取失败</div>';
-    if (table) table.innerHTML = '<div class="alert-empty">历史表格读取失败</div>';
   } finally {
-    historyLoading = false;
+    if (historyLoading === key) historyLoading = '';
   }
 }
 

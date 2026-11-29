@@ -146,6 +146,9 @@ def test_auth_disabled_allows_local_access(client, monkeypatch):
     monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
     assert client.get('/').status_code == 200
     assert client.get('/api/servers').status_code == 200
+    assert client.post('/api/events/ack').status_code == 403
+    token = _meta_token(client.get('/').get_data(as_text=True))
+    assert client.post('/api/events/ack', headers={'X-CSRF-Token': token}).status_code == 200
 
 
 def test_load_config_merges_auth_defaults_and_env(tmp_path, monkeypatch):
@@ -205,8 +208,30 @@ def test_refresh_without_csrf_when_auth_disabled(client, monkeypatch):
         lambda sid: {'status': 'offline', 'server_id': sid, 'name': 'N2',
                      'host': '10.0.0.2', 'timestamp': '00:00:00'},
     )
-    assert client.post('/api/server/n2/refresh').status_code == 200
+    assert client.post('/api/server/n2/refresh').status_code == 403
+    token = _meta_token(client.get('/').get_data(as_text=True))
+    assert client.post('/api/server/n2/refresh', headers={'X-CSRF-Token': token}).status_code == 200
     assert client.get('/').status_code == 200
+
+
+def test_non_ascii_username_can_log_in(client, monkeypatch):
+    monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', True)
+    monkeypatch.setitem(monitor_app.AUTH_STATE, 'username', '管理员')
+    monkeypatch.setitem(monitor_app.AUTH_STATE, 'password_hash', monitor_app.hash_password(TEST_PASSWORD))
+    html = client.get('/login').get_data(as_text=True)
+    response = client.post('/login', data={
+        'username': '管理员',
+        'password': TEST_PASSWORD,
+        'csrf_token': _form_token(html),
+    })
+    assert response.status_code == 302
+    assert response.headers['Location'].endswith('/')
+
+
+def test_non_ascii_csrf_token_is_rejected_without_server_error(client, monkeypatch):
+    monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
+    response = client.post('/api/events/ack', headers={'X-CSRF-Token': '伪造'})
+    assert response.status_code == 403
 
 
 def test_auth_disabled_generates_no_password_file(tmp_path, monkeypatch):

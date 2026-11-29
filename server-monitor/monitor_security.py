@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import math
 import os
 import secrets
 import threading
@@ -139,11 +140,39 @@ def validate_config(cfg, auth_enabled, log=None):
         ('gpu_free_util_threshold', 10, 0, 100),
         ('gpu_temp_threshold', 80, 1, 120),
         ('disk_warn_percent', 90, 1, 100),
+        ('offline_recovery_minutes', 10, 1, 1440),
+        ('gpu_temp_recovery_minutes', 10, 1, 1440),
+        ('disk_recovery_minutes', 10, 1, 1440),
     ):
         value = _cfg_float(cfg.get(key, default), float(default))
         if not minimum <= value <= maximum:
             raise ValueError('%s 必须在 %s..%s 之间' % (key, minimum, maximum))
         normalized[key] = value
+    for key, default, maximum in (
+        ('cpu_warn_percent', 90, 100),
+        ('memory_warn_percent', 90, 100),
+        ('gpu_util_warn_percent', 95, 100),
+        ('gpu_memory_warn_percent', 90, 100),
+        ('network_warn_mib_s', 100, None),
+        ('alert_trigger_minutes', 5, 1440),
+        ('cpu_recovery_minutes', 10, 1440),
+        ('memory_recovery_minutes', 10, 1440),
+        ('gpu_util_recovery_minutes', 10, 1440),
+        ('gpu_memory_recovery_minutes', 10, 1440),
+        ('network_recovery_minutes', 10, 1440),
+    ):
+        raw = cfg.get(key, default)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError('%s 必须为有效数值' % key) from exc
+        if (isinstance(raw, bool) or not math.isfinite(value)
+                or value <= 0 or (maximum is not None and value > maximum)
+                or (maximum == 100 and value < 1)
+                or (key.endswith('_minutes') and (value < 1 or not value.is_integer()))
+                or (key == 'network_warn_mib_s' and not math.isfinite(value * 1024 * 1024))):
+            raise ValueError('%s 超出有效范围' % key)
+        normalized[key] = int(value) if key.endswith('_minutes') else value
     mem_ratio = _cfg_float(cfg.get('gpu_free_mem_ratio', 0.05), 0.05)
     if not 0 <= mem_ratio <= 1:
         raise ValueError('gpu_free_mem_ratio 必须在 0..1 之间')
