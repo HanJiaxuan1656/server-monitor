@@ -699,11 +699,11 @@ def test_api_events_history_and_health(client, fresh_storage):
 def test_history_api_expands_limit_for_long_range(client, monkeypatch):
     seen = {}
 
-    def fake_get_history(server_id, hours=24, limit=2000):
+    def fake_get_history(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False):
         seen.update({'server_id': server_id, 'hours': hours, 'limit': limit})
-        return []
+        return {'points': [], 'total': 0}
 
-    monkeypatch.setattr(monitor_app.storage, 'get_history', fake_get_history)
+    monkeypatch.setattr(monitor_app.storage, 'get_history_page', fake_get_history, raising=False)
 
     resp = client.get('/api/history/182?hours=24')
     assert resp.status_code == 200
@@ -718,11 +718,11 @@ def test_history_api_expands_limit_for_long_range(client, monkeypatch):
 def test_history_api_covers_15_days_and_downsamples(client, monkeypatch):
     seen = {}
 
-    def fake_get_history(server_id, hours=24, limit=2000):
+    def fake_get_history(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False):
         seen.update({'hours': hours, 'limit': limit})
-        return [{'ts_ms': i} for i in range(3000)]
+        return {'points': [{'ts_ms': i} for i in range(3000)], 'total': 3000}
 
-    monkeypatch.setattr(monitor_app.storage, 'get_history', fake_get_history)
+    monkeypatch.setattr(monitor_app.storage, 'get_history_page', fake_get_history, raising=False)
 
     resp = client.get('/api/history/182?hours=360')
     body = resp.get_json()

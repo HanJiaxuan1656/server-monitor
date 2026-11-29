@@ -9,14 +9,30 @@ const code = fs.readFileSync(jsPath, 'utf8');
 
 const handlers = {};
 const elements = new Map();
+const timers = new Map();
+let nextTimerId = 1;
 
 function makeEl(id) {
+  const classes = new Set();
+  const attributes = new Map();
   return {
     id,
     style: {}, dataset: {}, value: '', innerHTML: '', textContent: '',
-    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-    addEventListener() {}, appendChild() {}, remove() {}, setAttribute() {},
-    getAttribute() { return null; }, focus() {}, closest() { return null; },
+    classList: {
+      add(...names) { names.forEach(name => classes.add(name)); },
+      remove(...names) { names.forEach(name => classes.delete(name)); },
+      toggle(name, force) {
+        const enabled = force === undefined ? !classes.has(name) : Boolean(force);
+        if (enabled) classes.add(name); else classes.delete(name);
+        return enabled;
+      },
+      contains(name) { return classes.has(name); },
+    },
+    addEventListener() {}, appendChild() {}, remove() {},
+    setAttribute(name, value) { attributes.set(name, String(value)); },
+    getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
+    removeAttribute(name) { attributes.delete(name); },
+    focus() {}, closest() { return null; },
     querySelector() { return null; }, querySelectorAll() { return []; },
     getBoundingClientRect() { return { width: 0, height: 0, left: 0, top: 0 }; },
   };
@@ -46,7 +62,8 @@ const windowStub = {
     let resolve;
     let reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    const call = { url: String(url), options, promise, resolve, reject, settled: false };
+    const call = { url: String(url), options, promise, resolve, reject, settled: false,
+      timer: Array.from(timers.values()).slice(-1)[0] };
     call.resolve = value => { call.settled = true; resolve(value); };
     call.reject = error => { call.settled = true; reject(error); };
     fetchCalls.push(call);
@@ -66,7 +83,12 @@ const sandbox = {
   CSS: { escape: s => String(s) },
   Date, Number, Math, JSON, String, Array, Object, Set, Map, Promise, Error, RegExp, isNaN,
   setInterval() { return 0; }, clearInterval() {},
-  setTimeout() { return 0; }, clearTimeout() {},
+  setTimeout(callback, ms) {
+    const id = nextTimerId++;
+    timers.set(id, { id, callback, ms });
+    return id;
+  },
+  clearTimeout(id) { timers.delete(id); },
   requestAnimationFrame() { return 0; },
   AbortController,
 };
@@ -725,14 +747,517 @@ async function testRangeCancellationDuringResponseBody() {
   console.log('JS response-body cancellation regression OK');
 }
 
+const rangeLoadingCases = [
+  {
+    name: 'history', load: sandbox.loadHistory, endpoint: '/api/history/',
+    hours: 'historyHours', version: 'historyRangeVersion',
+    selector: '[data-hist-hours]', datasetKey: 'histHours',
+    box: 'hist-chart', count: 'hist-count', content: '<polyline',
+    loadedCount: '9 点', cachedCount: '12 点', emptyCount: '0 点',
+    payload: { points: [{
+      ts_ms: now, cpu: 17, mem: 29, rx_bps: 1024, tx_bps: 512,
+      gpus: [{ util: 40, temp: 60 }],
+    }], total: 9 },
+    cachedPayload: { points: [{
+      ts_ms: now + 1000, cpu: 63, mem: 51, rx_bps: 2048, tx_bps: 1024,
+      gpus: [{ util: 70, temp: 65 }],
+    }], total: 12 },
+    emptyPayload: { points: [], total: 0 },
+  },
+  {
+    name: 'GPU usage', load: sandbox.loadGpuUsage, endpoint: '/api/gpu-usage/',
+    hours: 'gpuUsageHours', version: 'gpuUsageRangeVersion',
+    selector: '[data-gpu-usage-hours]', datasetKey: 'gpuUsageHours',
+    box: 'gpu-usage-table', count: 'gpu-usage-count', content: '<table',
+    loadedCount: '9 条', cachedCount: '12 条', emptyCount: '0 条',
+    payload: { items: [{
+      gpu_index: 0, pid: 7001, user: 'loading-user', command: 'loading-range-one',
+      cwd: '/home/loading-user', type: 'compute',
+      first_seen: now - 1000, last_seen: now, duration_ms: 1000, samples: 1,
+      peak_gpu_mem: 1024, last_gpu_mem: 512,
+    }], total: 9, truncated: true },
+    cachedPayload: { items: [{
+      gpu_index: 1, pid: 7006, user: 'cache-user', command: 'cached-range-six',
+      cwd: '/home/cache-user', type: 'compute',
+      first_seen: now - 6000, last_seen: now, duration_ms: 6000, samples: 6,
+      peak_gpu_mem: 2048, last_gpu_mem: 1024,
+    }], total: 12, truncated: true },
+    emptyPayload: { items: [], total: 0, truncated: false },
+  },
+];
+
+function assertRangeNotBusy(cfg, label) {
+  const box = documentStub.getElementById(cfg.box);
+  if (box.getAttribute('aria-busy') === 'true'
+      || /class=["'][^"']*spinner/.test(box.innerHTML)
+      || /role=["']status["']/.test(box.innerHTML)) {
+    throw new Error(cfg.name + ': ' + label + ' did not leave the loading state');
+  }
+}
+
+function assertRangePending(cfg, label) {
+  const box = documentStub.getElementById(cfg.box);
+  if (box.innerHTML.includes(cfg.content)) {
+    throw new Error(cfg.name + ': ' + label + ' left the old content visible');
+  }
+  if (!/class=["'][^"']*spinner/.test(box.innerHTML)
+      || !/role=["']status["']/.test(box.innerHTML)
+      || box.getAttribute('aria-busy') !== 'true') {
+    throw new Error(cfg.name + ': ' + label + ' did not show an accessible spinner');
+  }
+  if (documentStub.getElementById(cfg.count).textContent !== '--') {
+    throw new Error(cfg.name + ': ' + label + ' retained the old result count');
+  }
+  if (cfg.name === 'GPU usage' && documentStub.getElementById('gpu-usage-summary').textContent !== '') {
+    throw new Error('GPU usage: ' + label + ' retained the old result summary');
+  }
+  if (cfg.name === 'history') {
+    if (vm.runInContext('lastHistoryPoints.length + lastChartPoints.length', sandbox) !== 0
+        || documentStub.getElementById('hist-tooltip').style.display !== 'none'
+        || documentStub.getElementById('hist-crosshair').style.display !== 'none'
+        || documentStub.getElementById('hist-tooltip').innerHTML !== '') {
+      throw new Error('history: ' + label + ' retained the old hover data or overlays');
+    }
+    const loadingHtml = box.innerHTML;
+    sandbox.refreshHistoryChart();
+    if (box.innerHTML !== loadingHtml) {
+      throw new Error('history: refreshing the legend revived the old chart while loading');
+    }
+  }
+}
+
+async function prepareRangeLoadingView(cfg, node) {
+  vm.runInContext('current = ' + JSON.stringify(node) + '; ' + cfg.hours
+    + ' = 1; ' + cfg.version + '++; switchEpoch++;', sandbox);
+  const run = cfg.load(true);
+  const call = pendingFetch(cfg.endpoint + node + '?hours=1');
+  if (!call) throw new Error(cfg.name + ': loading fixture request missing');
+  call.resolve(response(cfg.payload));
+  await run;
+  if (!documentStub.getElementById(cfg.box).innerHTML.includes(cfg.content)
+      || documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount) {
+    throw new Error(cfg.name + ': loading fixture did not render the initial results');
+  }
+  assertRangeNotBusy(cfg, 'initial success');
+}
+
+function settleRangeCall(call, outcome, payload) {
+  if (outcome === 'HTTP error') call.resolve(response({}, false, 500));
+  else if (outcome === 'network error') call.reject(new Error('range request failed'));
+  else if (outcome === 'JSON error') {
+    call.resolve({ ok: true, status: 200, async json() { throw new Error('invalid range JSON'); } });
+  } else call.resolve(response(payload));
+}
+
+async function testRangeSwitchLoadingState() {
+  for (const cfg of rangeLoadingCases) {
+    for (const outcome of ['success', 'empty', 'HTTP error', 'network error', 'JSON error']) {
+      const node = 'loading-' + cfg.hours + '-' + outcome.replaceAll(' ', '-');
+      await prepareRangeLoadingView(cfg, node);
+      if (cfg.name === 'history') {
+        documentStub.getElementById('hist-tooltip').style.display = 'block';
+        documentStub.getElementById('hist-tooltip').innerHTML = 'old hover values';
+        documentStub.getElementById('hist-crosshair').style.display = 'block';
+        if (!vm.runInContext('lastHistoryPoints.length && lastChartPoints.length', sandbox)) {
+          throw new Error('history: loading fixture did not populate hover data');
+        }
+      }
+      selectRange(cfg.selector, cfg.datasetKey, 6);
+      const call = pendingFetch(cfg.endpoint + node + '?hours=6');
+      if (!call) throw new Error(cfg.name + ': selected range request missing');
+      assertRangePending(cfg, 'switching to a pending range');
+      const requestCount = fetchCalls.length;
+      await cfg.load();
+      await cfg.load(true);
+      selectRange(cfg.selector, cfg.datasetKey, 6);
+      if (fetchCalls.length !== requestCount) {
+        throw new Error(cfg.name + ': repeated load duplicated the pending range request');
+      }
+      assertRangePending(cfg, 'repeating the pending range load');
+      settleRangeCall(call, outcome, outcome === 'empty' ? cfg.emptyPayload : cfg.cachedPayload);
+      await flushRequests();
+      assertRangeNotBusy(cfg, outcome);
+      const box = documentStub.getElementById(cfg.box);
+      if (outcome === 'success') {
+        if (!box.innerHTML.includes(cfg.content)
+            || documentStub.getElementById(cfg.count).textContent !== cfg.cachedCount) {
+          throw new Error(cfg.name + ': successful selected range did not render');
+        }
+      } else if (outcome === 'empty') {
+        if (!box.innerHTML.includes('empty-state')
+            || documentStub.getElementById(cfg.count).textContent !== cfg.emptyCount) {
+          throw new Error(cfg.name + ': empty selected range did not render');
+        }
+      } else if (!box.innerHTML.includes('读取失败')) {
+        throw new Error(cfg.name + ': current ' + outcome + ' did not render an error');
+      }
+    }
+  }
+  console.log('JS range loading regression OK (pending, repeat, success, empty, and errors)');
+}
+
+async function testRangeCacheLoadingAndBackgroundRefresh() {
+  const actualNow = Date.now;
+  let clock = actualNow();
+  try {
+    Date.now = () => clock;
+    for (const cfg of rangeLoadingCases) {
+      const node = 'loading-cache-' + cfg.hours;
+      await prepareRangeLoadingView(cfg, node);
+      selectRange(cfg.selector, cfg.datasetKey, 6);
+      const sixCall = pendingFetch(cfg.endpoint + node + '?hours=6');
+      if (!sixCall) throw new Error(cfg.name + ': cache setup request missing');
+      sixCall.resolve(response(cfg.cachedPayload));
+      await flushRequests();
+      const requestCount = fetchCalls.length;
+      selectRange(cfg.selector, cfg.datasetKey, 1);
+      if (fetchCalls.length !== requestCount
+          || documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount
+          || !documentStub.getElementById(cfg.box).innerHTML.includes(cfg.content)) {
+        throw new Error(cfg.name + ': a fresh cached range did not render immediately');
+      }
+      assertRangeNotBusy(cfg, 'fresh cache hit');
+      selectRange(cfg.selector, cfg.datasetKey, 24);
+      const abandonedCall = pendingFetch(cfg.endpoint + node + '?hours=24');
+      if (!abandonedCall) throw new Error(cfg.name + ': uncached range request missing');
+      assertRangePending(cfg, 'switching away from a fresh cached range');
+      const countBeforeCachedReturn = fetchCalls.length;
+      selectRange(cfg.selector, cfg.datasetKey, 1);
+      if (fetchCalls.length !== countBeforeCachedReturn
+          || documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount) {
+        throw new Error(cfg.name + ': returning to fresh cache did not immediately replace the spinner');
+      }
+      assertRangeNotBusy(cfg, 'fresh cache hit while another range is pending');
+      abandonedCall.resolve(response(cfg.cachedPayload));
+      await flushRequests();
+      assertRangeNotBusy(cfg, 'abandoned request after a fresh cache hit');
+      if (documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount) {
+        throw new Error(cfg.name + ': abandoned response replaced the fresh cached range');
+      }
+      for (const refreshKind of ['forced', 'expired']) {
+        if (refreshKind === 'expired') clock += 26000;
+        const box = documentStub.getElementById(cfg.box);
+        const html = box.innerHTML;
+        const count = documentStub.getElementById(cfg.count).textContent;
+        const summary = documentStub.getElementById('gpu-usage-summary').textContent;
+        const refresh = cfg.load(refreshKind === 'forced');
+        const call = pendingFetch(cfg.endpoint + node + '?hours=1');
+        if (!call) throw new Error(cfg.name + ': same-view ' + refreshKind + ' refresh missing');
+        if (box.innerHTML !== html || documentStub.getElementById(cfg.count).textContent !== count
+            || (cfg.name === 'GPU usage' && documentStub.getElementById('gpu-usage-summary').textContent !== summary)) {
+          throw new Error(cfg.name + ': same-view background refresh hid the current results');
+        }
+        assertRangeNotBusy(cfg, 'same-view background refresh');
+        call.resolve(response(cfg.payload));
+        await refresh;
+        assertRangeNotBusy(cfg, 'same-view refresh success');
+      }
+      selectRange(cfg.selector, cfg.datasetKey, 6);
+      const expiredCall = pendingFetch(cfg.endpoint + node + '?hours=6');
+      if (!expiredCall) throw new Error(cfg.name + ': expired target range was not requested');
+      assertRangePending(cfg, 'selecting an expired cached range');
+      const countBeforeRepeat = fetchCalls.length;
+      await cfg.load();
+      await cfg.load(true);
+      selectRange(cfg.selector, cfg.datasetKey, 6);
+      if (fetchCalls.length !== countBeforeRepeat) throw new Error(cfg.name + ': expired pending range was requested twice');
+      assertRangePending(cfg, 'reloading an expired cached range');
+      expiredCall.resolve(response(cfg.cachedPayload));
+      await flushRequests();
+      assertRangeNotBusy(cfg, 'expired target refresh success');
+    }
+  } finally {
+    Date.now = actualNow;
+  }
+  console.log('JS range cache loading regression OK (fresh cache, expired target, and background refresh)');
+}
+
+async function testStaleRangeCompletionPreservesNewLoading() {
+  for (const cfg of rangeLoadingCases) {
+    for (const outcome of ['success', 'HTTP error', 'network error', 'JSON error']) {
+      const node = 'rapid-loading-' + cfg.hours + '-' + outcome.replaceAll(' ', '-');
+      await prepareRangeLoadingView(cfg, node);
+      selectRange(cfg.selector, cfg.datasetKey, 6);
+      const oldCall = pendingFetch(cfg.endpoint + node + '?hours=6');
+      selectRange(cfg.selector, cfg.datasetKey, 24);
+      const currentCall = pendingFetch(cfg.endpoint + node + '?hours=24');
+      if (!oldCall || !currentCall) throw new Error(cfg.name + ': rapid range requests missing');
+      assertRangePending(cfg, 'the latest rapid range switch');
+      settleRangeCall(oldCall, outcome, cfg.payload);
+      await flushRequests();
+      assertRangePending(cfg, 'stale ' + outcome + ' while the latest request is pending');
+      const requestCount = fetchCalls.length;
+      await cfg.load(true);
+      if (fetchCalls.length !== requestCount) {
+        throw new Error(cfg.name + ': stale ' + outcome + ' released the latest pending request');
+      }
+      currentCall.resolve(response(cfg.cachedPayload));
+      await flushRequests();
+      assertRangeNotBusy(cfg, 'the latest rapid range response');
+      if (documentStub.getElementById(cfg.count).textContent !== cfg.cachedCount) {
+        throw new Error(cfg.name + ': latest range did not render after stale ' + outcome);
+      }
+    }
+  }
+  console.log('JS rapid range loading regression OK (stale success and errors)');
+}
+
+function rebuildRangeElements(cfg) {
+  const box = makeEl(cfg.box);
+  box.innerHTML = '<div role="status"><span class="spinner"></span>正在加载</div>';
+  box.setAttribute('aria-busy', 'true');
+  elements.set(cfg.box, box);
+  const count = makeEl(cfg.count);
+  count.textContent = '--';
+  elements.set(cfg.count, count);
+  for (const id of cfg.name === 'history'
+    ? ['hist-section', 'hist-tooltip', 'hist-crosshair'] : ['gpu-usage-summary']) {
+    elements.set(id, makeEl(id));
+  }
+}
+
+async function testRangeLoadingAfterDomRebuild() {
+  for (const cfg of rangeLoadingCases) {
+    const pendingNode = 'rebuilt-pending-' + cfg.hours;
+    await prepareRangeLoadingView(cfg, pendingNode);
+    const refresh = cfg.load(true);
+    const originalCall = pendingFetch(cfg.endpoint + pendingNode + '?hours=1');
+    if (!originalCall) throw new Error(cfg.name + ': pending DOM rebuild setup missing');
+    const requestCount = fetchCalls.length;
+    rebuildRangeElements(cfg);
+    await cfg.load();
+    if (fetchCalls.length !== requestCount) {
+      throw new Error(cfg.name + ': rebuilding a pending view duplicated its active request');
+    }
+    assertRangePending(cfg, 'rebuilding the pending view');
+    originalCall.resolve(response(cfg.payload));
+    await refresh;
+    assertRangeNotBusy(cfg, 'completion after rebuilding the pending view');
+    if (documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount
+        || !documentStub.getElementById(cfg.box).innerHTML.includes(cfg.content)) {
+      throw new Error(cfg.name + ': active response did not populate the rebuilt view');
+    }
+
+    const errorNode = 'rebuilt-error-' + cfg.hours;
+    await prepareRangeLoadingView(cfg, errorNode);
+    selectRange(cfg.selector, cfg.datasetKey, 6);
+    const failingCall = pendingFetch(cfg.endpoint + errorNode + '?hours=6');
+    if (!failingCall) throw new Error(cfg.name + ': failed DOM rebuild setup missing');
+    failingCall.resolve(response({}, false, 500));
+    await flushRequests();
+    assertRangeNotBusy(cfg, 'error before rebuilding the view');
+    rebuildRangeElements(cfg);
+    const countBeforeRetry = fetchCalls.length;
+    const retry = cfg.load();
+    const retryCall = pendingFetch(cfg.endpoint + errorNode + '?hours=6');
+    if (!retryCall || fetchCalls.length !== countBeforeRetry + 1) {
+      throw new Error(cfg.name + ': completed-view throttle stranded a rebuilt failed view');
+    }
+    assertRangePending(cfg, 'retrying a rebuilt failed view');
+    retryCall.resolve(response(cfg.cachedPayload));
+    await retry;
+    assertRangeNotBusy(cfg, 'successful retry after rebuilding a failed view');
+    if (documentStub.getElementById(cfg.count).textContent !== cfg.cachedCount) {
+      throw new Error(cfg.name + ': rebuilt failed view did not render its retry results');
+    }
+  }
+  console.log('JS rebuilt range loading regression OK (pending request reuse and failed-view retry)');
+}
+
+function rejectOnAbort(call) {
+  call.options.signal.addEventListener('abort', () => {
+    const error = new Error('controlled request cancelled');
+    error.name = 'AbortError';
+    call.reject(error);
+  }, { once: true });
+}
+
+async function testRequestTimeoutAndErrorDetails() {
+  const failures = [];
+  const check = (ok, message) => { if (!ok) failures.push(message); };
+  const ordinary = sandbox.apiFetch('/api/timeout-default').catch(error => error);
+  const ordinaryCall = pendingFetch('/api/timeout-default');
+  rejectOnAbort(ordinaryCall);
+  check(ordinaryCall.timer.ms === 8000, 'ordinary requests lost their 8-second timeout');
+  ordinaryCall.timer.callback();
+  const ordinaryError = await ordinary;
+  check(ordinaryError.code === 'REQUEST_TIMEOUT' && ordinaryError.status === 0,
+    'timeout errors do not expose REQUEST_TIMEOUT / status 0');
+  check(documentStub.getElementById('toast').textContent === '请求超时，将在下一轮自动重试',
+    'ordinary timeout toast semantics changed');
+
+  const callerOptions = { timeoutMs: 20000, timeoutToast: false };
+  const bodyRun = sandbox.apiFetchJson('/api/timeout-body', callerOptions).catch(error => error);
+  const bodyCall = pendingFetch('/api/timeout-body');
+  check(bodyCall.timer.ms === 20000, 'a custom response-body request still expires after 8 seconds');
+  check(!Object.hasOwn(bodyCall.options, 'timeoutMs') && !Object.hasOwn(bodyCall.options, 'timeoutToast'),
+    'private timeout settings leaked into native fetch options');
+  check(callerOptions.timeoutMs === 20000 && callerOptions.timeoutToast === false,
+    'apiFetch mutated the caller timeout options');
+  let bodyStarted = false;
+  bodyCall.resolve({ ok: true, status: 200, json() {
+    bodyStarted = true;
+    return new Promise((resolve, reject) => {
+      bodyCall.options.signal.addEventListener('abort', () => {
+        const error = new Error('controlled body cancelled');
+        error.name = 'AbortError';
+        reject(error);
+      }, { once: true });
+    });
+  } });
+  await flushRequests();
+  check(bodyStarted && timers.has(bodyCall.timer.id), 'timeout ended before the response body completed');
+  documentStub.getElementById('toast').textContent = 'range-timeout-toast-sentinel';
+  bodyCall.timer.callback();
+  const bodyError = await bodyRun;
+  check(bodyError.code === 'REQUEST_TIMEOUT' && bodyError.timeoutMs === 20000,
+    'response-body timeout did not retain its timeout classification and budget');
+  check(documentStub.getElementById('toast').textContent === 'range-timeout-toast-sentinel',
+    'a range timeout falsely promised an automatic next-round retry');
+  check(!timers.has(bodyCall.timer.id), 'completed response-body timeout kept its timer alive');
+
+  for (const outcome of ['HTTP', 'network', 'JSON']) {
+    const run = sandbox.apiFetchJson('/api/classified-' + outcome).catch(error => error);
+    const call = pendingFetch('/api/classified-' + outcome);
+    if (outcome === 'HTTP') call.resolve(response({}, false, 503));
+    else if (outcome === 'network') call.reject(new TypeError('Failed to fetch'));
+    else call.resolve({ ok: true, status: 200, async json() { throw new SyntaxError('Unexpected token'); } });
+    const error = await run;
+    const expectedCode = { HTTP: 'HTTP_ERROR', network: 'NETWORK_ERROR', JSON: 'INVALID_JSON' }[outcome];
+    check(error.code === expectedCode && error.status === (outcome === 'HTTP' ? 503 : 0),
+      outcome + ' failures have no stable classification/status');
+  }
+  if (failures.length) throw new Error(failures.join('; '));
+  console.log('JS request timeout/error regression OK (budgets, body lifetime, private options, and error codes)');
+}
+
+function clickRangeRetry(kind) {
+  const target = {
+    dataset: { rangeRetry: kind },
+    closest(selector) { return selector === '[data-range-retry]' ? this : null; },
+  };
+  handlers.click({ target, preventDefault() {}, stopPropagation() {} });
+}
+
+async function testRangeFailureDetailsAndManualRetry() {
+  for (const cfg of rangeLoadingCases) {
+    const kind = cfg.name === 'history' ? 'history' : 'gpuUsage';
+    const hours = cfg.name === 'history' ? 360 : 24;
+    for (const outcome of ['timeout', 'HTTP', 'network', 'JSON', 'invalid payload']) {
+      const node = 'failure-recovery-' + cfg.hours + '-' + outcome.replaceAll(' ', '-');
+      await prepareRangeLoadingView(cfg, node);
+      selectRange(cfg.selector, cfg.datasetKey, hours);
+      const call = pendingFetch(cfg.endpoint + node + '?hours=' + hours);
+      if (!call) throw new Error(cfg.name + ': failure fixture request missing');
+      if (call.timer.ms !== 20000) throw new Error(cfg.name + ': long range did not receive a 20-second timeout');
+      const toastBefore = documentStub.getElementById('toast').textContent;
+      if (outcome === 'timeout') { rejectOnAbort(call); call.timer.callback(); }
+      else if (outcome === 'HTTP') call.resolve(response({}, false, 503));
+      else if (outcome === 'network') call.reject(new TypeError('Failed to fetch'));
+      else if (outcome === 'JSON') {
+        call.resolve({ ok: true, status: 200, async json() { throw new SyntaxError('Unexpected token'); } });
+      } else call.resolve(response(cfg.name === 'history' ? { points: 'bad data' } : { items: 'bad data' }));
+      await flushRequests();
+      assertRangeNotBusy(cfg, outcome);
+      const html = documentStub.getElementById(cfg.box).innerHTML;
+      const reason = { timeout: '请求超时', HTTP: 'HTTP 503', network: '网络连接失败',
+        JSON: '数据格式异常', 'invalid payload': '数据格式异常' }[outcome];
+      if (!html.includes('读取失败') || !html.includes(reason)) {
+        throw new Error(cfg.name + ': ' + outcome + ' lacks a short diagnostic reason');
+      }
+      const retryMarkup = new RegExp('<button[^>]*type=\"button\"[^>]*data-range-retry=\"' + kind + '\"[^>]*>重试</button>');
+      if (!retryMarkup.test(html)) throw new Error(cfg.name + ': failure does not contain a real local retry button');
+      if (documentStub.getElementById(cfg.count).textContent !== '--'
+          || (kind === 'gpuUsage' && documentStub.getElementById('gpu-usage-summary').textContent !== '')) {
+        throw new Error(cfg.name + ': failure retained stale count or summary');
+      }
+      if (outcome === 'timeout' && documentStub.getElementById('toast').textContent !== toastBefore) {
+        throw new Error(cfg.name + ': range timeout promised an automatic retry');
+      }
+      const countBeforeRetry = fetchCalls.length;
+      await flushRequests();
+      if (fetchCalls.length !== countBeforeRetry) throw new Error(cfg.name + ': failure automatically retried');
+      clickRangeRetry(kind);
+      const retryCall = pendingFetch(cfg.endpoint + node + '?hours=' + hours);
+      if (!retryCall || fetchCalls.length !== countBeforeRetry + 1
+          || vm.runInContext(cfg.hours, sandbox) !== hours || windowStub.location.href !== '') {
+        throw new Error(cfg.name + ': retry did not force only its current node/range');
+      }
+      assertRangePending(cfg, 'manual retry');
+      clickRangeRetry(kind);
+      if (fetchCalls.length !== countBeforeRetry + 1) throw new Error(cfg.name + ': repeated retry duplicated the active request');
+      retryCall.resolve(response(cfg.cachedPayload));
+      await flushRequests();
+      assertRangeNotBusy(cfg, 'successful manual retry');
+      if (documentStub.getElementById(cfg.count).textContent !== cfg.cachedCount) {
+        throw new Error(cfg.name + ': retry did not render its recovered results');
+      }
+      const countBeforeCache = fetchCalls.length;
+      selectRange(cfg.selector, cfg.datasetKey, 1);
+      if (fetchCalls.length !== countBeforeCache
+          || documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount) {
+        throw new Error(cfg.name + ': failed range/retry damaged another range cache');
+      }
+    }
+  }
+  console.log('JS range failure recovery regression OK (timeout, HTTP, network, malformed JSON/data, local retry, and cache)');
+}
+
+async function testRangeErrorRacesAndBackgroundFailure() {
+  for (const cfg of rangeLoadingCases) {
+    const node = 'error-race-' + cfg.hours;
+    await prepareRangeLoadingView(cfg, node);
+    const background = cfg.load(true);
+    pendingFetch(cfg.endpoint + node + '?hours=1').reject(new TypeError('Failed to fetch'));
+    await background;
+    assertRangeNotBusy(cfg, 'failed same-view background refresh');
+    if (!documentStub.getElementById(cfg.box).innerHTML.includes('网络连接失败')
+        || documentStub.getElementById(cfg.count).textContent !== '--'
+        || (cfg.name === 'GPU usage' && documentStub.getElementById('gpu-usage-summary').textContent !== '')) {
+      throw new Error(cfg.name + ': background failure retained old results or summary');
+    }
+    const countBeforeCachedReturn = fetchCalls.length;
+    await cfg.load();
+    if (fetchCalls.length !== countBeforeCachedReturn
+        || documentStub.getElementById(cfg.count).textContent !== cfg.loadedCount) {
+      throw new Error(cfg.name + ': background failure discarded the last valid cache');
+    }
+    selectRange(cfg.selector, cfg.datasetKey, 6);
+    const oldCall = pendingFetch(cfg.endpoint + node + '?hours=6');
+    rejectOnAbort(oldCall);
+    const toastBefore = documentStub.getElementById('toast').textContent;
+    oldCall.timer.callback();
+    selectRange(cfg.selector, cfg.datasetKey, 24);
+    const latestCall = pendingFetch(cfg.endpoint + node + '?hours=24');
+    await flushRequests();
+    assertRangePending(cfg, 'new range after the old range timed out');
+    if (documentStub.getElementById('toast').textContent !== toastBefore) {
+      throw new Error(cfg.name + ': stale timeout changed the current view toast');
+    }
+    latestCall.resolve(response(cfg.cachedPayload));
+    await flushRequests();
+    if (documentStub.getElementById(cfg.count).textContent !== cfg.cachedCount) {
+      throw new Error(cfg.name + ': stale timeout prevented the selected range from rendering');
+    }
+    assertRangeNotBusy(cfg, 'new range success after a stale timeout');
+  }
+  console.log('JS range error race regression OK (background failure cleanup/cache and stale timeout isolation)');
+}
+
 const smokeWatchdog = setTimeout(() => {
   console.error('async smoke did not finish resolving its controlled requests');
   process.exitCode = 1;
 }, 5000);
-testStaleHistoryAndUsageResponses().then(testHistoryAndUsageViewTransitions)
+testRangeSwitchLoadingState().then(testRangeCacheLoadingAndBackgroundRefresh)
+  .then(testStaleRangeCompletionPreservesNewLoading)
+  .then(testRangeLoadingAfterDomRebuild)
+  .then(testStaleHistoryAndUsageResponses).then(testHistoryAndUsageViewTransitions)
   .then(testHistoryUsageRangeCacheAndAbort)
   .then(testCacheReadsDoNotDelayRefresh)
-  .then(testRangeCancellationDuringResponseBody).then(() => {
+  .then(testRangeCancellationDuringResponseBody)
+  .then(testRequestTimeoutAndErrorDetails)
+  .then(testRangeFailureDetailsAndManualRetry)
+  .then(testRangeErrorRacesAndBackgroundFailure).then(() => {
   console.log('JS smoke OK');
 }).catch(error => {
   console.error(error.stack || error);

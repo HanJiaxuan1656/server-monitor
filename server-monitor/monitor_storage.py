@@ -304,6 +304,63 @@ def get_history(server_id, hours=24, limit=2000):
         return []
 
 
+def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False):
+    """先用覆盖索引选取采样 ID，仅为最终抽样点读取宽行与解析 JSON。"""
+    empty = {'points': [], 'total': 0}
+    if not _initialized:
+        return empty
+    try:
+        since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
+        max_points = max(1, int(max_points))
+        conn = _connect()
+        try:
+            # SELECT 不会自动开启持久读事务；显式 BEGIN 保证 ID 与宽行
+            # 即使遇到并发清理或采样写入，仍来自同一个数据库快照。
+            with conn:
+                conn.execute('BEGIN')
+                ids = [row['id'] for row in conn.execute(
+                    'SELECT id FROM samples WHERE server_id = ? AND ts_ms >= ? '
+                    'ORDER BY ts_ms DESC LIMIT ?',
+                    (server_id, since, int(limit)),
+                ).fetchall()]
+                total = len(ids)
+                if not ids:
+                    return empty
+                ids.reverse()
+                if total > max_points:
+                    if max_points == 1:
+                        ids = [ids[-1]]
+                    else:
+                        ids = [ids[(i * (total - 1)) // (max_points - 1)]
+                               for i in range(max_points)]
+                rows_by_id = {}
+                # 保留对 SQLite 默认 999 个绑定变量上限的兼容。
+                for start in range(0, len(ids), 900):
+                    batch = ids[start:start + 900]
+                    placeholders = ','.join('?' for _ in batch)
+                    rows = conn.execute(
+                        'SELECT id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json '
+                        'FROM samples WHERE id IN (' + placeholders + ')', batch,
+                    ).fetchall()
+                    for row in rows:
+                        point = dict(row)
+                        rows_by_id[point.pop('id')] = point
+                points = [rows_by_id[sample_id] for sample_id in ids]
+        finally:
+            conn.close()
+        for point in points:
+            try:
+                point['gpus'] = json.loads(point.pop('gpu_json') or '[]')
+            except Exception:
+                point['gpus'] = []
+        return {'points': points, 'total': total}
+    except Exception as exc:
+        logger.warning('读取抽样历史失败: %s', exc)
+        if raise_on_error:
+            raise
+        return empty
+
+
 def get_gpu_usage(server_id, hours=24, limit=60000):
     """兼容列表调用；limit 限制完整聚合后的任务数量。"""
     return get_gpu_usage_page(server_id, hours=hours, limit=limit)['items']

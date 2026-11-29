@@ -16,6 +16,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -999,16 +1000,17 @@ def api_history(server_id):
     max_points = max(1, min(HISTORY_API_MAX_RESPONSE_POINTS, safe_int(
         request.args.get('max_points'), HISTORY_API_DEFAULT_RESPONSE_POINTS)))
     started = time.perf_counter()
-    points = storage.get_history(server_id, hours=hours, limit=limit)
+    page = storage.get_history_page(
+        server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True)
     storage_ms = (time.perf_counter() - started) * 1000
     started = time.perf_counter()
-    sampled_points = _downsample_history(points, max_points=max_points)
+    sampled_points = _downsample_history(page['points'], max_points=max_points)
     sample_ms = (time.perf_counter() - started) * 1000
     response = jsonify({
         'server_id': server_id,
         'hours': hours,
         'limit': limit,
-        'total': len(points),
+        'total': page['total'],
         'max_points': max_points,
         'points': sampled_points,
     })
@@ -1091,11 +1093,31 @@ def resolve_server_backend():
     return 'waitress'
 
 
+def _ipv6_loopback_available():
+    """Probe only the local IPv6 interface; do not widen the listening address."""
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(('::1', 0))
+        return True
+    except OSError:
+        return False
+
+
 def serve_app(host, port, backend):
     if backend == 'waitress':
         from waitress import serve
         logger.info('使用 waitress WSGI 服务器 (threads=8)')
-        serve(app, host=host, port=port, threads=8)
+        if host in ('127.0.0.1', 'localhost'):
+            if _ipv6_loopback_available():
+                # localhost commonly resolves to ::1 first. Listen on both
+                # loopbacks so each new connection avoids an IPv6 failure.
+                serve(app, listen='127.0.0.1:%s [::1]:%s' % (port, port), threads=8)
+            else:
+                serve(app, host='127.0.0.1', port=port, threads=8)
+        else:
+            serve(app, host=host, port=port, threads=8)
     else:
         logger.info('使用 Werkzeug 开发服务器')
         app.run(host=host, port=port, debug=False, threaded=True)
