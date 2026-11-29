@@ -42,11 +42,11 @@ const documentStub = {
 
 const fetchCalls = [];
 const windowStub = {
-  fetch(url) {
+  fetch(url, options = {}) {
     let resolve;
     let reject;
     const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
-    const call = { url: String(url), promise, resolve, reject, settled: false };
+    const call = { url: String(url), options, promise, resolve, reject, settled: false };
     call.resolve = value => { call.settled = true; resolve(value); };
     call.reject = error => { call.settled = true; reject(error); };
     fetchCalls.push(call);
@@ -68,7 +68,7 @@ const sandbox = {
   setInterval() { return 0; }, clearInterval() {},
   setTimeout() { return 0; }, clearTimeout() {},
   requestAnimationFrame() { return 0; },
-  AbortController: class { constructor() { this.signal = {}; } abort() {} },
+  AbortController,
 };
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
@@ -554,11 +554,185 @@ async function testHistoryAndUsageViewTransitions() {
   console.log('JS async regression OK (40 stale-response cases, current errors, and refresh throttle)');
 }
 
+async function testHistoryUsageRangeCacheAndAbort() {
+  vm.runInContext("current = 'perf-history'; historyHours = 1; historyRangeVersion++; switchEpoch++;", sandbox);
+  const historyOne = sandbox.loadHistory(true);
+  const historyOneCall = pendingFetch('/api/history/perf-history?hours=1');
+  if (!historyOneCall) throw new Error('history range cache setup request missing');
+  historyOneCall.resolve(response({ points: [], total: 1 }));
+  await historyOne;
+
+  vm.runInContext('historyHours = 6; historyRangeVersion++;', sandbox);
+  const historySix = sandbox.loadHistory();
+  const historySixCall = pendingFetch('/api/history/perf-history?hours=6');
+  if (!historySixCall) throw new Error('history cache miss did not request the new range');
+  historySixCall.resolve(response({ points: [], total: 6 }));
+  await historySix;
+
+  vm.runInContext('historyHours = 1; historyRangeVersion++;', sandbox);
+  const historyCallsBeforeReturn = fetchCalls.length;
+  const historyCachedRun = sandbox.loadHistory();
+  const unexpectedHistoryCall = fetchCalls.length > historyCallsBeforeReturn
+    ? fetchCalls[fetchCalls.length - 1] : null;
+  if (unexpectedHistoryCall) {
+    unexpectedHistoryCall.resolve(response({ points: [], total: 1 }));
+    await historyCachedRun;
+    throw new Error('returning to a recently loaded history range issued another request');
+  }
+  await historyCachedRun;
+  if (documentStub.getElementById('hist-count').textContent !== '1 点') {
+    throw new Error('returning to a recently loaded history range did not render from cache');
+  }
+
+  vm.runInContext("current = 'perf-gpu'; gpuUsageHours = 1; gpuUsageRangeVersion++; switchEpoch++;", sandbox);
+  const usageOne = sandbox.loadGpuUsage(true);
+  const usageOneCall = pendingFetch('/api/gpu-usage/perf-gpu?hours=1');
+  if (!usageOneCall) throw new Error('GPU usage range cache setup request missing');
+  usageOneCall.resolve(response({ items: [], total: 1 }));
+  await usageOne;
+
+  vm.runInContext('gpuUsageHours = 6; gpuUsageRangeVersion++;', sandbox);
+  const usageSix = sandbox.loadGpuUsage();
+  const usageSixCall = pendingFetch('/api/gpu-usage/perf-gpu?hours=6');
+  if (!usageSixCall) throw new Error('GPU usage cache miss did not request the new range');
+  usageSixCall.resolve(response({ items: [], total: 6 }));
+  await usageSix;
+
+  vm.runInContext('gpuUsageHours = 1; gpuUsageRangeVersion++;', sandbox);
+  const usageCallsBeforeReturn = fetchCalls.length;
+  const usageCachedRun = sandbox.loadGpuUsage();
+  const unexpectedUsageCall = fetchCalls.length > usageCallsBeforeReturn
+    ? fetchCalls[fetchCalls.length - 1] : null;
+  if (unexpectedUsageCall) {
+    unexpectedUsageCall.resolve(response({ items: [], total: 1 }));
+    await usageCachedRun;
+    throw new Error('returning to a recently loaded GPU usage range issued another request');
+  }
+  await usageCachedRun;
+  if (documentStub.getElementById('gpu-usage-count').textContent !== '1 条') {
+    throw new Error('returning to a recently loaded GPU usage range did not render from cache');
+  }
+
+  vm.runInContext("current = 'perf-cancel-history'; historyHours = 1; historyRangeVersion++; switchEpoch++;", sandbox);
+  const oldHistory = sandbox.loadHistory(true);
+  const oldHistoryCall = pendingFetch('/api/history/perf-cancel-history?hours=1');
+  vm.runInContext('historyHours = 72; historyRangeVersion++;', sandbox);
+  const newHistory = sandbox.loadHistory(true);
+  const newHistoryCall = pendingFetch('/api/history/perf-cancel-history?hours=72');
+  if (!oldHistoryCall || !oldHistoryCall.options.signal.aborted || !newHistoryCall) {
+    throw new Error('changing history range did not abort the obsolete request');
+  }
+  oldHistoryCall.resolve(response({ points: [], total: 1 }));
+  newHistoryCall.resolve(response({ points: [], total: 72 }));
+  await Promise.all([oldHistory, newHistory]);
+
+  vm.runInContext("current = 'perf-cancel-gpu'; gpuUsageHours = 1; gpuUsageRangeVersion++; switchEpoch++;", sandbox);
+  const oldUsage = sandbox.loadGpuUsage(true);
+  const oldUsageCall = pendingFetch('/api/gpu-usage/perf-cancel-gpu?hours=1');
+  vm.runInContext('gpuUsageHours = 24; gpuUsageRangeVersion++;', sandbox);
+  const newUsage = sandbox.loadGpuUsage(true);
+  const newUsageCall = pendingFetch('/api/gpu-usage/perf-cancel-gpu?hours=24');
+  if (!oldUsageCall || !oldUsageCall.options.signal.aborted || !newUsageCall) {
+    throw new Error('changing GPU usage range did not abort the obsolete request');
+  }
+  oldUsageCall.resolve(response({ items: [], total: 1 }));
+  newUsageCall.resolve(response({ items: [], total: 24 }));
+  await Promise.all([oldUsage, newUsage]);
+
+  const intentionalAbort = new AbortController();
+  const abortedRun = sandbox.apiFetch('/api/test-intentional-abort', { signal: intentionalAbort.signal });
+  const abortedCall = pendingFetch('/api/test-intentional-abort');
+  const toastBeforeAbort = documentStub.getElementById('toast').textContent;
+  intentionalAbort.abort();
+  const abortError = new Error('cancelled');
+  abortError.name = 'AbortError';
+  abortedCall.reject(abortError);
+  let receivedAbort;
+  try { await abortedRun; } catch (error) { receivedAbort = error; }
+  if (!abortedCall.options.signal.aborted || !receivedAbort || receivedAbort.name !== 'AbortError'
+      || documentStub.getElementById('toast').textContent !== toastBeforeAbort) {
+    throw new Error('intentional range cancellation was shown as a timeout');
+  }
+  console.log('JS cache/cancel regression OK');
+}
+
+async function testCacheReadsDoNotDelayRefresh() {
+  const actualNow = Date.now;
+  let clock = 100000;
+  try {
+    Date.now = () => clock;
+    for (const cfg of [
+      { load: sandbox.loadHistory, hours: 'historyHours', endpoint: '/api/history/', payload: { points: [], total: 1 } },
+      { load: sandbox.loadGpuUsage, hours: 'gpuUsageHours', endpoint: '/api/gpu-usage/', payload: { items: [], total: 1 } },
+    ]) {
+      vm.runInContext("current = 'expiry-regression'; " + cfg.hours + ' = 1; switchEpoch++;', sandbox);
+      const initial = cfg.load(true);
+      pendingFetch(cfg.endpoint + 'expiry-regression?hours=1').resolve(response(cfg.payload));
+      await initial;
+      const count = fetchCalls.length;
+      clock += 24000;
+      await cfg.load();
+      if (fetchCalls.length !== count) throw new Error('fresh cache read issued a request');
+      clock += 2000;
+      const refresh = cfg.load();
+      const call = pendingFetch(cfg.endpoint + 'expiry-regression?hours=1');
+      if (!call || fetchCalls.length !== count + 1) {
+        throw new Error(cfg.endpoint + ': reading fresh cache delayed an expired-cache refresh');
+      }
+      call.resolve(response(cfg.payload));
+      await refresh;
+    }
+  } finally {
+    Date.now = actualNow;
+  }
+  console.log('JS cache expiry regression OK');
+}
+
+async function testRangeCancellationDuringResponseBody() {
+  for (const cfg of [
+    { load: sandbox.loadHistory, hours: 'historyHours', endpoint: '/api/history/', payload: { points: [], total: 6 } },
+    { load: sandbox.loadGpuUsage, hours: 'gpuUsageHours', endpoint: '/api/gpu-usage/', payload: { items: [], total: 6 } },
+  ]) {
+    vm.runInContext("current = 'body-cancellation'; " + cfg.hours + ' = 1; switchEpoch++;', sandbox);
+    const oldRun = cfg.load(true);
+    const oldCall = pendingFetch(cfg.endpoint + 'body-cancellation?hours=1');
+    let bodyStarted = false;
+    oldCall.resolve({ ok: true, status: 200, json() {
+      bodyStarted = true;
+      return new Promise((resolve, reject) => {
+        oldCall.options.signal.addEventListener('abort', () => {
+          const error = new Error('body cancelled');
+          error.name = 'AbortError';
+          reject(error);
+        }, { once: true });
+      });
+    } });
+    await flushRequests();
+    if (!bodyStarted) throw new Error('response body did not start');
+    const toast = documentStub.getElementById('toast').textContent;
+    vm.runInContext(cfg.hours + ' = 6;', sandbox);
+    const newRun = cfg.load(true);
+    const newCall = pendingFetch(cfg.endpoint + 'body-cancellation?hours=6');
+    if (!oldCall.options.signal.aborted) {
+      throw new Error(cfg.endpoint + ': range switch did not cancel the pending response body');
+    }
+    newCall.resolve(response(cfg.payload));
+    await Promise.all([oldRun, newRun]);
+    if (documentStub.getElementById('toast').textContent !== toast) {
+      throw new Error('response body cancellation was shown as a timeout');
+    }
+  }
+  console.log('JS response-body cancellation regression OK');
+}
+
 const smokeWatchdog = setTimeout(() => {
   console.error('async smoke did not finish resolving its controlled requests');
   process.exitCode = 1;
 }, 5000);
-testStaleHistoryAndUsageResponses().then(testHistoryAndUsageViewTransitions).then(() => {
+testStaleHistoryAndUsageResponses().then(testHistoryAndUsageViewTransitions)
+  .then(testHistoryUsageRangeCacheAndAbort)
+  .then(testCacheReadsDoNotDelayRefresh)
+  .then(testRangeCancellationDuringResponseBody).then(() => {
   console.log('JS smoke OK');
 }).catch(error => {
   console.error(error.stack || error);

@@ -11,14 +11,14 @@ from test_resource_alerts import (
 
 
 TRIGGERS = [
-    pytest.param("cpu", "cpu_usage", "97%", id="cpu"),
-    pytest.param("memory", "memory_usage", "97%", id="memory"),
-    pytest.param("gpu_util", "gpu_util_0", "97%", id="gpu-util"),
-    pytest.param("gpu_mem", "gpu_mem_0", "97%", id="gpu-memory"),
-    pytest.param("rx", "network_rx", "107 MiB/s", id="network-rx"),
-    pytest.param("tx", "network_tx", "107 MiB/s", id="network-tx"),
-    pytest.param("temperature", "gpu_temp_0", "87°C", id="temperature"),
-    pytest.param("disk", "disk_/data", "97%", id="disk"),
+    pytest.param("cpu", "cpu_usage", "97.0%", id="cpu"),
+    pytest.param("memory", "memory_usage", "97.0%", id="memory"),
+    pytest.param("gpu_util", "gpu_util_0", "97.0%", id="gpu-util"),
+    pytest.param("gpu_mem", "gpu_mem_0", "97.0%", id="gpu-memory"),
+    pytest.param("rx", "network_rx", "107.0 MiB/s", id="network-rx"),
+    pytest.param("tx", "network_tx", "107.0 MiB/s", id="network-tx"),
+    pytest.param("temperature", "gpu_temp_0", "87.0°C", id="temperature"),
+    pytest.param("disk", "disk_/data", "97.0%", id="disk"),
 ]
 
 
@@ -56,6 +56,30 @@ def _interruption(metric, state):
                             "gpu_mem": 89, "rx": 99 * MIB, "tx": 99 * MIB,
                             "temperature": 80, "disk": 89}[metric]
     return data
+
+
+@pytest.mark.parametrize('metric,kind,value,display', [
+    ('cpu', 'cpu_usage', 98.0672, 'CPU 使用率 98.1%'),
+    ('memory', 'memory_usage', 98.0672, '内存使用率 98.1%'),
+    ('gpu_util', 'gpu_util_0', 98.0672, 'GPU0 利用率 98.1%'),
+    ('gpu_mem', 'gpu_mem_0', 98.0672, 'GPU0 显存使用率 98.1%'),
+    ('rx', 'network_rx', 123.4567, '网络下行速率 123.5 MiB/s'),
+    ('tx', 'network_tx', 123.4567, '网络上行速率 123.5 MiB/s'),
+    ('temperature', 'gpu_temp_0', 81.234, 'GPU0 温度 81.2°C'),
+    ('disk', 'disk_/data', 92.345, '挂载点 /data 已用 92.3%'),
+])
+def test_new_warning_messages_store_one_decimal(isolated_alerts, metric, kind, value, display):
+    data = _hot(metric)
+    if metric == 'temperature':
+        data['gpus'][0]['temperature'] = value
+    elif metric == 'disk':
+        data['disks'][0]['percent'] = value
+    else:
+        data = _reading(metric, value)
+    monitor_app.evaluate_health_events('n1', data)
+    isolated_alerts[0] += 300
+    monitor_app.evaluate_health_events('n1', data)
+    assert _events('n1', kind)[0]['message'] == 'test-node ' + display
 
 
 @pytest.mark.parametrize("metric,kind,measured", TRIGGERS)

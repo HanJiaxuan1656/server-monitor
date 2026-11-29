@@ -9,7 +9,7 @@ function csrfToken() {
 
 const REQUEST_TIMEOUT_MS = 8000;
 
-async function apiFetch(url, opts = {}) {
+async function apiFetch(url, opts = {}, consumeResponse) {
   const options = Object.assign({}, opts);
   const headers = Object.assign({}, options.headers || {});
   const method = String(options.method || 'GET').toUpperCase();
@@ -18,7 +18,13 @@ async function apiFetch(url, opts = {}) {
   }
   options.headers = headers;
   const controller = new AbortController();
-  if (!options.signal) options.signal = controller.signal;
+  const externalSignal = options.signal;
+  const abortFromCaller = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', abortFromCaller, { once: true });
+  }
+  options.signal = controller.signal;
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
     const res = await nativeFetch(url, options);
@@ -34,16 +40,26 @@ async function apiFetch(url, opts = {}) {
       showToast('会话校验失败，请刷新页面后重试');
       throw new Error('CSRF 校验失败');
     }
-    return res;
+    return consumeResponse ? await consumeResponse(res) : res;
   } catch (e) {
     if (e && e.name === 'AbortError') {
+      if (externalSignal && externalSignal.aborted) throw e;
       showToast('请求超时，将在下一轮自动重试');
       throw new Error('请求超时');
     }
     throw e;
   } finally {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', abortFromCaller);
   }
+}
+
+function apiFetchJson(url, opts) {
+  // Keep cancellation and timeout active until the response body is consumed.
+  return apiFetch(url, opts, res => {
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  });
 }
 
 async function doLogout() {
@@ -121,6 +137,8 @@ let historyLoading = '';
 let historyRangeVersion = 0;
 let lastHistoryKey = '';
 let lastHistoryAt = 0;
+let historyRequest = null;
+const historyResponseCache = new Map();
 var hiddenHistorySeries = new Set();
 let lastHistoryPoints = [];
 let gpuUsageHours = 24;
@@ -128,6 +146,8 @@ let gpuUsageLoading = '';
 let gpuUsageRangeVersion = 0;
 let lastGpuUsageKey = '';
 let lastGpuUsageAt = 0;
+let gpuUsageRequest = null;
+const gpuUsageResponseCache = new Map();
 let lastGpuUsageItems = [];
 let servers = {};
 let cache = {};
@@ -214,7 +234,7 @@ function initDelegates() {
       historyHours = hours;
       document.querySelectorAll('[data-hist-hours]').forEach(b =>
         b.classList.toggle('active', Number(b.dataset.histHours) === historyHours));
-      loadHistory(true);
+      loadHistory();
       return;
     }
     const usageRangeEl = e.target.closest('[data-gpu-usage-hours]');
@@ -224,7 +244,7 @@ function initDelegates() {
       gpuUsageHours = hours;
       document.querySelectorAll('[data-gpu-usage-hours]').forEach(b =>
         b.classList.toggle('active', Number(b.dataset.gpuUsageHours) === gpuUsageHours));
-      loadGpuUsage(true);
+      loadGpuUsage();
       return;
     }
     const seriesEl = e.target.closest('[data-hist-series]');
@@ -499,6 +519,8 @@ async function manualRefresh(targetId = current) {
 
 function switchServer(id) {
   if (id === current) return;
+  abortRangeRequest('history');
+  abortRangeRequest('gpuUsage');
   current = id;
   switchEpoch++;
   lastViewSig = '';
@@ -1992,6 +2014,15 @@ async function loadGpuUsage(force) {
   if (!document.getElementById('gpu-usage-table')) return;
   const node = current, hours = gpuUsageHours, epoch = switchEpoch, version = gpuUsageRangeVersion;
   const key = node + '|' + hours + '|' + epoch + '|' + version;
+  const cacheKey = node + '|' + hours;
+  if (gpuUsageRequest && gpuUsageRequest.key !== key) abortRangeRequest('gpuUsage');
+  const cached = gpuUsageResponseCache.get(cacheKey);
+  const cacheFresh = cached && Date.now() - cached.at < 25000;
+  if (cached) renderGpuUsage(cached.payload.items || [], cached.payload.total, cached.payload.truncated);
+  if (!force && cacheFresh) {
+    return;
+  }
+  if (gpuUsageRequest && gpuUsageRequest.key === key) return;
   if (gpuUsageLoading === key) return;
   if (!force && key === lastGpuUsageKey && Date.now() - lastGpuUsageAt < 25000) return;
   const isCurrent = () => current === node && gpuUsageHours === hours
@@ -1999,10 +2030,12 @@ async function loadGpuUsage(force) {
   gpuUsageLoading = key;
   lastGpuUsageKey = key;
   lastGpuUsageAt = Date.now();
+  const controller = new AbortController();
+  const activeRequest = { key, controller };
+  gpuUsageRequest = activeRequest;
   try {
-    const res = await apiFetch('/api/gpu-usage/' + encodeURIComponent(node) + '?hours=' + hours);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const payload = await res.json();
+    const payload = await apiFetchJson('/api/gpu-usage/' + encodeURIComponent(node) + '?hours=' + hours, { signal: controller.signal });
+    if (!controller.signal.aborted) rememberRangeResponse(gpuUsageResponseCache, cacheKey, payload);
     if (isCurrent()) renderGpuUsage(payload.items || [], payload.total, payload.truncated);
   } catch (_) {
     if (!isCurrent()) return;
@@ -2010,6 +2043,7 @@ async function loadGpuUsage(force) {
     if (box) box.innerHTML = '<div class="alert-empty">GPU 进程历史读取失败</div>';
   } finally {
     if (gpuUsageLoading === key) gpuUsageLoading = '';
+    if (gpuUsageRequest === activeRequest) gpuUsageRequest = null;
   }
 }
 
@@ -2018,6 +2052,15 @@ async function loadHistory(force) {
   if (!document.getElementById('hist-section')) return;
   const node = current, hours = historyHours, epoch = switchEpoch, version = historyRangeVersion;
   const key = node + '|' + hours + '|' + epoch + '|' + version;
+  const cacheKey = node + '|' + hours;
+  if (historyRequest && historyRequest.key !== key) abortRangeRequest('history');
+  const cached = historyResponseCache.get(cacheKey);
+  const cacheFresh = cached && Date.now() - cached.at < 25000;
+  if (cached) renderHistorySection(cached.payload.points || [], cached.payload.total);
+  if (!force && cacheFresh) {
+    return;
+  }
+  if (historyRequest && historyRequest.key === key) return;
   if (historyLoading === key) return;
   if (!force && key === lastHistoryKey && Date.now() - lastHistoryAt < 25000) return;
   const isCurrent = () => current === node && historyHours === hours
@@ -2025,10 +2068,12 @@ async function loadHistory(force) {
   historyLoading = key;
   lastHistoryKey = key;
   lastHistoryAt = Date.now();
+  const controller = new AbortController();
+  const activeRequest = { key, controller };
+  historyRequest = activeRequest;
   try {
-    const res = await apiFetch('/api/history/' + encodeURIComponent(node) + '?hours=' + hours);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const payload = await res.json();
+    const payload = await apiFetchJson('/api/history/' + encodeURIComponent(node) + '?hours=' + hours, { signal: controller.signal });
+    if (!controller.signal.aborted) rememberRangeResponse(historyResponseCache, cacheKey, payload);
     if (isCurrent()) renderHistorySection(payload.points || [], payload.total);
   } catch (_) {
     if (!isCurrent()) return;
@@ -2036,7 +2081,21 @@ async function loadHistory(force) {
     if (chart) chart.innerHTML = '<div class="alert-empty">历史图表读取失败</div>';
   } finally {
     if (historyLoading === key) historyLoading = '';
+    if (historyRequest === activeRequest) historyRequest = null;
   }
+}
+
+function abortRangeRequest(kind) {
+  const active = kind === 'history' ? historyRequest : gpuUsageRequest;
+  if (active) active.controller.abort();
+  if (kind === 'history') historyRequest = null;
+  else gpuUsageRequest = null;
+}
+
+function rememberRangeResponse(cache, key, payload) {
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), payload });
+  while (cache.size > 48) cache.delete(cache.keys().next().value);
 }
 
 function esc(s) {

@@ -5,6 +5,8 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import base64
+import copy
+import gzip
 import hashlib
 import hmac
 import atexit
@@ -60,6 +62,12 @@ prev_samples = {}
 history_cache = {}
 last_probe_mono = {}
 cache_lock = threading.Lock()
+_gpu_usage_cache = {}
+_gpu_usage_cache_lock = threading.Lock()
+_gpu_usage_key_locks = tuple(threading.Lock() for _ in range(64))
+_gpu_usage_cache_generation = 0
+_GPU_USAGE_CACHE_TTL_SECONDS = 15
+_GPU_USAGE_CACHE_MAX_ENTRIES = 128
 
 # 每节点当前处于告警状态的 kind 集合；持续恢复后清除闩锁，允许下次再告警
 _active_health = {}
@@ -133,9 +141,13 @@ def load_config(config_path=None):
 
 def apply_config(cfg):
     """将加载后的配置应用到模块运行时状态。"""
-    global CONFIG, SERVERS
-    CONFIG = cfg
-    SERVERS = cfg.get('servers', {})
+    global CONFIG, SERVERS, _gpu_usage_cache_generation
+    # 配置重载可能改变服务器集合或数据库设置，避免继续复用旧查询结果。
+    with _gpu_usage_cache_lock:
+        CONFIG = cfg
+        SERVERS = cfg.get('servers', {})
+        _gpu_usage_cache_generation += 1
+        _gpu_usage_cache.clear()
 
 
 apply_config(load_config())
@@ -514,7 +526,7 @@ def evaluate_health_events(server_id, data):
         triggered = value > limit if strict else value >= limit
         if triggered:
             desired.add(kind)
-            alerts[kind] = ('%s %s %g%s' % (name, label, value, unit), log)
+            alerts[kind] = ('%s %s %.1f%s' % (name, label, value, unit), log)
         elif value <= recovery:
             safe.add(kind)
 
@@ -819,6 +831,35 @@ def apply_security_headers(resp):
         "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
         "connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     )
+    return _gzip_json_response(resp)
+
+
+_JSON_GZIP_MIN_SIZE = 512
+_GZIP_TELEMETRY_ENDPOINTS = frozenset((
+    'api_servers', 'api_server', 'api_history', 'api_gpu_usage',
+))
+
+
+def _gzip_json_response(resp):
+    """按客户端能力压缩足够大的 JSON 响应，并保留既有编码。"""
+    if (request.endpoint not in _GZIP_TELEMETRY_ENDPOINTS
+            or request.method not in ('GET', 'HEAD')
+            or resp.status_code != 200
+            or not resp.mimetype or resp.mimetype.lower() != 'application/json'):
+        return resp
+    resp.vary.add('Accept-Encoding')
+    if (request.accept_encodings.best_match(['gzip']) != 'gzip'
+            or resp.headers.get('Content-Encoding')
+            or resp.is_streamed):
+        return resp
+    body = resp.get_data()
+    if len(body) < _JSON_GZIP_MIN_SIZE:
+        return resp
+    compressed = gzip.compress(body, compresslevel=5, mtime=0)
+    if len(compressed) >= len(body):
+        return resp
+    resp.set_data(compressed)
+    resp.headers['Content-Encoding'] = 'gzip'
     return resp
 
 
@@ -925,6 +966,8 @@ def api_server_refresh(server_id):
 
 
 HISTORY_API_MAX_POINTS = 200000
+HISTORY_API_DEFAULT_RESPONSE_POINTS = 120
+HISTORY_API_MAX_RESPONSE_POINTS = 1200
 
 
 def _history_point_limit(hours):
@@ -934,19 +977,16 @@ def _history_point_limit(hours):
     return max(2000, min(HISTORY_API_MAX_POINTS, needed))
 
 
-def _downsample_history(points, max_points=2000, keep_tail=48):
-    """长区间传输降采样：保留最近 keep_tail 个原始点，其余等步长抽样。"""
+def _downsample_history(points, max_points=HISTORY_API_DEFAULT_RESPONSE_POINTS):
+    """均匀抽样历史点，保留区间首尾，限制 API 响应体大小。"""
     n = len(points)
+    max_points = max(1, safe_int(max_points, HISTORY_API_DEFAULT_RESPONSE_POINTS))
     if n <= max_points:
         return points
-    tail_n = min(keep_tail, max_points)
-    head = points[:-tail_n] if tail_n else points
-    tail = points[-tail_n:] if tail_n else []
-    budget = max(1, max_points - tail_n)
-    if len(head) <= budget:
-        return head + tail
-    step = (len(head) + budget - 1) // budget
-    return head[::step][:budget] + tail
+    if max_points == 1:
+        return [points[-1]]
+    # 整数步进可确保输出不超过上限，同时保留最早与最新读数。
+    return [points[(i * (n - 1)) // (max_points - 1)] for i in range(max_points)]
 
 
 @app.route('/api/history/<server_id>')
@@ -956,14 +996,25 @@ def api_history(server_id):
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
     limit = max(1, min(HISTORY_API_MAX_POINTS,
                        safe_int(request.args.get('limit'), _history_point_limit(hours))))
+    max_points = max(1, min(HISTORY_API_MAX_RESPONSE_POINTS, safe_int(
+        request.args.get('max_points'), HISTORY_API_DEFAULT_RESPONSE_POINTS)))
+    started = time.perf_counter()
     points = storage.get_history(server_id, hours=hours, limit=limit)
-    return jsonify({
+    storage_ms = (time.perf_counter() - started) * 1000
+    started = time.perf_counter()
+    sampled_points = _downsample_history(points, max_points=max_points)
+    sample_ms = (time.perf_counter() - started) * 1000
+    response = jsonify({
         'server_id': server_id,
         'hours': hours,
         'limit': limit,
         'total': len(points),
-        'points': _downsample_history(points),
+        'max_points': max_points,
+        'points': sampled_points,
     })
+    response.headers['Server-Timing'] = (
+        'storage;dur=%.2f, sample;dur=%.2f' % (storage_ms, sample_ms))
+    return response
 
 
 @app.route('/api/gpu-usage/<server_id>')
@@ -972,12 +1023,45 @@ def api_gpu_usage(server_id):
         return jsonify({'error': 'Unknown server'}), 404
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
     limit = max(1, min(100000, safe_int(request.args.get('limit'), 60000)))
-    page = storage.get_gpu_usage_page(server_id, hours=hours, limit=limit)
-    return jsonify({
+    key = (server_id, hours, limit)
+    # Fixed stripes keep simultaneous equal keys single-flight without an
+    # unbounded lock map for arbitrary query parameters.
+    key_lock = _gpu_usage_key_locks[hash(key) % len(_gpu_usage_key_locks)]
+    wait_started = time.perf_counter()
+    storage_ms = 0.0
+    cache_status = 'hit'
+    with key_lock:
+        cache_wait_ms = (time.perf_counter() - wait_started) * 1000
+        now = time.monotonic()
+        with _gpu_usage_cache_lock:
+            cached = _gpu_usage_cache.get(key)
+            generation = _gpu_usage_cache_generation
+            if cached and now < cached[0]:
+                page = copy.deepcopy(cached[1])
+        if not cached or now >= cached[0]:
+            cache_status = 'miss'
+            started = time.perf_counter()
+            page = storage.get_gpu_usage_page(
+                server_id, hours=hours, limit=limit, raise_on_error=True)
+            storage_ms = (time.perf_counter() - started) * 1000
+            snapshot = copy.deepcopy(page)
+            with _gpu_usage_cache_lock:
+                # Do not repopulate from an in-flight request after a config reload.
+                if generation == _gpu_usage_cache_generation:
+                    if len(_gpu_usage_cache) >= _GPU_USAGE_CACHE_MAX_ENTRIES:
+                        oldest_key = min(_gpu_usage_cache, key=lambda item: _gpu_usage_cache[item][0])
+                        _gpu_usage_cache.pop(oldest_key, None)
+                    _gpu_usage_cache[key] = (
+                        time.monotonic() + _GPU_USAGE_CACHE_TTL_SECONDS, snapshot)
+    response = jsonify({
         'server_id': server_id,
         'hours': hours,
         **page,
     })
+    response.headers['Server-Timing'] = (
+        'cache;desc="%s", cache_wait;dur=%.2f, storage;dur=%.2f'
+        % (cache_status, cache_wait_ms, storage_ms))
+    return response
 
 
 @app.route('/api/events')

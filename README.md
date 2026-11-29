@@ -94,7 +94,7 @@
 - 可逐条隐藏/显示曲线：CPU、内存、GPU 平均利用率；状态在切换时间范围与节点后保留；
 - 鼠标悬停显示十字准星与数值浮层；
 - 只展示趋势图，不再显示采样明细表格与区间均值/峰值/最低统计；
-- 超过 120 个采样点自动降采样，避免 SVG 元素过多；长区间（如近 15 天）由服务端先压采样到约 2000 点传输，同时保留最近 48 个原始点。
+- 历史接口默认均匀降采样到最多 120 点并保留区间首尾，匹配前端绘图量；原始采样仍保留在数据库中，`total` 返回本次读取的原始点数。
 
 ### 2.5 告警事件
 
@@ -613,8 +613,8 @@ Cache-Control: no-store
 | `GET` | `/api/servers` | 全部节点摘要，供总览与 Tab 徽标使用 |
 | `GET` | `/api/server/<id>` | 单节点完整数据 + 内存历史 |
 | `POST` | `/api/server/<id>/refresh` | 立即探测该节点（有限流） |
-| `GET` | `/api/history/<id>?hours=24&limit=8760` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 200000）。长区间自动降采样到约 2000 点，`total` 字段返回原始点数 |
-| `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000` | 对完整时间窗口按 GPU + PID + 命令聚合，含用户、首末时间、完整采样数、峰值与末次显存；`limit` 限制返回的任务组数量（上限 100000），响应保留 `items` 并增加总组数 `total` 和截断标记 `truncated` |
+| `GET` | `/api/history/<id>?hours=24&limit=8760&max_points=120` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 200000）。`max_points` 控制响应点数，默认 120、范围 1～1200；保留区间首尾（1 点时保留最新点），`total` 返回本次读取的原始点数 |
+| `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000` | 对完整时间窗口按 GPU + PID + 命令聚合，含用户、首末时间、完整采样数、峰值与末次显存；`limit` 限制返回的任务组数量（上限 100000），响应包含 `items`、总组数 `total` 和截断标记 `truncated`；相同节点/范围/上限的结果缓存 15 秒，数据库读取失败返回 500 且不缓存 |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数；`limit` 上限 2000，`unread=1` 只返回未读事件 |
 | `POST` | `/api/events/ack` | 全部标记已读 |
 
@@ -652,6 +652,8 @@ Cache-Control: no-store
 节点离线时返回 `status: "offline"` 与 `error` 字段；尚未采集到数据时返回 `status: "loading"`。
 
 `/api/history/<id>` 返回的点包含 `ts_ms`（epoch 毫秒）、CPU、内存、上下行速率以及每卡利用率/温度明细，前端据此绘制图表与表格。
+
+监控 JSON 在客户端接受时使用 gzip 压缩。历史及 GPU 明细的前端范围缓存有效 25 秒，切回已加载范围可直接显示；过期后重新请求，切换节点或范围会取消旧请求。两类接口通过 `Server-Timing` 提供存储、采样或缓存耗时，便于排查性能。
 
 ---
 

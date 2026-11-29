@@ -47,6 +47,10 @@ def fresh_storage(tmp_path, monkeypatch):
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
+    monkeypatch.setattr(monitor_app, 'SERVERS', {
+        '182': {'name': 'test server', 'host': '127.0.0.1'},
+    })
+    monkeypatch.setattr(monitor_app, '_gpu_usage_cache', {})
     with monitor_app.app.test_client() as c:
         yield c
 

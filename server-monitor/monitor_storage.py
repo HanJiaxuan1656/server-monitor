@@ -6,6 +6,7 @@
 """
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -308,55 +309,53 @@ def get_gpu_usage(server_id, hours=24, limit=60000):
     return get_gpu_usage_page(server_id, hours=hours, limit=limit)['items']
 
 
-def get_gpu_usage_page(server_id, hours=24, limit=60000):
-    """在 SQLite 中聚合完整时间窗口，再限制返回的任务组。"""
+def get_gpu_usage_page(server_id, hours=24, limit=60000, raise_on_error=False):
+    """聚合完整时间窗口；raise_on_error 供调用方区分读取失败与正常空页。"""
     empty = {'items': [], 'total': 0, 'truncated': False}
     if not _initialized:
         return empty
     try:
         since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
+        # Fixed-width timestamp/id keys select latest rows during the aggregate.
+        # The leading sign bit preserves signed timestamp order; the final 20
+        # digits contain the AUTOINCREMENT id for direct primary-key lookups.
         rows = _execute(
             """
-            WITH filtered AS (
-                SELECT * FROM gpu_procs WHERE server_id = ? AND ts_ms >= ?
-            ), grouped AS (
+            WITH grouped AS (
                 SELECT gpu_index, pid, cmd, MIN(ts_ms) AS first_seen,
                        MAX(ts_ms) AS last_seen, COUNT(*) AS samples,
                        MAX(COALESCE(gpu_mem, 0)) AS peak_gpu_mem,
                        MAX(COALESCE(cpu_percent, 0)) AS peak_cpu,
-                       MAX(COALESCE(mem_percent, 0)) AS peak_mem
-                FROM filtered GROUP BY gpu_index, pid, cmd
-            ), ranked AS (
-                SELECT *, ROW_NUMBER() OVER (
-                    PARTITION BY gpu_index, pid, cmd ORDER BY ts_ms DESC, id DESC
-                ) AS latest_rank,
-                FIRST_VALUE(user) OVER (
-                    PARTITION BY gpu_index, pid, cmd
-                    ORDER BY CASE WHEN user IS NOT NULL AND user NOT IN ('', 'unknown')
-                                  THEN 0 ELSE 1 END, ts_ms DESC, id DESC
-                ) AS valid_user,
-                FIRST_VALUE(cwd) OVER (
-                    PARTITION BY gpu_index, pid, cmd
-                    ORDER BY CASE WHEN cwd IS NOT NULL AND cwd != ''
-                                  THEN 0 ELSE 1 END, ts_ms DESC, id DESC
-                ) AS valid_cwd,
-                FIRST_VALUE(type) OVER (
-                    PARTITION BY gpu_index, pid, cmd
-                    ORDER BY CASE WHEN type IS NOT NULL AND type NOT IN ('', 'compute')
-                                  THEN 0 ELSE 1 END, ts_ms DESC, id DESC
-                ) AS valid_type
-                FROM filtered
+                       MAX(COALESCE(mem_percent, 0)) AS peak_mem,
+                       MAX(printf('%d%019d%020d', ts_ms >= 0,
+                                  ts_ms & 9223372036854775807, id)) AS latest_key,
+                       MAX(CASE WHEN user IS NOT NULL AND user NOT IN ('', 'unknown')
+                                THEN printf('%d%019d%020d', ts_ms >= 0,
+                                            ts_ms & 9223372036854775807, id) END) AS user_key,
+                       MAX(CASE WHEN cwd IS NOT NULL AND cwd != ''
+                                THEN printf('%d%019d%020d', ts_ms >= 0,
+                                            ts_ms & 9223372036854775807, id) END) AS cwd_key,
+                       MAX(CASE WHEN type IS NOT NULL AND type NOT IN ('', 'compute')
+                                THEN printf('%d%019d%020d', ts_ms >= 0,
+                                            ts_ms & 9223372036854775807, id) END) AS type_key
+                FROM gpu_procs
+                WHERE server_id = ? AND ts_ms >= ?
+                GROUP BY gpu_index, pid, cmd
+            ), totals AS (
+                SELECT COUNT(*) AS total FROM grouped
             )
             SELECT g.gpu_index, g.pid, COALESCE(g.cmd, '') AS command,
-                   COALESCE(NULLIF(r.valid_user, ''), 'unknown') AS user,
-                   COALESCE(r.valid_cwd, '') AS cwd,
-                   COALESCE(NULLIF(r.valid_type, ''), 'compute') AS type,
+                   COALESCE(u.user, 'unknown') AS user,
+                   COALESCE(c.cwd, '') AS cwd,
+                   COALESCE(t.type, 'compute') AS type,
                    g.first_seen, g.last_seen, g.samples, g.peak_gpu_mem,
-                   COALESCE(r.gpu_mem, 0) AS last_gpu_mem, g.peak_cpu, g.peak_mem,
-                   COUNT(*) OVER () AS total
-            FROM grouped g JOIN ranked r
-              ON r.gpu_index = g.gpu_index AND r.pid = g.pid
-             AND r.cmd IS g.cmd AND r.latest_rank = 1
+                   COALESCE(r.gpu_mem, 0) AS last_gpu_mem,
+                   g.peak_cpu, g.peak_mem, totals.total
+            FROM grouped g CROSS JOIN totals
+            JOIN gpu_procs r ON r.id = CAST(SUBSTR(g.latest_key, 21) AS INTEGER)
+            LEFT JOIN gpu_procs u ON u.id = CAST(SUBSTR(g.user_key, 21) AS INTEGER)
+            LEFT JOIN gpu_procs c ON c.id = CAST(SUBSTR(g.cwd_key, 21) AS INTEGER)
+            LEFT JOIN gpu_procs t ON t.id = CAST(SUBSTR(g.type_key, 21) AS INTEGER)
             ORDER BY g.last_seen DESC, r.id DESC LIMIT ?
             """,
             (server_id, since, max(1, int(limit))), fetch=True,
@@ -371,6 +370,8 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000):
         return {'items': rows, 'total': total, 'truncated': total > len(rows)}
     except Exception as exc:
         logger.warning('读取 GPU 进程历史失败: %s', exc)
+        if raise_on_error:
+            raise
         return empty
 
 
@@ -379,6 +380,40 @@ _THRESHOLD_SUFFIX = re.compile(
     r'[ \t]*(?P<unit>%|°C|MiB/s))[ \t]+(?:达到|超过)[ \t]+'
     r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t]*(?P=unit)\Z'
 )
+
+
+def _format_warning_message(kind, message):
+    fields = {
+        'cpu_usage': ('CPU 使用率', '%'),
+        'memory_usage': ('内存使用率', '%'),
+        'network_rx': ('网络下行速率', 'MiB/s'),
+        'network_tx': ('网络上行速率', 'MiB/s'),
+    }
+    field = fields.get(kind)
+    gpu = re.fullmatch(r'gpu_(util|mem|temp)_(\d+)', kind)
+    if gpu:
+        label, unit = {
+            'util': ('利用率', '%'), 'mem': ('显存使用率', '%'), 'temp': ('温度', '°C'),
+        }[gpu[1]]
+        field = ('GPU%s %s' % (gpu[2], label), unit)
+    elif kind.startswith('disk_'):
+        field = ('挂载点 %s 已用' % kind[5:], '%')
+    if field is None:
+        return message
+    # Only the returned text changes; historical database records remain intact.
+    original_message = message
+    message = _THRESHOLD_SUFFIX.sub(r'\g<reading>', message)
+    label, unit = field
+    reading = re.search(
+        re.escape(label) + r'[ \t]+(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)'
+        r'(?:[eE][+-]?\d+)?)[ \t]*' + re.escape(unit) + r'\Z', message,
+    )
+    if reading is None:
+        return original_message
+    value = float(reading['value'])
+    if not math.isfinite(value):
+        return original_message
+    return message[:reading.start('value')] + format(value, '.1f') + message[reading.end('value'):]
 
 
 def get_events(limit=30, unread_only=False):
@@ -397,11 +432,8 @@ def get_events(limit=30, unread_only=False):
             'SELECT COUNT(*) AS n FROM events WHERE acknowledged = 0', (), fetch=True
         )[0]['n']
         for row in rows:
-            kind = row['kind']
-            if (kind in ('cpu_usage', 'memory_usage', 'network_rx', 'network_tx')
-                    or kind.startswith(('gpu_util_', 'gpu_mem_', 'gpu_temp_', 'disk_'))):
-                # 只精简返回文案，保留实测读数及数据库中的原始历史记录。
-                row['message'] = _THRESHOLD_SUFFIX.sub(r'\g<reading>', row['message'])
+            if row['level'] == 'warning':
+                row['message'] = _format_warning_message(row['kind'], row['message'])
         return rows, count
     except Exception as exc:
         logger.warning('读取事件失败: %s', exc)

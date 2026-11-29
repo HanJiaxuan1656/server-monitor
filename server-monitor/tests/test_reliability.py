@@ -133,8 +133,16 @@ def test_parse_server_data_with_nonce():
     assert data['memory']['percent'] == 50.0
 
 
-def test_validate_config_accepts_current_config():
-    cfg = monitor_app.load_config()
+@pytest.fixture
+def valid_server_config():
+    """配置校验使用固定节点，避免依赖开发者本地的未跟踪配置。"""
+    cfg = json.loads(json.dumps(monitor_app.DEFAULT_CONFIG))
+    cfg['servers'] = {'182': {'name': 'test server', 'host': '127.0.0.1'}}
+    return cfg
+
+
+def test_validate_config_accepts_current_config(valid_server_config):
+    cfg = valid_server_config
     clean = monitor_app.validate_config(cfg)
     assert set(clean['servers']) == set(cfg['servers'])
     assert clean['servers']['182']['port'] == 22
@@ -149,8 +157,8 @@ def test_validate_config_accepts_current_config():
     (lambda c: c['ssh'].update(timeout=0), 'ssh.timeout'),
     (lambda c: c.update(servers='not-a-dict'), 'servers'),
 ])
-def test_validate_config_rejects_invalid(mutate, keyword):
-    cfg = json.loads(json.dumps(monitor_app.load_config()))
+def test_validate_config_rejects_invalid(mutate, keyword, valid_server_config):
+    cfg = valid_server_config
     mutate(cfg)
     with pytest.raises(ValueError, match=keyword):
         monitor_app.validate_config(cfg)

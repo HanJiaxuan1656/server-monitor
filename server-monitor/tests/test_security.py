@@ -249,9 +249,14 @@ def test_auth_disabled_generates_no_password_file(tmp_path, monkeypatch):
     assert not target.exists()
 
 
-def test_local_only_config_is_consistent_with_policy(monkeypatch):
+def test_local_only_config_is_consistent_with_policy(monkeypatch, tmp_path):
     monkeypatch.delenv('SERVER_MONITOR_AUTH_ENABLED', raising=False)
-    cfg = monitor_app.load_config()
+    monkeypatch.setattr(monitor_app, 'DOTENV_PATH', str(tmp_path / 'missing.env'))
+    config_file = tmp_path / 'local-config.json'
+    config_file.write_text(json.dumps({
+        'listen_host': '127.0.0.1', 'auth': {'enabled': False}, 'servers': {},
+    }), encoding='utf-8')
+    cfg = monitor_app.load_config(str(config_file))
     assert monitor_app.is_loopback_host(cfg['listen_host'])
     assert cfg['auth']['enabled'] is False
     monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)

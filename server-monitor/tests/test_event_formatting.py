@@ -20,34 +20,39 @@ def event_db(tmp_path, monkeypatch):
     return path
 
 
-def _insert_event(path, kind, message, *, ts_ms=1000, acknowledged=0):
+def _insert_event(path, kind, message, *, ts_ms=1000, acknowledged=0, level='warning'):
     with sqlite3.connect(path) as conn:
         cur = conn.execute(
             'INSERT INTO events '
             '(ts_ms, server_id, level, kind, message, acknowledged, resolved) '
             'VALUES (?, ?, ?, ?, ?, ?, 1)',
-            (ts_ms, '182', 'warning', kind, message, acknowledged),
+            (ts_ms, '182', level, kind, message, acknowledged),
         )
         return cur.lastrowid
 
 
 @pytest.mark.parametrize(('kind', 'message', 'display'), [
-    ('cpu_usage', '182 服务器 CPU 使用率 99% 达到 90%', '182 服务器 CPU 使用率 99%'),
+    ('cpu_usage', '182 服务器 CPU 使用率 99% 达到 90%', '182 服务器 CPU 使用率 99.0%'),
     ('memory_usage', '182 服务器 内存使用率 92.5% 达到 90%', '182 服务器 内存使用率 92.5%'),
-    ('gpu_util_0', '182 服务器 GPU0 利用率 100% 达到 95%', '182 服务器 GPU0 利用率 100%'),
-    ('gpu_mem_1', '182 服务器 GPU1 显存使用率 96% 达到 90%', '182 服务器 GPU1 显存使用率 96%'),
-    ('gpu_temp_0', 'GPU0 温度 81°C 超过 80°C', 'GPU0 温度 81°C'),
-    ('network_rx', '182 网络下行速率 125 MiB/s 达到 100 MiB/s', '182 网络下行速率 125 MiB/s'),
+    ('gpu_util_0', '182 服务器 GPU0 利用率 100% 达到 95%', '182 服务器 GPU0 利用率 100.0%'),
+    ('gpu_mem_1', '182 服务器 GPU1 显存使用率 96% 达到 90%', '182 服务器 GPU1 显存使用率 96.0%'),
+    ('gpu_temp_0', 'GPU0 温度 81°C 超过 80°C', 'GPU0 温度 81.0°C'),
+    ('network_rx', '182 网络下行速率 125 MiB/s 达到 100 MiB/s', '182 网络下行速率 125.0 MiB/s'),
     ('network_tx', '182 网络上行速率 101.5 MiB/s 达到 100 MiB/s', '182 网络上行速率 101.5 MiB/s'),
-    ('disk_/data', '182 挂载点 /data 已用 95% 达到 90%', '182 挂载点 /data 已用 95%'),
-    ('network_rx', '182 网络下行速率 1.2e+06 MiB/s 达到 1e+06 MiB/s', '182 网络下行速率 1.2e+06 MiB/s'),
-    ('network_tx', '182 网络上行速率 0.001 MiB/s 达到 1e-05 MiB/s', '182 网络上行速率 0.001 MiB/s'),
-    ('cpu_usage', '182 CPU 使用率 99% 达到 9.0E+1%', '182 CPU 使用率 99%'),
-    ('cpu_usage', '182 CPU 使用率 99% 达到 +90.0%', '182 CPU 使用率 99%'),
-    ('gpu_temp_0', 'GPU0 温度 1°C 超过 -0.5°C', 'GPU0 温度 1°C'),
-    ('cpu_usage', '182 CPU 使用率 99% 达到 .9%', '182 CPU 使用率 99%'),
+    ('disk_/data', '182 挂载点 /data 已用 95% 达到 90%', '182 挂载点 /data 已用 95.0%'),
+    ('network_rx', '182 网络下行速率 1.2e+06 MiB/s 达到 1e+06 MiB/s', '182 网络下行速率 1200000.0 MiB/s'),
+    ('network_tx', '182 网络上行速率 0.001 MiB/s 达到 1e-05 MiB/s', '182 网络上行速率 0.0 MiB/s'),
+    ('cpu_usage', '182 CPU 使用率 99% 达到 9.0E+1%', '182 CPU 使用率 99.0%'),
+    ('cpu_usage', '182 CPU 使用率 99% 达到 +90.0%', '182 CPU 使用率 99.0%'),
+    ('gpu_temp_0', 'GPU0 温度 1°C 超过 -0.5°C', 'GPU0 温度 1.0°C'),
+    ('cpu_usage', '182 CPU 使用率 99% 达到 .9%', '182 CPU 使用率 99.0%'),
+    ('gpu_mem_0', '182 服务器 GPU0 显存使用率 98.0672%', '182 服务器 GPU0 显存使用率 98.1%'),
+    ('cpu_usage', '182 CPU 使用率 99%', '182 CPU 使用率 99.0%'),
+    ('gpu_temp_0', 'GPU0 温度 81°C', 'GPU0 温度 81.0°C'),
+    ('cpu_usage', '节点 达到 95% CPU 使用率 99%', '节点 达到 95% CPU 使用率 99.0%'),
+    ('gpu_temp_0', '超过 80°C 节点 GPU0 温度 81°C', '超过 80°C 节点 GPU0 温度 81.0°C'),
 ])
-def test_get_events_removes_only_final_threshold_and_preserves_reading(event_db, kind, message, display):
+def test_get_events_formats_only_final_reading_without_changing_stored_event(event_db, kind, message, display):
     event_id = _insert_event(event_db, kind, message)
 
     rows, unread = storage.get_events()
@@ -67,15 +72,16 @@ def test_get_events_removes_only_final_threshold_and_preserves_reading(event_db,
     ('custom_alert', '自定义说明 CPU 使用率 99% 达到 95%'),
     ('cpu_usage_recovery', 'CPU 使用率 99% 达到 90%'),
     ('network_rx_recovery', '网络下行速率 125 MiB/s 达到 100 MiB/s'),
-    ('cpu_usage', '182 CPU 使用率 99%'),
-    ('gpu_temp_0', 'GPU0 温度 81°C'),
-    ('cpu_usage', '节点 达到 95% CPU 使用率 99%'),
-    ('gpu_temp_0', '超过 80°C 节点 GPU0 温度 81°C'),
     ('cpu_usage', '节点 达到 95%'),
     ('cpu_usage', '182 CPU 使用率 99% 达到 nan%'),
     ('cpu_usage', '182 CPU 使用率 99% 达到 9e+%'),
     ('cpu_usage', '182 CPU 使用率 99% 达到 90% 后继续观察'),
     ('cpu_usage', '182 CPU 使用率 99% 达到 90°C'),
+    ('gpu_temp_0_recovery', '182 GPU0 温度 79.0672°C'),
+    ('cpu_usage', '182 CPU 使用率 1e999%'),
+    ('cpu_usage', '182 CPU 使用率 99.234°C 达到 90°C'),
+    ('disk_/data', '182 挂载点 /other 已用 95.234% 达到 90%'),
+    ('cpu_usage', '节点 99% 达到 90%'),
 ])
 def test_get_events_preserves_other_event_text(event_db, kind, message):
     _insert_event(event_db, kind, message)
@@ -83,6 +89,13 @@ def test_get_events_preserves_other_event_text(event_db, kind, message):
     rows, unread = storage.get_events()
 
     assert unread == 1
+    assert rows[0]['message'] == message
+
+
+def test_get_events_preserves_informational_resource_text(event_db):
+    message = '182 GPU0 温度 79.0672°C'
+    _insert_event(event_db, 'gpu_temp_0', message, level='info')
+    rows, _ = storage.get_events()
     assert rows[0]['message'] == message
 
 
@@ -94,7 +107,7 @@ def test_get_events_preserves_comparison_text_in_server_and_mount_names(event_db
 
     rows, _ = storage.get_events()
 
-    assert rows[0]['message'] == '超过 80°C 节点 挂载点 /达到90% 已用 95%'
+    assert rows[0]['message'] == '超过 80°C 节点 挂载点 /达到90% 已用 95.0%'
 
 
 def test_get_events_normalizes_acknowledged_history_without_mutating_records(event_db):
@@ -111,8 +124,8 @@ def test_get_events_normalizes_acknowledged_history_without_mutating_records(eve
     all_rows, all_unread = storage.get_events()
 
     assert (unread, unread_count, all_unread) == (1, 1, 1)
-    assert [row['message'] for row in latest] == ['182 GPU0 温度 81°C']
-    assert [row['message'] for row in unread_rows] == ['182 GPU0 利用率 100%']
+    assert [row['message'] for row in latest] == ['182 GPU0 温度 81.0°C']
+    assert [row['message'] for row in unread_rows] == ['182 GPU0 利用率 100.0%']
     assert [row['ts_ms'] for row in all_rows] == [2000, 1000]
     with sqlite3.connect(event_db) as conn:
         assert conn.execute('SELECT * FROM events ORDER BY id').fetchall() == original
