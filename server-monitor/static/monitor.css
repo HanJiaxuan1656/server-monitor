@@ -199,19 +199,6 @@ body{
 }
 .toggle-refresh-btn.off:hover{background:rgba(16,185,129,0.26);border-color:rgba(52,211,153,0.55)}
 
-.refresh-btn{
-  display:inline-flex;align-items:center;gap:.38rem;white-space:nowrap;
-  padding:.4rem .9rem;border-radius:var(--r-pill);
-  background:linear-gradient(135deg,rgba(99,102,241,0.9),rgba(79,70,229,0.95));
-  border:1px solid rgba(165,180,252,0.35);
-  color:#ffffff;font-size:var(--fs-sm);font-weight:600;font-family:inherit;
-  cursor:pointer;box-shadow:0 4px 14px rgba(79,70,229,0.38);transition:all .22s ease;
-}
-.refresh-btn:hover:not(:disabled){transform:translateY(-1px);box-shadow:0 6px 18px rgba(99,102,241,0.52);filter:brightness(1.06)}
-.refresh-btn:disabled{opacity:.65;cursor:wait}
-.refresh-btn .ri{display:inline-flex;align-items:center;transition:transform .3s ease}
-.refresh-btn.loading .ri{animation:spin .8s linear infinite}
-
 /* === CONNECTION ALERT BANNER === */
 .conn-alert{
   display:none;align-items:center;justify-content:center;gap:.5rem;

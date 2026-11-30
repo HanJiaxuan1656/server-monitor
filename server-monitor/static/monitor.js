@@ -371,7 +371,6 @@ function initDelegates() {
   });
 
   document.getElementById('toggleRefreshBtn').addEventListener('click', toggleAutoRefresh);
-  document.getElementById('refreshBtn').addEventListener('click', () => manualRefresh(current));
   document.getElementById('intervalSelect').addEventListener('change', e => {
     pollIntervalMs = Math.max(1000, Number(e.target.value) || 1000);
     if (autoRefresh) startAutoRefresh();
@@ -583,20 +582,6 @@ async function fetchAll(options = {}) {
   }
 }
 
-function setRefreshBtnState(isLoading) {
-  const btn = document.getElementById('refreshBtn');
-  const txt = document.getElementById('refreshBtnText');
-  if (!btn) return;
-  btn.disabled = isLoading;
-  btn.classList.toggle('loading', isLoading);
-  txt.textContent = isLoading ? '探测中...' : '刷新';
-}
-
-function syncRefreshButtonState() {
-  setRefreshBtnState(manualRefreshRequests.size > 0
-    || (current === OVERVIEW_ID ? probing.size > 0 : probing.has(current)));
-}
-
 function storeServerDetail(targetId, data, expectedVersion) {
   const previous = cache[targetId];
   const watermark = data.refresh && data.refresh.completed_id;
@@ -637,10 +622,8 @@ function requestNodeRefresh(targetId) {
   if (nodeRefreshRequests.has(targetId)) return nodeRefreshRequests.get(targetId);
   const request = performNodeRefresh(targetId).finally(() => {
     nodeRefreshRequests.delete(targetId);
-    syncRefreshButtonState();
   });
   nodeRefreshRequests.set(targetId, request);
-  syncRefreshButtonState();
   return request;
 }
 
@@ -679,7 +662,6 @@ async function performNodeRefresh(targetId) {
     probing.delete(targetId);
     const button = document.getElementById('probeBtn-' + targetId);
     if (button) { button.disabled = false; button.textContent = '↻ 重新探测连接'; }
-    syncRefreshButtonState();
   }
 }
 
@@ -687,7 +669,6 @@ function manualRefresh(targetId = current) {
   if (manualRefreshRequests.has(targetId)) return manualRefreshRequests.get(targetId);
   const request = performManualRefresh(targetId).finally(() => {
     if (manualRefreshRequests.get(targetId) === request) manualRefreshRequests.delete(targetId);
-    syncRefreshButtonState();
   });
   manualRefreshRequests.set(targetId, request);
   return request;
@@ -696,7 +677,6 @@ function manualRefresh(targetId = current) {
 async function performManualRefresh(targetId) {
   const ids = targetId === OVERVIEW_ID ? Object.keys(servers) : [targetId];
   if (!ids.length) return;
-  setRefreshBtnState(true);
   const results = await Promise.allSettled(ids.map(requestNodeRefresh));
   try {
     const summaryUpdated = await readVisibleRefreshResult('/api/servers',
@@ -713,8 +693,6 @@ async function performManualRefresh(targetId) {
     } else showToast(ids.length > 1 ? '全部节点探测已完成' : '节点探测已完成');
   } catch (error) {
     showToast(error.message || '无法读取节点摘要，请稍后重试');
-  } finally {
-    syncRefreshButtonState();
   }
 }
 
@@ -730,7 +708,6 @@ function switchServer(id) {
   current = id;
   switchEpoch++;
   lastViewSig = '';
-  syncRefreshButtonState();
   renderTabs();
 
   const dash = document.getElementById('dashboard');

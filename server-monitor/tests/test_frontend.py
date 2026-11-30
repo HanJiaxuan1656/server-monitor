@@ -36,6 +36,7 @@ def test_index_uses_external_assets(client):
     assert 'defer' in html
     assert 'data-history' not in html
     assert 'offline-retry' in html
+    assert 'id="refreshBtn"' not in html
 
 
 def test_csp_disallows_inline_scripts(client):

@@ -261,7 +261,7 @@ async function testAcceptedRefreshWaitsForCompletedWatermarkIncludingOffline() {
   assert.strictEqual(data.status, 'offline', 'offline is a completed refresh result');
   assert.strictEqual(h.run("cache['node-a'].timestamp"), 'completed-offline');
   assert.strictEqual(h.run("probing.has('node-a')"), false);
-  assert.strictEqual(h.el('refreshBtn').disabled, false);
+  assert.strictEqual(h.el('probeBtn-node-a').disabled, false);
   assert.strictEqual(h.requests.filter(request => request.url === '/api/server/node-a').length, 2,
     'completed watermark must finish waiting even if the next collection is running');
 }
@@ -324,7 +324,7 @@ async function testManualRefreshSummaryWaitsForVisiblePage() {
   assert.strictEqual(h.requests.at(-1).url, '/api/servers');
   h.requests.at(-1).resolve(response({}));
   await pending;
-  assert.strictEqual(h.el('refreshBtn').disabled, false);
+  assert.strictEqual(h.run("manualRefreshRequests.size"), 0);
 }
 
 function testUnknownBarsAndInitialTemperatureCoverage() {
@@ -414,14 +414,14 @@ async function testOverviewRefreshBatchStaysBusyAndJoinsDuplicate() {
   assert.strictEqual(h.requests.length, 2, 'duplicate batch/node refresh submitted another POST');
   h.requests[0].resolve(response({ server_id: 'a', status: 'online' }));
   await flush();
-  assert.strictEqual(h.el('refreshBtn').disabled, true, 'one completed node released an unfinished overview batch');
+  assert.strictEqual(h.run("manualRefreshRequests.size"), 1, 'one completed node released an unfinished overview batch');
   h.requests[1].resolve(response({ server_id: 'b', status: 'offline' }));
   await flush();
-  assert.strictEqual(h.el('refreshBtn').disabled, true, 'overview batch became enabled before its final summary');
+  assert.strictEqual(h.run("manualRefreshRequests.size"), 1, 'overview batch ended before its final summary');
   assert.strictEqual(h.requests.at(-1).url, '/api/servers');
   h.requests.at(-1).resolve(response({}));
   await Promise.all([batch, duplicate, joinedNode]);
-  assert.strictEqual(h.el('refreshBtn').disabled, false);
+  assert.strictEqual(h.run("manualRefreshRequests.size"), 0);
   assert(h.el('toast').textContent.includes('1 个节点已完成，1 个节点探测失败'), 'offline node was falsely counted as successful');
 }
 
@@ -435,7 +435,7 @@ async function testIndependentManualNodeActionsAreNotDropped() {
   await flush();
   for (const request of h.requests.filter(request => request.url === '/api/servers')) request.resolve(response({}));
   await Promise.all([first, second]);
-  assert.strictEqual(h.el('refreshBtn').disabled, false);
+  assert.strictEqual(h.run("manualRefreshRequests.size"), 0);
 }
 
 function testSparklinesBreakAtUnknownInsteadOfDrawingZero() {

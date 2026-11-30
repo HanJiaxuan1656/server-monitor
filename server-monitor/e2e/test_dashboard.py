@@ -43,11 +43,11 @@ def test_login_csrf_and_async_refresh(page, live_server):
     expect(page.locator('#gpu-status-0')).to_be_visible()
     live_server.release.clear()
     with page.expect_response(lambda response: response.url.endswith('/node-a/refresh')) as accepted:
-        page.locator('#refreshBtn').click()
+        page.locator('#probeBtn-node-a').click()
     assert accepted.value.status == 202
-    expect(page.locator('#refreshBtn')).to_be_disabled()
+    expect(page.locator('#probeBtn-node-a')).to_be_disabled()
     live_server.release.set()
-    expect(page.locator('#refreshBtn')).to_be_enabled()
+    expect(page.locator('#probeBtn-node-a')).to_be_enabled()
     assert live_server.calls == ['node-a']
 
 
@@ -75,7 +75,7 @@ def test_stale_resource_is_not_available_and_recovers(page, live_server):
     open_node(page, live_server)
     expect(page.locator('#sample-freshness')).to_contain_text('数据已过期')
     expect(page.locator('.cuda-copy-btn')).to_have_count(0)
-    page.locator('#refreshBtn').click()
+    page.locator('#probeBtn-node-a').click()
     expect(page.locator('#sample-freshness')).to_have_text('')
     expect(page.locator('.cuda-copy-btn')).to_be_visible()
 
@@ -107,6 +107,7 @@ def test_desktop_and_narrow_screen_controls_are_reachable(page, live_server):
     for width in (1440, 390):
         page.set_viewport_size({'width': width, 'height': 1000})
         expect(page.locator('#toggleRefreshBtn')).to_be_visible()
+        expect(page.locator('#refreshBtn')).to_have_count(0)
         expect(page.locator('#alertBtn')).to_be_visible()
         bounds = page.locator('#alertBtn').bounding_box()
         assert bounds and bounds['x'] >= 0 and bounds['x'] + bounds['width'] <= width + 1
@@ -154,7 +155,7 @@ def test_manual_refresh_waits_while_hidden_and_keeps_original_task(page, live_se
     page.locator('#toggleRefreshBtn').click()
     live_server.release.clear()
     with page.expect_response(lambda response: response.url.endswith('/node-a/refresh')) as accepted:
-        page.locator('#refreshBtn').click()
+        page.locator('#probeBtn-node-a').click()
     task_id = accepted.value.json()['refresh']['id']
     assert accepted.value.status == 202
     set_hidden(page, True)
@@ -164,7 +165,7 @@ def test_manual_refresh_waits_while_hidden_and_keeps_original_task(page, live_se
     page.wait_for_timeout(750)
     assert len(requests) == before
     set_hidden(page, False)
-    expect(page.locator('#refreshBtn')).to_be_enabled()
+    expect(page.locator('#probeBtn-node-a')).to_be_enabled()
     assert sum(method == 'POST' and url.endswith('/refresh') for method, url in requests) == 1
     assert page.evaluate('cache["node-a"].refresh.completed_id') == task_id
     expect(page.locator('#refreshStatusLabel')).to_have_text('已暂停')
@@ -175,7 +176,7 @@ def test_switching_nodes_during_probe_cannot_replace_selected_node(page, live_se
     page.locator('#toggleRefreshBtn').click()
     live_server.release.clear()
     with page.expect_response(lambda response: response.url.endswith('/node-a/refresh')):
-        page.locator('#refreshBtn').click()
+        page.locator('#probeBtn-node-a').click()
     page.evaluate('switchServer("node-b")')
     expect(page.locator('#gpu-status-0')).to_contain_text('未知')
     live_server.release.set()
@@ -186,12 +187,8 @@ def test_switching_nodes_during_probe_cannot_replace_selected_node(page, live_se
     assert live_server.calls == ['node-a']
 
 
-def test_cluster_refresh_reports_partial_failure(page, live_server):
-    live_server.failures.add('node-b')
+def test_overview_has_no_manual_refresh_button(page, live_server):
     page.goto(live_server.url)
     page.wait_for_function('() => Object.keys(servers).length === 2')
-    page.locator('#toggleRefreshBtn').click()
-    page.locator('#refreshBtn').click()
-    expect(page.locator('#toast')).to_contain_text('1 个节点探测失败')
-    expect(page.locator('#refreshBtn')).to_be_enabled()
-    assert sorted(live_server.calls) == ['node-a', 'node-b']
+    expect(page.locator('#refreshBtn')).to_have_count(0)
+    expect(page.locator('#toggleRefreshBtn')).to_be_visible()
