@@ -40,7 +40,7 @@ Final independent frontend and backend reviews found no remaining important conf
 
 - GitHub Actions is configured for Windows/Python 3.10/Node 18, Windows/Python 3.14/Node 22 and Ubuntu/Python 3.14/Node 22, with an independent Ubuntu Chromium job. Before the GitHub delivery below, no remote run had been triggered because these changes had not been pushed; remote results are not claimed by the local verification records.
 - Real SSH cluster acceptance was not executed. Automated tests use fake collection results and prohibit real SSH connections.
-- Reliability application changes are delivered on the isolated codex/telemetry-reliability branch; no merge into main is authorized. The launcher follow-ups below are also delivered to the original D:\服务器检测中心 launcher and its two standalone helper modules; original app.py, configuration, database and running service were not changed during verification.
+- At the initial delivery checkpoint, reliability application changes were limited to the isolated codex/telemetry-reliability branch. The user subsequently explicitly authorized publishing to main and retaining only main; the compatibility follow-up below records that scope. The launcher follow-ups below were also delivered to the original D:\服务器检测中心 launcher and its two standalone helper modules; original app.py, configuration, database and running service were not changed during verification.
 
 ## Shared contracts
 - Keep raw detail numeric values plus existing *_valid flags. Summary invalid scalar values are null and carry validity flags. GPU free=false when invalid/stale; allocation_state is unknown/free/busy.
@@ -109,7 +109,7 @@ The real port-5000 service remained PID 187144 with its original start time and 
 
 ## GitHub branch delivery — 2026-11-30
 
-The user subsequently authorized committing and pushing the completed work to GitHub. The destination is origin, repository HanJiaxuan1656/server-monitor, branch codex/telemetry-reliability. No merge into main or production restart is included. Earlier subtask statements about uncommitted changes or unexecuted remote CI describe their pre-delivery state.
+The user initially authorized committing and pushing the completed work to GitHub on codex/telemetry-reliability in origin, repository HanJiaxuan1656/server-monitor. The later instruction to publish to main and retain only main supersedes that initial branch destination; production restart remains outside this publication task. Earlier subtask statements about uncommitted changes or unexecuted remote CI describe their pre-delivery state.
 
 Fresh pre-push verification against the delivery tree:
 
@@ -120,3 +120,29 @@ Fresh pre-push verification against the delivery tree:
 - Independent publication-boundary review found only the intended code, tests, dependency locks, CI and documentation among the 39 candidate files. Real configuration, credentials, SQLite files, virtual environments and browser artifacts are excluded.
 
 This record is prepared before the Git push. The actual commit, remote branch update and any remote CI result must be confirmed from their corresponding tool results; passing local checks do not claim a remote CI pass.
+
+## Main publication and Python 3.10 CI follow-up — 2026-11-30
+
+The initial branch push succeeded at 2f39f3730e61437982dfe48bd128d2d928f47cce. GitHub Actions run 46342509101 then passed Windows/Python 3.14/Node 22, Ubuntu/Python 3.14/Node 22 and Chromium, but failed the Windows/Python 3.10/Node 18 pytest step. The user explicitly requested publishing the completed work to main and retaining only main. This authorizes normal fast-forward publication and removal of the integrated repair branch, without a force push or production restart.
+
+An isolated Python 3.10.21 environment installed requirements-dev.lock.txt with pip --require-hashes and reproduced **431 passed / 3 failed**. Investigation identified two test-portability defects:
+
+- The SQLite variable-limit fixture called Connection.setlimit(), unavailable on Python 3.10. Its execute boundary now rejects excessive positional parameters directly, preserving the 999-variable regression on every supported Python. All 14 history-query tests passed on both Python versions. A process-local mutation increasing the production batch size from 900 to 2000 produced the expected too-many-SQL-variables failure; no production storage code was changed.
+- The no-console test used a handwritten wrapper that fell off the end after catching KeyboardInterrupt inside exec. Python 3.10 could retain STATUS_CONTROL_C_EXIT in that synthetic flow, although cleanup ran. The real launcher already explicitly exits through SystemExit(main()). The test now copies and runs the actual --run-app entrypoint with a socket-only fake application and checks exit 0, finally and atexit. Investigation briefly tried a signal-handling change; mutation evidence showed it was unnecessary, and all production launcher changes were reverted. An isolated mutation disabling the cooperative shutdown event fails the strengthened cleanup regression.
+
+One parent-interrupt test also exceeded its existing 12-second budget in the initial reproduction. The original temporary log was already rotated, so no unsupported cause is assigned. With unchanged production code and unchanged timeout, the parent-interrupt and no-console pair passed 10 repeated rounds; both complete suites below subsequently passed.
+
+Fresh verification of the final compatibility tree:
+
+| Check | Observed result |
+|---|---|
+| Python 3.10.21 with Node 18.20.8, full pytest | **434 passed in 45.41s** |
+| Python 3.14.6 with Node 22.23.2, full pytest | **434 passed in 50.25s** |
+| Real Chromium interactions | **10 passed in 24.12s** |
+| Node 18 and Node 22 | Syntax, smoke regressions and all **20 reliability checks** passed on each |
+| pip check in both Python environments | **No broken requirements found** |
+| Independent compatibility review | Approved the final test-only changes; production launcher diffs are empty |
+
+The compatibility follow-up changes only tests and this record. Tests remain isolated from real configuration, SSH and the running D: service. Main publication does not deploy the reliability application into the original D: directory. Because main is checked out there, its original deployed commit can be detached without changing file bytes before moving the local main reference; the repair worktree can then check out the updated main and remove the integrated repair branch. Configuration, database, existing local launcher copies and all worktree directories are preserved.
+
+This checkpoint is recorded before the compatibility push and renewed remote CI. Exact publication SHA, remote CI outcome and final branch inventory must be verified from the Git and GitHub results.

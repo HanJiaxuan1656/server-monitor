@@ -5,6 +5,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import textwrap
 import time
 
 import pytest
@@ -16,10 +17,8 @@ sys.path.insert(0, str(BASE_DIR))
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='Windows process inspection')
 
 LISTENER = '''\
-import os, signal, socket, time
+import os, socket, time
 from pathlib import Path
-if hasattr(signal, 'SIGBREAK'):
-    signal.signal(signal.SIGBREAK, lambda *args: exit(0))
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', int(os.environ['LAUNCHER_TEST_PORT'])))
     listener.listen(1)
@@ -200,15 +199,15 @@ def test_wrapper_shutdown_event_runs_finally_without_a_console(
     # graceful exit, and a force-kill would skip the finally marker.
     shutil.copy2(Path(process_api.__file__), project / 'monitor_process.py')
     helper = project / 'monitor_launcher.py'
-    helper.write_text(
-        'from monitor_process import install_shutdown_event\n'
-        'cleanup = install_shutdown_event()\n'
+    shutil.copy2(BASE_DIR / 'monitor_launcher.py', helper)
+    (project / 'app.py').write_text(
+        'import atexit, os\n'
+        'from pathlib import Path\n'
+        'atexit.register(lambda: '
+        "Path(os.environ['LAUNCHER_TEST_READY'] + '-atexit').write_text('atexit'))\n"
         'try:\n'
-        f'    exec({LISTENER!r})\n'
-        'except KeyboardInterrupt:\n'
-        '    pass\n'
+        + textwrap.indent(LISTENER, '    ') +
         'finally:\n'
-        '    cleanup()\n'
         "    Path(os.environ['LAUNCHER_TEST_READY'] + '-stopped').write_text('finally')\n",
         encoding='utf-8')
     child, port = start_listener(project, str(helper), ('--run-app',),
@@ -216,6 +215,7 @@ def test_wrapper_shutdown_event_runs_finally_without_a_console(
     assert process_api.restart_existing(project, port, grace_seconds=3) == [child.pid]
     assert child.wait(timeout=5) == 0
     assert list(project.parent.glob('ready-*-stopped'))
+    assert list(project.parent.glob('ready-*-atexit'))
 
 
 def test_shutdown_event_cleanup_never_interrupts_normal_exit(process_api, tmp_path):

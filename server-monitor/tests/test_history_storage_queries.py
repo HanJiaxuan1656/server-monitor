@@ -32,6 +32,10 @@ def _observe_connections(monkeypatch, on_ids=None, variable_limit=None, fail_wid
         closed = False
 
         def execute(self, sql, parameters=(), /):
+            # Connection.setlimit is only available on Python 3.11+. Enforce
+            # the same binding cap at this boundary on every supported Python.
+            if variable_limit is not None and len(parameters) > variable_limit:
+                raise sqlite3.OperationalError('too many SQL variables')
             if fail_wide and 'SELECT' in sql.upper() and 'gpu_json' in sql:
                 raise sqlite3.OperationalError('wide-row read failed')
             cursor = super().execute(sql, parameters)
@@ -48,8 +52,6 @@ def _observe_connections(monkeypatch, on_ids=None, variable_limit=None, fail_wid
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA journal_mode=WAL')
         conn.execute('PRAGMA synchronous=NORMAL')
-        if variable_limit is not None:
-            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
         opened.append(conn)
         return conn
 
