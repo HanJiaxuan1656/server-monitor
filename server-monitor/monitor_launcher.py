@@ -208,10 +208,10 @@ def launch(no_browser):
             except webbrowser.Error:
                 print('[提示] 未能自动打开浏览器，请手动访问上方地址。')
         while child.poll() is None:
-            try:
-                child.wait(timeout=0.25)
-            except subprocess.TimeoutExpired:
-                pass
+            # Python 3.10 can retry an expired timed wait with a negative
+            # Windows timeout after Ctrl+C, delaying finally indefinitely.
+            # Polling plus sleep keeps the main thread interruptible.
+            time.sleep(0.25)
         code = child.returncode
         return 0 if code == RESTART_EXIT_CODE else code
     except PortInUseError as exc:

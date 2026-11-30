@@ -229,7 +229,9 @@ def test_simultaneous_click_during_startup_joins_existing_launch(launcher_sandbo
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows batch launcher')
-def test_parent_interrupt_cleans_up_real_venv_worker(launcher_sandbox, tmp_path):
+@pytest.mark.parametrize('interrupt_mode', ['thread', 'expired_wait'])
+def test_parent_interrupt_cleans_up_real_venv_worker(
+        launcher_sandbox, tmp_path, interrupt_mode):
     _, app_dir, env = launcher_sandbox
     marker = _install_safe_app(app_dir)
     with socket.socket() as probe:
@@ -237,20 +239,62 @@ def test_parent_interrupt_cleans_up_real_venv_worker(launcher_sandbox, tmp_path)
         port = probe.getsockname()[1]
     env['SERVER_MONITOR_PORT'] = str(port)
     runner = app_dir / 'interrupt_parent.py'
+    if interrupt_mode == 'thread':
+        interrupt = (
+            'import _thread, threading, time\n'
+            'from pathlib import Path\n'
+            'def interrupt():\n'
+            "    while not Path('started.txt').exists(): time.sleep(0.05)\n"
+            '    _thread.interrupt_main()\n'
+            'threading.Thread(target=interrupt, daemon=True).start()\n')
+    else:
+        # Model an interrupt delivered after Popen.wait's deadline. Python
+        # 3.10 retries that wait with a negative Windows timeout; abort the
+        # retry instead of letting the regression leave a child hung for days.
+        # Inject the same interrupt into a sleep-based lifetime loop.
+        interrupt = '''\
+import subprocess, time
+from types import SimpleNamespace
+ready = False
+interrupted = False
+original_ready = launcher.wait_ready
+original_wait = subprocess.Popen._wait
+original_remaining = subprocess.Popen._remaining_time
+def wait_ready(*args):
+    global ready
+    result = original_ready(*args)
+    ready = True
+    return result
+def interrupt_once():
+    global interrupted
+    if ready and not interrupted:
+        interrupted = True
+        raise KeyboardInterrupt
+def sleep(seconds):
+    interrupt_once()
+    time.sleep(seconds)
+def wait(self, timeout):
+    if timeout is not None and timeout < 0:
+        raise RuntimeError('expired subprocess wait retried with negative timeout')
+    interrupt_once()
+    return original_wait(self, timeout)
+def remaining(self, endtime):
+    return -0.016 if interrupted else original_remaining(self, endtime)
+launcher.wait_ready = wait_ready
+launcher.time = SimpleNamespace(monotonic=time.monotonic, sleep=sleep)
+subprocess.Popen._wait = wait
+subprocess.Popen._remaining_time = remaining
+'''
     runner.write_text(
-        'import _thread, threading, time\n'
-        'from pathlib import Path\n'
-        'from monitor_launcher import main\n'
-        'def interrupt():\n'
-        "    while not Path('started.txt').exists(): time.sleep(0.05)\n"
-        '    _thread.interrupt_main()\n'
-        'threading.Thread(target=interrupt, daemon=True).start()\n'
+        'import monitor_launcher as launcher\n'
+        'from monitor_launcher import main\n' + interrupt +
         "raise SystemExit(main(['--no-browser']))\n", encoding='utf-8')
     output = tmp_path / 'parent-interrupt.txt'
     with output.open('w', encoding='utf-8') as log:
         parent = subprocess.Popen([sys.executable, '-X', 'utf8', str(runner)],
                                   cwd=app_dir, env=env, stdin=subprocess.DEVNULL,
-                                  stdout=log, stderr=log)
+                                  stdout=log, stderr=log,
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
         try:
             parent.wait(timeout=12)
             assert parent.returncode == 0, output.read_text(encoding='utf-8', errors='replace')

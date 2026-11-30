@@ -148,3 +148,21 @@ The compatibility follow-up changes only tests and this record. Tests remain iso
 This checkpoint is recorded before the compatibility push and renewed remote CI. Exact publication SHA, remote CI outcome and final branch inventory must be verified from the Git and GitHub results.
 
 The subsequent compatibility commit 631b0a9 passed both local full suites, but remote run 46345276008 again failed only the Windows/Python 3.10 pytest step; the other three jobs passed. Main publication remains gated on the unresolved remote result. Because the public log endpoint returns 403 and the check annotation only exposes exit 1, CI now writes JUnit XML and, on failure, emits its escaped failure/error tracebacks and Python/platform context as check annotations. The reporting snippet was exercised on Python 3.10 with two synthetic failures, Unicode/percent/newline escaping and a missing-report fallback. This is diagnostic reporting, not a relaxation of pytest expectations or time budgets.
+
+## Headless Python 3.10 shutdown race — 2026-11-30
+
+The diagnostic-only commit e5aacbe passed all four jobs in remote run 46346165288. A focused local reproduction nevertheless identified the intermittent parent-interrupt timeout under CREATE_NO_WINDOW: Python 3.10's Popen.wait(timeout=0.25) caught KeyboardInterrupt after its deadline and retried its internal Windows wait with **-0.016000000294297934 seconds**. The trace remained inside that second wait before application cleanup was reached. Inspection of the installed subprocess.py confirmed that the remaining time was not clamped before conversion to the Windows millisecond timeout.
+
+The launcher's lifetime loop now uses its existing child.poll() condition followed by time.sleep(0.25), keeping the main thread interruptible without the expired timed-wait branch. Exit-code mapping, child-generation verification, cooperative stop, cleanup, signal handlers and timeout budgets remain unchanged. This is the only additional production change.
+
+The real-parent/real-venv-worker regression now starts the parent without a console and covers both a background-thread interrupt and a deterministic expired-wait interruption. The latter injects the observed negative remaining time and aborts a dangerous negative wait rather than hanging a test for days. It failed on the old loop with the expected negative-timeout error, then passed on the new loop while requiring exit 0, the worker's cleanup marker and a released port. The fixed headless threaded case passed 25 additional repetitions.
+
+Fresh final-code verification:
+
+- Python 3.10.21 / Node 18.20.8, full pytest with JUnit output: **435 passed in 41.55s**.
+- Python 3.14.6 / Node 22.23.2, full pytest with JUnit output: **435 passed in 42.09s**.
+- Launcher/process subset: **25 passed** on each Python version.
+- Independent review approved the minimal lifetime-loop change and both real-worker interrupt scenarios.
+- Earlier Chromium and both Node verification results above remain applicable; no application, frontend or dependency code changed in this shutdown follow-up.
+
+The actual D: application and its deployed launcher copies remain untouched by this follow-up. The next push includes the race fix and its regression; fresh remote CI must pass before main publication.
