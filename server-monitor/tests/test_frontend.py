@@ -125,6 +125,16 @@ def test_node_dom_smoke():
     assert 'JS smoke OK' in result.stdout
 
 
+def test_node_reliability_regressions():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js 不可用')
+    script = os.path.join(BASE_DIR, 'tests', 'js_reliability.js')
+    result = subprocess.run([node, script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert 'JS reliability OK' in result.stdout
+
+
 def test_visual_polish_is_applied():
     css = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.css')).read_text(encoding='utf-8')
     js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')

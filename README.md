@@ -73,6 +73,7 @@
 - GPU 上运行的计算/图形进程：PID、用户、CPU%、内存%、**完整命令行**与工作目录；
 - 按卡聚合的进程用户列表，快速判断“谁占着这张卡”；
 - GPU 空闲状态由 `gpu_free_util_threshold` 与 `gpu_free_mem_ratio` 两个阈值判定，可在配置中调整；
+- 利用率和显存必须有效才能判为可分配；缺失、`N/A`、非有限数、越界或陈旧数据显示未知，不进入空闲卡池；
 - **算力利用率趋势图**：最近 60 次采样，带横纵坐标轴、时间刻度、网格线与渐变面积；
 - **近期 GPU 使用明细**：按「GPU + PID + 命令」聚合，展示用户、开始/结束时间、命令与工作目录、显存峰值/末次、持续时长与采样次数，支持 1 / 6 / 24 小时切换。
 
@@ -94,7 +95,8 @@
 - 可逐条隐藏/显示曲线：CPU、内存、GPU 平均利用率；状态在切换时间范围与节点后保留；
 - 鼠标悬停显示十字准星与数值浮层；
 - 只展示趋势图，不再显示采样明细表格与区间均值/峰值/最低统计；
-- 历史接口默认均匀降采样到最多 120 点并保留区间首尾，匹配前端绘图量；原始采样仍保留在数据库中，`total` 返回本次读取的原始点数。
+- 历史接口默认将响应限制在最多 120 点，保留区间首尾及分桶极值，原始采样仍保留在数据库中，`total` 返回查询窗口内受 `limit` 限制的原始点数；后端和浏览器均不再对响应做第二次抽样。
+- 无效读数为 `null`，曲线在未知点或长采样缺口处断开；分段在抽样前计算，单点读数仍有可见标记。
 
 ### 2.5 告警事件
 
@@ -127,7 +129,7 @@
 - PBKDF2-SHA256（20 万次迭代）口令哈希 + Flask 签名会话；
 - CSRF Token 校验、登录防爆破、刷新接口限流；
 - 安全响应头：CSP、`nosniff`、`DENY`、`same-origin`、`no-store`；
-- SSH 主机密钥 TOFU 策略，首次信任后写入 `known_hosts`，后续变更拒绝；
+- SSH 主机密钥 TOFU 策略，首次信任后原子写入 `known_hosts`，后续变更拒绝；损坏或无法解析的信任记录会阻止连接，写入失败不会覆盖原文件或更新客户端信任；
 - 每次采集使用随机 nonce 分隔符，远端输出无法伪造分段标记；
 - 每节点独立在途任务 + 看门狗，慢节点不会拖住其他节点；
 - 存储故障自动降级为仅内存模式，不影响监控主链路。
@@ -135,6 +137,7 @@
 ### 2.7 界面交互
 
 - 顶栏可切换 1s / 3s / 5s 前端刷新周期、暂停/恢复自动刷新、手动刷新当前节点；
+- 暂停或页面进入后台（`document.hidden`）时，停止全部页面自动请求并静默取消自动在途请求；手动操作仍可用，后端采集持续运行；恢复可见且未暂停后，各相关资源补拉一次；
 - 请求超时 8 秒并带重连提示，不会因单个挂起请求永久卡住；
 - 浅色设计，顶栏为深色玻璃质感；支持 `prefers-reduced-motion`；
 - 全局 `:focus-visible` 焦点环；
@@ -152,7 +155,7 @@
 | WSGI | waitress 3（可选，默认自动启用） |
 | 存储 | SQLite（标准库 `sqlite3`，WAL 模式） |
 | 前端 | 原生 HTML / CSS / JavaScript，SVG 手绘图表，无前端框架与 CDN |
-| 测试 | pytest、Node.js 内置 `vm` + DOM stub |
+| 测试 | pytest、Node.js 内置 `vm` + DOM stub、真实 Chromium / Playwright |
 
 ### 3.2 模块划分
 
@@ -195,6 +198,7 @@ CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络
 - 每个节点最多一个在途任务（`_inflight`），完成后才允许提交下一轮；
 - 单次采集超时 15 秒；在途超过 45 秒判定卡死，强制关闭该节点 SSH 连接；
 - 离线节点退避到 `offline_retry_interval` 才重试；
+- 手动刷新只提交或复用该节点的在途任务，HTTP 立即返回 `202` 和任务编号，随后通过详情接口确认完成；
 - SSH 建连使用**按节点互斥锁 + 双重检查**，全局锁只保护字典的短临界区，因此多节点首次建连是并行的。
 
 ---
@@ -209,10 +213,13 @@ CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络
 └── server-monitor/
     ├── app.py                       # 主程序与路由
     ├── monitor_parser.py            # 解析层
+    ├── monitor_metrics.py           # 可空指标与有效性公共规则
     ├── monitor_ssh.py               # SSH 与采集命令
     ├── monitor_storage.py           # SQLite 存储
     ├── monitor_security.py          # 安全与配置校验
     ├── monitor_config.py            # 共用配置与启动摘要（仅标准库）
+    ├── monitor_launcher.py          # Windows 启动、重启与中文控制台输出
+    ├── monitor_process.py           # 核验本项目进程、监听端口与退出事件（仅标准库）
     ├── config.json                  # 本地配置（被 gitignore，需自行创建）
     ├── config.example.json          # 配置模板（提交到仓库）
     ├── .env                         # SSH 密码等敏感值（被 gitignore）
@@ -221,7 +228,12 @@ CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络
     ├── auth.local.json              # 启用鉴权时生成的哈希与会话密钥（被 gitignore）
     ├── requirements.txt             # 运行依赖
     ├── requirements-dev.txt         # 开发/测试依赖
-    ├── requirements.lock.txt        # 实测版本锁定文件
+    ├── requirements-e2e.txt         # 浏览器测试依赖
+    ├── requirements.constraints.txt # 三份锁共用的版本基线
+    ├── requirements.lock.txt        # 运行依赖通用锁，含 SHA-256
+    ├── requirements-dev.lock.txt    # 后端/Node 回归依赖通用锁
+    ├── requirements-e2e.lock.txt    # 真实 Chromium 回归依赖通用锁
+    ├── e2e/                        # Playwright 真实浏览器交互测试
     ├── templates/
     │   ├── index.html               # 仪表盘模板
     │   └── login.html               # 登录页
@@ -229,13 +241,14 @@ CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络
     │   ├── monitor.css              # 样式
     │   └── monitor.js               # 前端逻辑与图表
     └── tests/
-        ├── conftest.py              # pytest 固定测试凭据
+        ├── conftest.py              # 导入前隔离配置/凭据，禁止真实 SSH
         ├── test_parser.py           # 解析器测试
         ├── test_security.py         # 鉴权、CSRF、限流、启动策略
         ├── test_reliability.py      # 采集调度、超时、分隔符
         ├── test_storage.py          # SQLite、事件与 GPU 进程 API
         ├── test_frontend.py         # 静态资源、CSP、Node 检查
-        └── js_smoke.js              # Node + DOM stub 前端冒烟
+        ├── js_smoke.js              # Node + DOM stub 前端冒烟
+        └── js_reliability.js        # 未知指标、分段图表、刷新与轮询回归
 ```
 
 ---
@@ -305,10 +318,11 @@ SERVER_MONITOR_SSH_PASS=你的SSH密码
 直接双击项目根目录的 **启动服务器监控.bat**：
 
 - 自动查找 Python：显式环境变量 `SERVER_MONITOR_PYTHON` > 项目 `.venv` > Conda > 系统 Python；
-- 检测依赖，缺则执行 `pip install -r requirements.txt`；
+- 检测依赖，缺则执行 `python -m pip install --require-hashes -r requirements.lock.txt`；已有环境可按下方命令显式同步锁定版本；
 - 通过共用配置加载器应用配置文件、`.env` 与环境变量，校验实际监听端口；
-- 检测到端口被占用时提示冲突并以非零状态退出，不结束占用端口的进程；
-- 3 秒后自动打开生效端口的本机地址；传入 `--no-browser` 可关闭自动打开。
+- 未运行时启动；再次双击时，核对监听进程的实际脚本路径与项目目录，仅重启本项目实例，等待端口释放后再启动；其他程序占用端口或无法核实归属时保留提示并退出，不结束其他程序；
+- 启动过程中连续双击会合并操作，避免重复启动。新入口启动的实例先请求正常退出，最多等待 40 秒；超时才结束已核实的旧实例。旧版直接运行的 `python app.py` 没有合作退出事件，只能在核实归属后结束该进程；
+- 服务监听就绪后自动打开生效端口的本机地址；传入 `--no-browser` 可关闭自动打开。配置校验失败或未取得监听端口时会保留错误提示，等待按键后退出。批处理入口仅包含 ASCII 命令，中文提示由 Python 输出。
 
 想在隔离环境里运行：
 
@@ -325,11 +339,22 @@ set SERVER_MONITOR_USE_VENV=1
 cd server-monitor
 python -m venv .venv
 .venv\Scripts\activate          # Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock.txt
+python -m pip check
 python app.py
 ```
 
 浏览器打开 <http://localhost:5000>。按 `Ctrl+C` 停止，退出时会自动关闭采集线程池与所有 SSH 连接。
+
+`requirements.txt`、`requirements-dev.txt`、`requirements-e2e.txt` 保存维护用版本范围；安装和 CI 使用相应的 `*.lock.txt`。三份锁包含全部传递依赖、环境标记和 SHA-256，基于 Python 3.10+ 做通用解析。运行环境用 `requirements.lock.txt`，pytest / Node 回归用 `requirements-dev.lock.txt`，真实浏览器回归用 `requirements-e2e.lock.txt`。
+
+需要更新依赖时，先有意修改 `requirements.constraints.txt` 的共用版本基线，再用 uv 重新生成全部锁并运行第 12 节的回归；不要手工删掉哈希或只更新其中一份：
+
+```bash
+uv pip compile requirements.txt -c requirements.constraints.txt --universal --python-version 3.10 --generate-hashes --no-annotate --no-header -o requirements.lock.txt
+uv pip compile requirements-dev.txt -c requirements.constraints.txt --universal --python-version 3.10 --generate-hashes --no-annotate --no-header -o requirements-dev.lock.txt
+uv pip compile requirements-e2e.txt -c requirements.constraints.txt --universal --python-version 3.10 --generate-hashes --no-annotate --no-header -o requirements-e2e.lock.txt
+```
 
 ### 5.5 启动后验证
 
@@ -344,15 +369,13 @@ curl http://127.0.0.1:5000/api/health
   "auth_enabled": false,
   "servers": 3,
   "status": "ok",
-  "storage": {
-    "enabled": true,
-    "events": 0,
-    "path": "D:\\服务器检测中心\\server-monitor\\monitor.db",
-    "retention_days": 7,
-    "samples": 12
-  }
+  "storage": {"enabled": true, "available": true},
+  "collector": {"running": true, "last_tick_age_seconds": 0.1},
+  "nodes": {"online": 3, "offline": 0, "loading": 0, "stale": 0}
 }
 ```
+
+`/api/health` 是匿名接口：仅在采集线程存活、最近 tick 不超过 5 秒、存储可用、且没有陈旧在线/加载中节点时返回 HTTP `200` / `status: "ok"`，否则返回 `503` / `"degraded"`。`storage.enabled` 表示初始化完成，`storage.available` 还要求实际读取探测成功且没有尚未恢复的采样写入失败；不能仅凭 `enabled` 判断存储健康。启动后有 45 秒首次采样宽限；在线数据新鲜度阈值为 `max(45, 3 * poll_interval)` 秒，使用单调时钟判断。节点离线本身不使健康检查失败。匿名存储状态仅含 `enabled` / `available`，不披露数据库路径，路径只在本机日志/启动横幅中查看。
 
 控制台启动横幅会显示实际 HTTP 服务器（`waitress` 或 `dev`）、监听地址、日志级别、历史存储路径与 SSH 凭据来源。
 
@@ -461,7 +484,7 @@ sudo journalctl -u server-monitor -f
 
 ### 6.5 Docker
 
-项目**未附带 Dockerfile 或官方镜像**，因为需要把宿主机的 SSH 私钥/`known_hosts` 挂载进容器。如果确需容器化，可基于 `python:3.12-slim` 安装 `requirements.txt`，并把 `config.json`、`.env`、`known_hosts`、数据库目录作为卷挂载。
+项目**未附带 Dockerfile 或官方镜像**，因为需要把宿主机的 SSH 私钥/`known_hosts` 挂载进容器。如果确需容器化，可基于 `python:3.12-slim` 安装 `requirements.lock.txt`（加 `--require-hashes`），并把 `config.json`、`.env`、`known_hosts`、数据库目录作为卷挂载。
 
 ---
 
@@ -581,6 +604,8 @@ set SERVER_MONITOR_LOG_LEVEL=INFO
   - `strict`：只接受已知主机，未知主机拒绝；
   - `auto`：自动接受任意密钥，仅限可信内网测试环境。
 
+`tofu` 会在同一进程锁内重新读取并核对磁盘信任记录，然后通过同目录临时文件、同步写盘和原子替换保存；并发首次连接不会互相覆盖。文件包含损坏 Base64、截断行或无法识别的密钥类型时会拒绝连接并保留原文件。修复前请通过可信渠道核对主机指纹；不要为绕过错误而删除整个 `known_hosts` 或切换 `auto`。
+
 > 需要说明：`.env` 中的 SSH 密码仍是明文，只是从容易随项目复制的 `config.json` 隔离到了受忽略保护的文件。彻底方案是改用专用只读账号 + SSH 密钥。
 
 ### 8.4 HTTP 安全头
@@ -609,11 +634,11 @@ Cache-Control: no-store
 | `GET` | `/login` | 登录页（鉴权关闭时重定向首页） |
 | `POST` | `/login` | 表单登录，支持 `next` 跳转 |
 | `POST` | `/logout` | 退出登录 |
-| `GET` | `/api/health` | 健康检查与存储状态 |
+| `GET` | `/api/health` | 匿名健康检查；健康为 200，降级为 503，不返回数据库路径 |
 | `GET` | `/api/servers` | 全部节点摘要，供总览与 Tab 徽标使用 |
 | `GET` | `/api/server/<id>` | 单节点完整数据 + 内存历史 |
-| `POST` | `/api/server/<id>/refresh` | 立即探测该节点（有限流） |
-| `GET` | `/api/history/<id>?hours=24&limit=8760&max_points=120` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 200000）。`max_points` 控制响应点数，默认 120、范围 1～1200；保留区间首尾（1 点时保留最新点），`total` 返回本次读取的原始点数 |
+| `POST` | `/api/server/<id>/refresh` | 提交/复用该节点的异步探测，返回 202、缓存详情和 `refresh` 任务元数据（有限流） |
+| `GET` | `/api/history/<id>?hours=24&limit=8760&max_points=120` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 200000）。`max_points` 控制响应点数，默认 120、范围 1～1200；预算允许时保留分桶极值与区间首尾（1 点时保留最新点），`total` 返回本次读取的原始点数 |
 | `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000` | 对完整时间窗口按 GPU + PID + 命令聚合，含用户、首末时间、完整采样数、峰值与末次显存；`limit` 限制返回的任务组数量（上限 100000），响应包含 `items`、总组数 `total` 和截断标记 `truncated`；相同节点/范围/上限的结果缓存 15 秒，数据库读取失败返回 500 且不缓存 |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数；`limit` 上限 2000，`unread=1` 只返回未读事件 |
 | `POST` | `/api/events/ack` | 全部标记已读 |
@@ -629,7 +654,12 @@ Cache-Control: no-store
     "timestamp": "16:09:05",
     "hostname": "gpu-node-182",
     "cpu_usage": 23.5,
+    "cpu_usage_valid": true,
     "mem_percent": 61.2,
+    "mem_percent_valid": true,
+    "last_success_ms": 1796026145000,
+    "sample_age_seconds": 0.3,
+    "stale": false,
     "gpu_total": 4,
     "gpu_free": 2,
     "avg_gpu_util": 47,
@@ -641,7 +671,10 @@ Cache-Control: no-store
         "temperature": 88,
         "memory_used": 21000,
         "memory_total": 24576,
+        "utilization_valid": true,
+        "memory_valid": true,
         "free": false,
+        "allocation_state": "busy",
         "proc_users": ["alice"]
       }
     ]
@@ -651,7 +684,20 @@ Cache-Control: no-store
 
 节点离线时返回 `status: "offline"` 与 `error` 字段；尚未采集到数据时返回 `status: "loading"`。
 
-`/api/history/<id>` 返回的点包含 `ts_ms`（epoch 毫秒）、CPU、内存、上下行速率以及每卡利用率/温度明细，前端据此绘制图表与表格。
+指标的真实零与未知值有区别：摘要中的无效标量为 `null` 并带有效性标志；详情保留原始数值和 `*_valid` 标志以兼容现有调用方，读取时必须同时检查标志。GPU 的 `allocation_state` 为 `unknown` / `free` / `busy`；未知或陈旧时 `free: false`，不能仅凭占位零判断空闲。详情和摘要均含 `last_success_ms`、`sample_age_seconds`、`stale`，用于显示上次成功采样时间、样本年龄和陈旧提示。
+
+刷新返回 `202 Accepted` 只表示任务已被接受，不能据此声称数据已经更新。响应及后续 `GET /api/server/<id>` 都包含：
+
+```json
+{
+  "server_id": "node-a",
+  "refresh": {"id": 7, "state": "running", "completed_id": 6}
+}
+```
+
+`id` 是每节点递增的任务编号，任务状态为 `queued`、`running`、`completed`、`timed_out`；从未提交任务时为 `id: 0, state: "idle", completed_id: 0`。已有在途任务会复用同一编号。调用方记录请求得到的 `id`，通过详情接口轮询，直到 `completed_id >= 请求编号`；离线结果也算完成。完成水位可避免恰逢下一次后台采样时错误地一直等待。刷新仍要求有效 CSRF Token，限流返回 `429`，调度不可用返回 `503`。
+
+`/api/history/<id>` 返回 `{points, total, start_ms, end_ms, sample_interval_ms}` 等元数据。每点包含 `ts_ms`（epoch 毫秒）、可空的 `cpu`、`mem`、`gpu_util_avg`、上下行速率、每卡明细 `gpus`，以及 `segments: {cpu, mem, gpu}`；分段编号为整数，未知点对应 `null`。分段在抽样前计算，读数无效或间隔超过 `3 * max(storage_interval, poll_interval)` 时断开。`start_ms` / `end_ms` 保留请求时间窗口，`sample_interval_ms` 表示当前落盘/采集间隔基准；浏览器直接使用有界响应，不再抽样。
 
 监控 JSON 在客户端接受时使用 gzip 压缩。历史及 GPU 明细的前端范围缓存有效 25 秒，切回已加载范围可直接显示；过期后重新请求，切换节点或范围会取消旧请求。两类接口通过 `Server-Timing` 提供存储、采样或缓存耗时，便于排查性能。
 
@@ -659,7 +705,7 @@ Cache-Control: no-store
 
 ## 10. 数据存储与告警事件
 
-数据库默认位于 `server-monitor/monitor.db`，使用 WAL 模式，三张表：
+数据库默认位于 `server-monitor/monitor.db`，使用 WAL 模式，主要数据表如下，另有 `storage_meta` 记录迁移进度：
 
 **`samples`** — 历史采样
 
@@ -668,9 +714,10 @@ Cache-Control: no-store
 | `id` | 自增主键 |
 | `server_id` | 节点 ID |
 | `ts_ms` | epoch 毫秒时间戳 |
-| `cpu` / `mem` | CPU 与内存使用率 |
-| `rx_bps` / `tx_bps` | 上下行速率（字节/秒） |
+| `cpu` / `mem` | CPU 与内存使用率，无效时为 SQL `NULL` |
+| `rx_bps` / `tx_bps` | 上下行速率（字节/秒），无效时为 SQL `NULL` |
 | `gpu_json` | 每卡利用率、温度等明细 |
+| `gpu_util_avg` | 有效 GPU 利用率的平均值，无有效读数时为 SQL `NULL` |
 
 **`gpu_procs`** — GPU 进程快照
 
@@ -702,7 +749,12 @@ Cache-Control: no-store
 - 超过 `history_retention_days` 的数据在启动时清理，运行期间由独立维护线程每小时清理一次；
 - 警告类事件按“服务器 + 类型”闩锁：故障期间只记一条；需连续一段时间处于安全区才解锁（每类告警的门单独配置，默认 10 分钟），期间越过安全线或出现缺失/无效读数都会重新计时；解锁状态写入 SQLite（`events.resolved`），因此进程重启后仍不会重复提示；
 - 数据库不可用时写入安全降级，页面仍可正常实时刷新；告警写入失败不会把在线节点标为离线，持续越界的告警在存储恢复后会重试；
+- 同一节点的采样及 GPU 进程快照在同一事务中提交，写入失败回滚且不消耗该节点的落盘节流名额；不同节点不共用写入预留；
 - 删除 `monitor.db` 不会影响程序运行，下次启动自动重建，但历史数据会丢失。
+
+首次打开旧版数据库时，会先使用 SQLite 一致性备份 API，在数据库同目录创建 `monitor.db.bak-gpu-quality-v1-*`（自定义库名使用对应前缀），备份含 WAL 中已提交的数据；备份失败则不迁移。随后新增 `gpu_util_avg`，按批回填并记录已完成游标，中断后可继续。迁移尚未完成时以 `migration_pending` 标记并阻止启动采集，避免新样本混入未完成的回填；普通存储不可用则仍允许内存监控降级运行。旧版保存的零值保持原样，因为历史记录无法可靠区分真实零和旧占位值；新的无效指标才明确保存为 `NULL`。
+
+升级前仍建议停止服务并单独保存数据库备份、配置和当前程序版本。若需回退，先停止服务，保留当前数据库及同名 `-wal` / `-shm` 文件，再恢复升级前的数据库快照和对应旧程序；不要在运行中覆盖数据库或只拷贝正在写入的主文件。迁移备份不会自动删除，应按自己的保留策略管理。
 
 ---
 
@@ -715,6 +767,8 @@ Cache-Control: no-store
 - 历史图与 GPU 趋势图的坐标轴、网格、tooltip 均为零依赖 SVG 实现，没有引入 Chart.js 或 CDN；
 - 请求统一走 `apiFetch`：自动带 CSRF 头、8 秒超时、401 跳登录、403/429 提示；
 - 历史图和 GPU 使用明细校验响应所属节点、时间范围及视图版本，切换后的旧响应不会覆盖当前页面；
+- 摘要、详情、事件、历史与 GPU 明细统一受暂停/页面可见性控制，自动取消不显示错误；显式手动刷新、重试、已读操作仍可使用，页面暂停不停止服务端采集；
+- 图表按实际 epoch 时间定位，未知点和分段变化处断线；不把 `null` 转为零，单点及全未知序列有独立显示状态；
 - 每秒刷新采用“签名比对 + 局部更新”，结构不变时不重建整页，避免闪烁。
 
 ---
@@ -724,33 +778,57 @@ Cache-Control: no-store
 ```bash
 cd server-monitor
 
-# 安装测试依赖
-pip install -r requirements-dev.txt
+# 安装含哈希的测试依赖
+python -m pip install --require-hashes -r requirements-dev.lock.txt
+python -m pip check
 
 # 后端 + 静态资源集成测试
 python -m pytest tests -q
 
 # 前端 Node 冒烟（需要 Node.js）
 node tests/js_smoke.js
+node tests/js_reliability.js
 
 # JS 语法检查
 node --check static/monitor.js
+
+# 单独复验主机密钥信任与测试环境隔离
+python -m pytest tests/test_ssh_trust.py tests/test_test_isolation.py -q
 ```
 
-2026-11-29 本地验证：**249 项 pytest 全部通过**，Node 语法检查与 DOM stub 冒烟通过；冒烟包含 40 组旧响应回归场景。资源告警通过真实解析→告警判定→临时 SQLite 的集成回归，覆盖连续超限 5 分钟触发、无效读数重置计时、采集任务异常离线后重新计时、GPU 小数字符串和磁盘超过 100% 的情况；新旧告警文案精简有独立回归，存储测试包含 60,002 条快照的完整窗口聚合回归。测试不连接真实 SSH 节点。
+真实 Chromium 测试另行安装浏览器依赖；不需要启动正式服务，夹具会以临时配置、临时 SQLite、合成采样和本机随机 HTTP 端口运行：
+
+```bash
+python -m pip install --require-hashes -r requirements-e2e.lock.txt
+python -m pip check
+python -m playwright install chromium
+# Linux CI 需同时安装系统库：python -m playwright install --with-deps chromium
+python -m pytest e2e -q
+```
+
+后端与浏览器测试使用临时配置、空 `.env`、临时认证文件和数据库；pytest 在测试模块导入前安装真实 SSH 禁止边界，单个测试只能以显式 fake 替换。不会读取开发者真实配置或连接真实 SSH 节点。浏览器测试对未捕获运行错误做失败断言，失败截图和 Playwright trace 默认留在该测试的临时目录；设置 `TELEMETRY_E2E_ARTIFACTS` 可指定持久目录，CI 使用 `test-results` 并上传失败证据。
+
+`.github/workflows/ci.yml` 的后端/Node 矩阵为 Windows Python 3.10 / Node 18、Windows Python 3.14 / Node 22、Ubuntu Python 3.14 / Node 22，均安装开发锁、运行 `pip check`、pytest、JS 语法及两套 Node 回归。独立 Ubuntu Python 3.14 / Node 22 作业从浏览器锁安装依赖和 Chromium，运行真实交互测试。本次主机密钥、隔离及依赖验证命令的实测结果见根目录 `TRUST_TOOLING_REPORT.md`；本地测试不能代替 GitHub Actions 上的多平台运行结果。
 
 | 测试文件 | 覆盖内容 |
 |---|---|
 | `test_parser.py` | `N/A`、管道符、7 列 `w`、GPU/进程/网络解析、指标有效性、网络计数器回退与网卡变化 |
 | `test_security.py` | 口令哈希、登录、CSRF、限流、启动策略、CLI 改密 |
 | `test_reliability.py` | 请求超时、随机分隔符、调度与配置校验 |
+| `test_collection_lifecycle.py` | 非阻塞 202 刷新、任务水位、超时隔离、采样新鲜度和健康检查 |
+| `test_ssh_trust.py` | 信任库损坏拒绝、并发首次信任、同主机换钥拒绝、原子替换失败保留原文件 |
+| `test_test_isolation.py` | 私有空配置、环境与认证路径隔离、模块导入阶段禁止真实 SSH |
 | `test_storage.py` | 节流落盘、事件去重、存储故障与恢复、定期清理、完整窗口 GPU 聚合、数据 API |
+| `test_storage_quality.py` | 可空指标、事务与节流预留、旧库备份/断点迁移、极值选择与采样分段 |
+| `test_history_storage_queries.py` | 窄列查询、选中行才读取 JSON、点数预算与聚合窗口 |
 | `test_config.py` | 共用配置优先级、无副作用配置摘要、Windows 端口冲突退出、新增告警默认值与参数范围 |
 | `test_resource_alerts.py` | CPU/内存/GPU 利用率/显存/网络告警边界、独立闩锁、连续安全恢复、无效采样及存储故障重试 |
 | `test_alert_trigger.py` | 连续超限 5 分钟触发、299/300 秒边界、计时中断、逐节点/卡/方向隔离、失败重试 |
 | `test_event_formatting.py` | 新旧资源告警文案精简、历史数据保留、离线等其他事件文案不受影响 |
 | `test_frontend.py` | 静态资源、CSP、缓存头、模块拆分、Node 检查 |
 | `js_smoke.js` | 关键函数、时间格式化、坐标轴、曲线显隐、40 组请求竞态、按节点复制、截断提示 |
+| `js_reliability.js` | 未知值、真实时间轴与分段、迟到响应、暂停/隐藏取消与恢复、202 完成水位 |
+| `e2e/test_dashboard.py` | 真实 Chromium 下的资源展示、异步刷新、范围切换、暂停/恢复及运行错误检查 |
 
 ---
 
@@ -792,7 +870,7 @@ node --check static/monitor.js
 按提示修正 `config.json` 对应字段；常见原因是端口越界、阈值超出范围、节点缺 `host`。
 
 **端口被占用**
-一键启动脚本按实际生效端口检查监听，发现冲突后提示并退出。请自行关闭旧监控窗口或调整监听端口再启动；脚本不会强制结束任何进程。
+一键启动脚本按实际生效端口检查监听。如果已运行的是本目录的监控实例，再次双击会重启它并在就绪后打开浏览器。脚本会核对 Python 进程的实际工作目录、脚本路径和进程创建时间；只有本项目实例才会被停止。其他程序占用端口、无权读取进程信息或归属无法确认时，会保留错误提示并退出；此时请自行调整端口或处理占用程序。
 
 **“1 秒实时”是严格保证吗**
 不是硬实时。它是目标采样周期：每个节点独立调度，慢节点不会拖住其他节点；单次采集超时 15 秒，卡死 45 秒会强制断开重连。
@@ -805,7 +883,7 @@ node --check static/monitor.js
 
 - 外部通知渠道：邮件、企业微信、钉钉、Windows 本地弹窗。告警目前只入库并在页面面板展示，需要打开页面才能看到；
 - 移动端适配：窄屏下顶栏按钮较挤，告警面板宽度固定 330px；
-- 完整的浏览器 E2E 测试：目前是 Node DOM stub + pytest 静态断言，没有 Playwright；
+- 跨全部浏览器和移动设备的 E2E 覆盖：当前真实浏览器回归使用 Chromium，另有 Node DOM stub 与 pytest；
 - 官方 Docker 镜像与 Helm Chart；
 - 多进程/多实例部署下的共享状态（当前缓存与历史队列在各进程内存独立）。
 
@@ -850,4 +928,4 @@ git diff --cached --name-only
 
 ---
 
-> 维护提示：所有改动请同步更新 `config.example.json`、`.gitignore` 与 `tests/`；后端或前端结构调整后运行 `python -m pytest tests -q` 与 `node tests/js_smoke.js` 再提交。
+> 维护提示：配置字段变更请同步更新 `config.example.json` 与相关测试；后端或前端结构调整后运行第 12 节的 pytest、两套 Node 回归及真实 Chromium 测试，依赖变更时同步生成全部含哈希锁。

@@ -19,6 +19,9 @@ class FakeFuture:
     def done(self):
         return self._done
 
+    def cancelled(self):
+        return False
+
     def result(self):
         if self._exc:
             raise self._exc
@@ -86,6 +89,7 @@ def test_stalled_task_forces_disconnect(scheduler, monkeypatch):
     monkeypatch.setattr(monitor_app, '_close_ssh_client', lambda sid: closed.append(sid))
     monkeypatch.setattr(monitor_app, 'STALL_TIMEOUT', 10)
     monitor_app.collector_tick(now=100.0)
+    monitor_app._inflight_started.update({'fast': 100.0, 'slow': 100.0})
     monitor_app.collector_tick(now=111.0)
     assert set(closed) == {'fast', 'slow'}
     assert scheduler.submitted == ['fast', 'slow']

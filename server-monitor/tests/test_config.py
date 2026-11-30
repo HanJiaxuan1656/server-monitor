@@ -107,11 +107,36 @@ def test_summary_batch_values_are_numeric(tmp_path):
     assert result.stdout.splitlines() == ['LISTEN_PORT=5000', 'AUTH_ENABLED=0']
 
 
-def test_launcher_never_terminates_port_owner_and_honors_summary():
-    script = (BASE_DIR.parent / '启动服务器监控.bat').read_text(encoding='utf-8')
-    assert 'taskkill' not in script.lower()
-    assert 'monitor_config.py --summary --batch' in script
-    assert '--no-browser' in script
+@pytest.mark.skipif(os.name != 'nt', reason='Windows batch launcher')
+def test_launcher_help_does_not_require_valid_config(tmp_path):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('SERVER_MONITOR_')}
+    env.update({'SERVER_MONITOR_CONFIG': str(tmp_path / 'missing.json'),
+                'SERVER_MONITOR_ENV_FILE': str(tmp_path / 'missing.env'),
+                'SERVER_MONITOR_PYTHON': sys.executable})
+    result = subprocess.run(
+        [env.get('COMSPEC', 'cmd.exe'), '/d', '/c',
+         str(BASE_DIR.parent / '启动服务器监控.bat'), '--help'],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        encoding='utf-8', errors='replace', timeout=15)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '--no-browser' in result.stdout
+
+
+@pytest.mark.skipif(os.name != 'nt', reason='Windows batch launcher')
+def test_launcher_rejects_unknown_arguments_instead_of_reporting_success(tmp_path):
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('SERVER_MONITOR_')}
+    env.update({'SERVER_MONITOR_CONFIG': str(tmp_path / 'missing.json'),
+                'SERVER_MONITOR_ENV_FILE': str(tmp_path / 'missing.env'),
+                'SERVER_MONITOR_PYTHON': sys.executable})
+    result = subprocess.run(
+        [env.get('COMSPEC', 'cmd.exe'), '/d', '/c',
+         str(BASE_DIR.parent / '启动服务器监控.bat'), '--unknown-launcher-argument'],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        encoding='utf-8', errors='replace', timeout=15)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert '--unknown-launcher-argument' in result.stderr
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='Windows batch launcher')

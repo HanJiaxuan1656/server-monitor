@@ -2,6 +2,8 @@
 """SSH 连接管理与采集命令构建。"""
 import os
 import secrets
+import stat
+import tempfile
 import threading
 
 import paramiko
@@ -71,6 +73,49 @@ def build_collect_cmd(include_static=True, sample_cpu_twice=False, nonce=None):
     parts.append(DYNAMIC_CMD_SNIPPET.replace('##S:', tag))
     return '\n'.join(parts), nonce
 
+def _load_trusted_host_keys(path):
+    """A broken trust store is an error, never a new first-trust opportunity."""
+    keys = paramiko.HostKeys()
+    if os.path.exists(path):
+        try:
+            # HostKeys.load silently skips truncated and unsupported records.
+            # Validate every record first so corruption cannot become TOFU.
+            with open(path, 'r') as stream:
+                for lineno, line in enumerate(stream, 1):
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    entry = paramiko.hostkeys.HostKeyEntry.from_line(line, lineno)
+                    if entry is None or entry.key is None:
+                        raise ValueError('Invalid SSH host key at line {}'.format(lineno))
+            keys.load(path)
+        except Exception as exc:
+            raise paramiko.SSHException(
+                'Cannot read trusted SSH host keys; verify and repair known_hosts') from exc
+    return keys
+
+
+def _save_host_keys_atomic(keys, path):
+    target = os.path.abspath(path)
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.known_hosts-', dir=parent)
+    os.close(fd)
+    try:
+        if os.path.exists(target):
+            os.chmod(temporary, stat.S_IMODE(os.stat(target).st_mode))
+        keys.save(temporary)
+        # Windows requires a writable descriptor for FlushFileBuffers/fsync.
+        with open(temporary, 'r+b') as stream:
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
 class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
     """首次连接信任并持久化到 known_hosts，后续变更则拒绝以防中间人攻击。"""
 
@@ -79,15 +124,19 @@ class TofuHostKeyPolicy(paramiko.MissingHostKeyPolicy):
 
     def missing_host_key(self, client, hostname, key):
         with known_hosts_lock:
-            host_keys = client.get_host_keys()
-            if os.path.exists(self.known_hosts_path):
-                try:
-                    host_keys.load(self.known_hosts_path)
-                except Exception:
-                    pass
+            # Another client may have established trust since this client loaded
+            # the file. Reload and compare while holding the same write lock.
+            host_keys = _load_trusted_host_keys(self.known_hosts_path)
+            existing = host_keys.lookup(hostname) or client.get_host_keys().lookup(hostname)
+            if existing:
+                expected = existing.get(key.get_name())
+                if expected is None or expected != key:
+                    raise paramiko.BadHostKeyException(
+                        hostname, key, expected or next(iter(existing.values())))
             host_keys.add(hostname, key.get_name(), key)
-            os.makedirs(os.path.dirname(self.known_hosts_path), exist_ok=True)
-            host_keys.save(self.known_hosts_path)
+            _save_host_keys_atomic(host_keys, self.known_hosts_path)
+            # Do not update the live client until persistence has succeeded.
+            client.get_host_keys().add(hostname, key.get_name(), key)
 
 
 class SSHConnectionManager:
@@ -100,6 +149,9 @@ class SSHConnectionManager:
         self.logger = logger
         self.clients = {}
         self.lock = threading.Lock()
+        self._generation = 0
+        self._server_generations = {}
+        self._closed = False
         self._connect_locks = {}
         self._connect_locks_guard = threading.Lock()
 
@@ -129,45 +181,56 @@ class SSHConnectionManager:
         creds = self._resolve_credentials(server_id)
         policy_mode = str(self._config().get('ssh_host_key_policy', 'tofu')).lower()
         client = paramiko.SSHClient()
-        if policy_mode == 'auto':
-            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        elif policy_mode == 'strict':
-            client.load_system_host_keys()
-            if os.path.exists(self.known_hosts_path):
-                client.load_host_keys(self.known_hosts_path)
-            client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        else:
-            if os.path.exists(self.known_hosts_path):
-                try:
-                    client.load_host_keys(self.known_hosts_path)
-                except Exception:
-                    pass
-            client.set_missing_host_key_policy(TofuHostKeyPolicy(self.known_hosts_path))
+        try:
+            if policy_mode == 'auto':
+                client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            elif policy_mode == 'strict':
+                client.load_system_host_keys()
+                trusted = _load_trusted_host_keys(self.known_hosts_path)
+                for hostname in trusted:
+                    for key_type, key in trusted[hostname].items():
+                        client.get_host_keys().add(hostname, key_type, key)
+                client.set_missing_host_key_policy(paramiko.RejectPolicy())
+            else:
+                trusted = _load_trusted_host_keys(self.known_hosts_path)
+                for hostname in trusted:
+                    for key_type, key in trusted[hostname].items():
+                        client.get_host_keys().add(hostname, key_type, key)
+                client.set_missing_host_key_policy(TofuHostKeyPolicy(self.known_hosts_path))
 
-        use_keys = bool(not creds['password'] or creds['key_filename'])
-        connect_kwargs = {
-            'hostname': creds['host'],
-            'port': creds['port'],
-            'username': creds['username'],
-            'timeout': creds['timeout'],
-            'banner_timeout': creds['timeout'],
-            'auth_timeout': creds['timeout'],
-            'allow_agent': use_keys,
-            'look_for_keys': use_keys,
-        }
-        if creds['password']:
-            connect_kwargs['password'] = creds['password']
-        if creds['key_filename'] and os.path.exists(creds['key_filename']):
-            connect_kwargs['key_filename'] = creds['key_filename']
-        client.connect(**connect_kwargs)
-        transport = client.get_transport()
-        if transport:
-            transport.set_keepalive(30)
-        self.logger.info('节点 %s (%s) SSH 连接已建立', server_id, creds['host'])
-        return client
+            use_keys = bool(not creds['password'] or creds['key_filename'])
+            connect_kwargs = {
+                'hostname': creds['host'],
+                'port': creds['port'],
+                'username': creds['username'],
+                'timeout': creds['timeout'],
+                'banner_timeout': creds['timeout'],
+                'auth_timeout': creds['timeout'],
+                'allow_agent': use_keys,
+                'look_for_keys': use_keys,
+            }
+            if creds['password']:
+                connect_kwargs['password'] = creds['password']
+            if creds['key_filename'] and os.path.exists(creds['key_filename']):
+                connect_kwargs['key_filename'] = creds['key_filename']
+            client.connect(**connect_kwargs)
+            transport = client.get_transport()
+            if transport:
+                transport.set_keepalive(30)
+            self.logger.info('节点 %s (%s) SSH 连接已建立', server_id, creds['host'])
+            return client
+        except Exception:
+            try:
+                client.close()
+            except Exception:
+                pass
+            raise
 
     def get_client(self, server_id):
         with self.lock:
+            if self._closed:
+                raise paramiko.SSHException('SSH connection manager is closed')
+            generation = (self._generation, self._server_generations.get(server_id, 0))
             client = self.clients.get(server_id)
             if client:
                 transport = client.get_transport()
@@ -175,6 +238,9 @@ class SSHConnectionManager:
                     return client
         with self.get_connect_lock(server_id):
             with self.lock:
+                if (self._closed or generation !=
+                        (self._generation, self._server_generations.get(server_id, 0))):
+                    raise paramiko.SSHException('SSH connection request was cancelled')
                 client = self.clients.get(server_id)
                 if client:
                     transport = client.get_transport()
@@ -188,11 +254,21 @@ class SSHConnectionManager:
                     pass
             new_client = self._create_client(server_id)
             with self.lock:
-                self.clients[server_id] = new_client
+                cancelled = (self._closed or generation !=
+                             (self._generation, self._server_generations.get(server_id, 0)))
+                if not cancelled:
+                    self.clients[server_id] = new_client
+            if cancelled:
+                try:
+                    new_client.close()
+                except Exception:
+                    pass
+                raise paramiko.SSHException('SSH connection request was cancelled')
             return new_client
 
     def close(self, server_id):
         with self.lock:
+            self._server_generations[server_id] = self._server_generations.get(server_id, 0) + 1
             client = self.clients.pop(server_id, None)
         if client:
             try:
@@ -202,6 +278,8 @@ class SSHConnectionManager:
 
     def close_all(self):
         with self.lock:
+            self._closed = True
+            self._generation += 1
             clients = list(self.clients.values())
             self.clients.clear()
         for client in clients:
@@ -209,3 +287,8 @@ class SSHConnectionManager:
                 client.close()
             except Exception:
                 pass
+
+    def reopen(self):
+        """Allow a restarted collector to connect without reviving old requests."""
+        with self.lock:
+            self._closed = False

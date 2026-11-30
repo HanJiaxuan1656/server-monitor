@@ -10,8 +10,11 @@ import math
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
+
+from monitor_metrics import history_values, metric_value
 
 logger = logging.getLogger('server_monitor.storage')
 
@@ -19,11 +22,15 @@ _DB_PATH = ''
 _RETENTION_DAYS = 7
 _SAMPLE_INTERVAL = 10.0
 _last_written = {}
+_pending_writes = set()
 _event_seen = {}
 _latched = set()
 _lock = threading.Lock()
 _event_lock = threading.Lock()
 _initialized = False
+_migration_pending = False
+_sample_write_failed = False
+_MIGRATION_BATCH_SIZE = 5000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -34,7 +41,8 @@ CREATE TABLE IF NOT EXISTS samples (
     mem REAL,
     rx_bps REAL,
     tx_bps REAL,
-    gpu_json TEXT
+    gpu_json TEXT,
+    gpu_util_avg REAL
 );
 CREATE INDEX IF NOT EXISTS idx_samples_server_ts ON samples(server_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples(ts_ms);
@@ -68,6 +76,7 @@ CREATE TABLE IF NOT EXISTS gpu_procs (
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_server_ts ON gpu_procs(server_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_ts ON gpu_procs(ts_ms);
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_key ON gpu_procs(server_id, gpu_index, pid, ts_ms DESC);
+CREATE TABLE IF NOT EXISTS storage_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 
@@ -96,11 +105,17 @@ def _execute(query, params=(), fetch=False):
 def init_storage(cfg, base_dir):
     """初始化数据库；失败时降级为不持久化，返回数据库路径或 None。"""
     global _DB_PATH, _RETENTION_DAYS, _SAMPLE_INTERVAL, _initialized
+    global _migration_pending, _sample_write_failed
     cfg = cfg or {}
+    _initialized = False
+    _sample_write_failed = False
     try:
-        _DB_PATH = os.path.abspath(os.path.expanduser(
+        db_path = os.path.abspath(os.path.expanduser(
             str(cfg.get('storage_path') or os.path.join(base_dir, 'monitor.db'))
         ))
+        if db_path != _DB_PATH:
+            _migration_pending = False
+        _DB_PATH = db_path
         _RETENTION_DAYS = max(1, int(cfg.get('history_retention_days', 7)))
         _SAMPLE_INTERVAL = max(1.0, float(cfg.get('storage_interval', 10)))
         parent = os.path.dirname(_DB_PATH)
@@ -108,11 +123,27 @@ def init_storage(cfg, base_dir):
             os.makedirs(parent, exist_ok=True)
         conn = _connect()
         try:
+            sample_cols = {r['name'] for r in conn.execute('PRAGMA table_info(samples)')}
+            if sample_cols and 'gpu_util_avg' not in sample_cols:
+                _migration_pending = True
+                _backup_before_migration(conn)
+            elif sample_cols:
+                meta_exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_meta'").fetchone()
+                complete = None
+                if meta_exists:
+                    complete = conn.execute(
+                        "SELECT value FROM storage_meta WHERE key='gpu_avg_complete'").fetchone()
+                _migration_pending = not bool(complete)
+            else:
+                _migration_pending = False
             conn.executescript(SCHEMA)
             cols = {r['name'] for r in conn.execute('PRAGMA table_info(events)').fetchall()}
             if 'resolved' not in cols:
                 conn.execute('ALTER TABLE events ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0')
             conn.commit()
+            _migrate_gpu_averages(conn)
+            _migration_pending = False
         finally:
             conn.close()
         cleanup()
@@ -124,6 +155,74 @@ def init_storage(cfg, base_dir):
         _initialized = False
         logger.warning('历史存储不可用，已降级为仅内存模式: %s', exc)
         return None
+
+
+def _backup_before_migration(conn):
+    """Back up legacy data with SQLite's consistent snapshot API before ALTER."""
+    fd, backup_path = tempfile.mkstemp(
+        prefix=os.path.basename(_DB_PATH) + '.bak-gpu-quality-v1-',
+        dir=os.path.dirname(_DB_PATH),
+    )
+    try:
+        os.close(fd)
+        target = sqlite3.connect(backup_path)
+        try:
+            conn.backup(target)
+            # The archived snapshot is standalone, even when the source uses WAL.
+            target.execute('PRAGMA journal_mode=DELETE')
+        finally:
+            target.close()
+    except Exception:
+        os.unlink(backup_path)
+        raise
+    logger.info('升级前数据库备份: %s', backup_path)
+
+
+def _legacy_gpu_average(encoded):
+    try:
+        gpus = json.loads(encoded or '[]')
+        if not isinstance(gpus, list):
+            return None
+        values = [metric_value(gpu.get('util'), maximum=100) for gpu in gpus
+                  if isinstance(gpu, dict)]
+        known = [value for value in values if value is not None]
+        return sum(known) / len(known) if known else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _migrate_gpu_averages(conn):
+    """Resume backfill from the last committed batch, without rewriting old zeroes."""
+    cols = {r['name'] for r in conn.execute('PRAGMA table_info(samples)')}
+    if 'gpu_util_avg' not in cols:
+        with conn:
+            conn.execute('ALTER TABLE samples ADD COLUMN gpu_util_avg REAL')
+    complete = conn.execute(
+        "SELECT value FROM storage_meta WHERE key = 'gpu_avg_complete'").fetchone()
+    if not complete:
+        cursor_row = conn.execute(
+            "SELECT value FROM storage_meta WHERE key = 'gpu_avg_cursor'").fetchone()
+        cursor = int(cursor_row['value']) if cursor_row else 0
+        while True:
+            rows = conn.execute(
+                'SELECT id,gpu_json FROM samples WHERE id > ? ORDER BY id LIMIT ?',
+                (cursor, _MIGRATION_BATCH_SIZE),
+            ).fetchall()
+            if not rows:
+                break
+            with conn:
+                conn.executemany('UPDATE samples SET gpu_util_avg = ? WHERE id = ?',
+                                 [(_legacy_gpu_average(row['gpu_json']), row['id']) for row in rows])
+                cursor = rows[-1]['id']
+                conn.execute(
+                    "INSERT OR REPLACE INTO storage_meta(key,value) VALUES ('gpu_avg_cursor',?)",
+                    (str(cursor),))
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO storage_meta(key,value) VALUES ('gpu_avg_complete','1')")
+    with conn:
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_samples_quality '
+                     'ON samples(server_id,ts_ms,id,cpu,mem,gpu_util_avg)')
 
 
 def cleanup():
@@ -146,37 +245,19 @@ def cleanup():
 
 def record_sample(server_id, data, now_mono=None):
     """按 storage_interval 节流后写入一条采样；返回是否实际写入。"""
+    global _sample_write_failed
     if not _initialized:
         return False
     now_mono = time.monotonic() if now_mono is None else now_mono
     with _lock:
-        if now_mono - _last_written.get(server_id, 0.0) < _SAMPLE_INTERVAL:
+        last_written = _last_written.get(server_id)
+        if (server_id in _pending_writes
+                or (last_written is not None and now_mono - last_written < _SAMPLE_INTERVAL)):
             return False
-        _last_written[server_id] = now_mono
+        _pending_writes.add(server_id)
     try:
         ts_ms = int(data.get('timestamp_ms') or time.time() * 1000)
-        gpus = [
-            {
-                'index': g.get('index'),
-                'util': g.get('utilization'),
-                'temp': g.get('temperature'),
-                'mem_pct': round(g.get('memory_used', 0) / g.get('memory_total', 1) * 100, 1)
-                if g.get('memory_total') else 0.0,
-            }
-            for g in data.get('gpus', [])
-        ]
-        _execute(
-            'INSERT INTO samples (server_id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json) '
-            'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            (
-                server_id, ts_ms,
-                float(data.get('cpu', {}).get('usage', 0) or 0),
-                float(data.get('memory', {}).get('percent', 0) or 0),
-                float(data.get('network', {}).get('rx_bps', 0) or 0),
-                float(data.get('network', {}).get('tx_bps', 0) or 0),
-                json.dumps(gpus, ensure_ascii=False),
-            ),
-        )
+        readings = history_values(data)
         procs = []
         for g in data.get('gpus', []):
             for p in (g.get('processes') or []):
@@ -187,17 +268,36 @@ def record_sample(server_id, data, now_mono=None):
                     float(p.get('cpu_percent') or 0), float(p.get('mem_percent') or 0),
                     str(p.get('cwd') or ''), str(p.get('command') or ''),
                 ))
-        if procs:
-            _execute(
-                'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
-                'type, cpu_percent, mem_percent, cwd, cmd) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                procs,
-            )
+        conn = _connect()
+        try:
+            with conn:
+                conn.execute(
+                    'INSERT INTO samples (server_id, ts_ms, cpu, mem, rx_bps, tx_bps, '
+                    'gpu_json, gpu_util_avg) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                    (server_id, ts_ms, readings['cpu'], readings['mem'], readings['rx_bps'],
+                     readings['tx_bps'], json.dumps(readings['gpus'], ensure_ascii=False, allow_nan=False),
+                     readings['gpu_util_avg']),
+                )
+                if procs:
+                    conn.executemany(
+                        'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
+                        'type, cpu_percent, mem_percent, cwd, cmd) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', procs,
+                    )
+        finally:
+            conn.close()
+        with _lock:
+            _last_written[server_id] = now_mono
+            _sample_write_failed = False
         return True
     except Exception as exc:
+        with _lock:
+            _sample_write_failed = True
         logger.warning('写入节点 %s 采样失败: %s', server_id, exc)
         return False
+    finally:
+        with _lock:
+            _pending_writes.discard(server_id)
 
 
 def add_event(server_id, level, kind, message, dedup_seconds=300,
@@ -304,13 +404,95 @@ def get_history(server_id, hours=24, limit=2000):
         return []
 
 
-def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False):
-    """先用覆盖索引选取采样 ID，仅为最终抽样点读取宽行与解析 JSON。"""
-    empty = {'points': [], 'total': 0}
+def _history_selection(rows, max_points, start_ms, end_ms):
+    """Select per-time-bucket extrema within a strict response point budget."""
+    count = len(rows)
+    if count <= max_points:
+        return list(range(count))
+    if max_points == 1:
+        return [count - 1]
+    if max_points == 2:
+        return [0, count - 1]
+    selected = {0, count - 1}
+    series = ('cpu', 'mem', 'gpu_util_avg')
+    if max_points < 8:
+        # Small caller budgets prioritize the three peaks before the valleys.
+        for highest in (True, False):
+            for key in series:
+                known = [i for i, row in enumerate(rows)
+                         if metric_value(row[key], maximum=100) is not None]
+                if known:
+                    extreme = (max if highest else min)(known, key=lambda i: rows[i][key])
+                    selected.add(extreme)
+                    if len(selected) >= max_points:
+                        return sorted(selected)
+    else:
+        bucket_count = max(1, (max_points - 2) // (2 * len(series)))
+        buckets = [{} for _ in range(bucket_count)]
+        span = max(1, end_ms - start_ms + 1)
+        for index, row in enumerate(rows):
+            bucket_id = min(bucket_count - 1, max(0,
+                (row['ts_ms'] - start_ms) * bucket_count // span))
+            bucket = buckets[bucket_id]
+            for key in series:
+                value = metric_value(row[key], maximum=100)
+                if value is None:
+                    continue
+                low, high = bucket.get(key, (index, index))
+                if value < rows[low][key]:
+                    low = index
+                if value > rows[high][key]:
+                    high = index
+                bucket[key] = (low, high)
+        for bucket in buckets:
+            for low, high in bucket.values():
+                selected.update((low, high))
+    # Flat series produce fewer extrema. Fill the remaining budget at spread-out
+    # positions, without ever replacing a chosen peak, valley or endpoint.
+    for index in (i * (count - 1) // (max_points - 1) for i in range(max_points)):
+        if len(selected) == max_points:
+            break
+        selected.add(index)
+    if len(selected) < max_points:
+        for index in range(count):
+            selected.add(index)
+            if len(selected) == max_points:
+                break
+    return sorted(selected)
+
+
+def _history_segments(rows, gap_ms):
+    """Identify real interruptions before decimation hides their source rows."""
+    series = {'cpu': 'cpu', 'mem': 'mem', 'gpu': 'gpu_util_avg'}
+    counters = dict.fromkeys(series, 0)
+    previous_valid = dict.fromkeys(series, False)
+    previous_time = None
+    segments = []
+    for row in rows:
+        gap = previous_time is not None and row['ts_ms'] - previous_time > gap_ms
+        point_segments = {}
+        for name, key in series.items():
+            valid = metric_value(row[key], maximum=100) is not None
+            if valid and (gap or not previous_valid[name]):
+                counters[name] += 1
+            point_segments[name] = counters[name] if valid else None
+            previous_valid[name] = valid
+        previous_time = row['ts_ms']
+        segments.append(point_segments)
+    return segments
+
+
+def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False,
+                     poll_interval=1):
+    """Read narrow quality rows first; decode only the selected extrema's JSON."""
+    end_ms = int(time.time() * 1000)
+    start_ms = int(end_ms - max(0.1, float(hours)) * 3600 * 1000)
+    interval_ms = int(max(_SAMPLE_INTERVAL, float(poll_interval), 1) * 1000)
+    empty = {'points': [], 'total': 0, 'start_ms': start_ms, 'end_ms': end_ms,
+             'sample_interval_ms': interval_ms}
     if not _initialized:
         return empty
     try:
-        since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
         max_points = max(1, int(max_points))
         conn = _connect()
         try:
@@ -318,42 +500,44 @@ def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_e
             # 即使遇到并发清理或采样写入，仍来自同一个数据库快照。
             with conn:
                 conn.execute('BEGIN')
-                ids = [row['id'] for row in conn.execute(
-                    'SELECT id FROM samples WHERE server_id = ? AND ts_ms >= ? '
-                    'ORDER BY ts_ms DESC LIMIT ?',
-                    (server_id, since, int(limit)),
+                narrow_rows = [dict(row) for row in conn.execute(
+                    'SELECT id,ts_ms,cpu,mem,gpu_util_avg FROM samples INDEXED BY idx_samples_quality '
+                    'WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ? '
+                    'ORDER BY ts_ms DESC,id DESC LIMIT ?',
+                    (server_id, start_ms, end_ms, max(0, int(limit))),
                 ).fetchall()]
-                total = len(ids)
-                if not ids:
+                total = len(narrow_rows)
+                if not narrow_rows:
                     return empty
-                ids.reverse()
-                if total > max_points:
-                    if max_points == 1:
-                        ids = [ids[-1]]
-                    else:
-                        ids = [ids[(i * (total - 1)) // (max_points - 1)]
-                               for i in range(max_points)]
+                narrow_rows.reverse()
+                segments = _history_segments(narrow_rows, 3 * interval_ms)
+                selected = _history_selection(narrow_rows, max_points, start_ms, end_ms)
+                ids = [narrow_rows[index]['id'] for index in selected]
                 rows_by_id = {}
                 # 保留对 SQLite 默认 999 个绑定变量上限的兼容。
                 for start in range(0, len(ids), 900):
                     batch = ids[start:start + 900]
                     placeholders = ','.join('?' for _ in batch)
                     rows = conn.execute(
-                        'SELECT id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json '
+                        'SELECT id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json, gpu_util_avg '
                         'FROM samples WHERE id IN (' + placeholders + ')', batch,
                     ).fetchall()
                     for row in rows:
                         point = dict(row)
                         rows_by_id[point.pop('id')] = point
                 points = [rows_by_id[sample_id] for sample_id in ids]
+                for point, selected_index in zip(points, selected):
+                    point['segments'] = segments[selected_index]
         finally:
             conn.close()
         for point in points:
             try:
                 point['gpus'] = json.loads(point.pop('gpu_json') or '[]')
+                if not isinstance(point['gpus'], list):
+                    point['gpus'] = []
             except Exception:
                 point['gpus'] = []
-        return {'points': points, 'total': total}
+        return {**empty, 'points': points, 'total': total}
     except Exception as exc:
         logger.warning('读取抽样历史失败: %s', exc)
         if raise_on_error:
@@ -514,12 +698,16 @@ def ack_events():
 
 
 def stats():
+    """Separate initialized storage from its current read/write availability."""
+    status = {'enabled': _initialized, 'available': False,
+              'migration_pending': _migration_pending}
     if not _initialized:
-        return {'enabled': False}
+        return status
     try:
         s = _execute('SELECT COUNT(*) AS n FROM samples', (), fetch=True)[0]['n']
         e = _execute('SELECT COUNT(*) AS n FROM events', (), fetch=True)[0]['n']
-        return {'enabled': True, 'path': _DB_PATH, 'samples': s, 'events': e,
+        return {**status, 'available': not _sample_write_failed,
+                'path': _DB_PATH, 'samples': s, 'events': e,
                 'retention_days': _RETENTION_DAYS}
     except Exception:
-        return {'enabled': False}
+        return status

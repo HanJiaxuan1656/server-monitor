@@ -19,8 +19,9 @@ def history_db(tmp_path, monkeypatch):
 
 def _insert(rows):
     storage._execute(
-        'INSERT INTO samples (server_id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json) '
-        'VALUES (?, ?, ?, 20, 30, 40, ?)', rows,
+        'INSERT INTO samples (server_id, ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json, gpu_util_avg) '
+        'VALUES (?, ?, ?, 20, 30, 40, ?, ?)',
+        [(*row, storage._legacy_gpu_average(row[-1])) for row in rows],
     )
 
 
@@ -34,7 +35,7 @@ def _observe_connections(monkeypatch, on_ids=None, variable_limit=None, fail_wid
             if fail_wide and 'SELECT' in sql.upper() and 'gpu_json' in sql:
                 raise sqlite3.OperationalError('wide-row read failed')
             cursor = super().execute(sql, parameters)
-            if on_ids is not None and sql.lstrip().upper().startswith('SELECT ID FROM SAMPLES'):
+            if on_ids is not None and sql.lstrip().upper().startswith('SELECT ID,TS_MS,CPU,MEM,GPU_UTIL_AVG FROM SAMPLES'):
                 on_ids()
             return cursor
 
@@ -58,7 +59,7 @@ def _observe_connections(monkeypatch, on_ids=None, variable_limit=None, fail_wid
 
 def test_dense_history_decodes_only_the_selected_120_points(history_db, monkeypatch):
     now = history_db
-    _insert([('n1', now - 200_000 + i * 10, i, '[{"index":0,"util":42}]')
+    _insert([('n1', now - 200_000 + i * 10, i % 101, '[{"index":0,"util":42}]')
              for i in range(20_001)])
     _insert([('other', now, -1, '[]'), ('n1', now - 4_000_000, -2, '[]')])
     decoded = []
@@ -74,7 +75,9 @@ def test_dense_history_decodes_only_the_selected_120_points(history_db, monkeypa
     assert page['total'] == 20_001
     assert len(page['points']) == 120
     assert len(decoded) == 120
-    assert [page['points'][i]['cpu'] for i in (0, 1, -1)] == [0, 168, 20_000]
+    assert page['points'][0]['cpu'] == 0
+    assert page['points'][-1]['cpu'] == 20_000 % 101
+    assert max(point['cpu'] for point in page['points']) == 100
     assert page['points'][0]['ts_ms'] == now - 200_000
     assert page['points'][-1]['ts_ms'] == now
     assert all(point['gpus'] == [{'index': 0, 'util': 42}] for point in page['points'])
@@ -107,13 +110,15 @@ def test_history_sampling_preserves_latest_limit_ties_and_row_order(
 
 
 def test_history_empty_uninitialized_and_bad_json_keep_safe_values(history_db, monkeypatch):
-    assert storage.get_history_page('missing', raise_on_error=True) == {'points': [], 'total': 0}
+    empty = storage.get_history_page('missing', raise_on_error=True)
+    assert empty['points'] == [] and empty['total'] == 0
+    assert empty['start_ms'] < empty['end_ms'] == history_db
     _insert([('n1', history_db - 2, 1, 'broken'), ('n1', history_db - 1, 2, ''),
              ('n1', history_db, 3, '[{"util":7}]')])
     page = storage.get_history_page('n1')
     assert [point['gpus'] for point in page['points']] == [[], [], [{'util': 7}]]
     monkeypatch.setattr(storage, '_initialized', False)
-    assert storage.get_history_page('n1', raise_on_error=True) == {'points': [], 'total': 0}
+    assert storage.get_history_page('n1', raise_on_error=True) == empty
 
 
 def test_large_response_batches_selected_ids_below_sqlite_variable_limit(history_db, monkeypatch):
@@ -161,6 +166,8 @@ def test_history_query_failure_closes_connection_and_can_propagate(
         with pytest.raises(sqlite3.OperationalError, match='wide-row read failed'):
             storage.get_history_page('n1', raise_on_error=True)
     else:
-        assert storage.get_history_page('n1') == {'points': [], 'total': 0}
+        empty = storage.get_history_page('n1')
+        assert empty['points'] == [] and empty['total'] == 0
+        assert empty['start_ms'] < empty['end_ms'] == history_db
     assert len(opened) == 1
     assert opened[0].closed

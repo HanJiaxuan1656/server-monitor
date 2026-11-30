@@ -26,20 +26,22 @@ def _install_server(monkeypatch, server_id='n1'):
     monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
 
 
-def test_history_defaults_to_about_120_points_and_honors_max_points(monkeypatch):
+def test_history_forwards_point_budgets_and_preserves_storage_selected_extrema(monkeypatch):
     _install_server(monkeypatch)
-    all_points = [{'ts_ms': i} for i in range(1000)]
-    monkeypatch.setattr(monitor_app.storage, 'get_history_page',
-                        lambda *a, **kw: {'points': all_points, 'total': len(all_points)}, raising=False)
+    selected = [{'ts_ms': 0, 'cpu': 0}, {'ts_ms': 1, 'cpu': 100}, {'ts_ms': 999, 'cpu': 0}]
+    calls = []
+    def page(server_id, **kwargs):
+        calls.append(kwargs['max_points'])
+        return {'points': selected, 'total': 1000, 'start_ms': 0, 'end_ms': 1000,
+                'sample_interval_ms': 10}
+    monkeypatch.setattr(monitor_app.storage, 'get_history_page', page)
     with monitor_app.app.test_client() as client:
-        default = client.get('/api/history/n1').get_json()['points']
-        requested = client.get('/api/history/n1?max_points=50').get_json()['points']
-
-    assert len(default) <= 120
-    assert default[0]['ts_ms'] == 0
-    assert default[-1]['ts_ms'] == 999
-    assert len(requested) <= 50
-    assert requested[-1]['ts_ms'] == 999
+        default = client.get('/api/history/n1').get_json()
+        requested = client.get('/api/history/n1?max_points=50').get_json()
+    assert calls == [120, 50]
+    assert default['points'] == requested['points'] == selected
+    assert default['total'] == 1000
+    assert (default['start_ms'], default['end_ms'], default['sample_interval_ms']) == (0, 1000, 10)
 
 
 def test_history_exposes_storage_and_sampling_timings(monkeypatch):
@@ -66,7 +68,7 @@ def test_history_api_requests_bounded_storage_page_and_preserves_full_count(monk
         response = client.get('/api/history/n1?hours=360&max_points=80')
 
     assert calls == [('n1', {'hours': 360.0, 'limit': 129720, 'max_points': 80,
-                            'raise_on_error': True})]
+                            'raise_on_error': True, 'poll_interval': 1})]
     payload = response.get_json()
     assert payload['total'] == 100000
     assert payload['points'] == [{'ts_ms': 1}, {'ts_ms': 100000}]
@@ -159,13 +161,16 @@ def test_gzip_respects_accept_encoding_refusals(accept_encoding):
 @pytest.mark.parametrize('raw,maximum', [('invalid', 120), ('0', 1), ('-1', 1), ('9999999', 1200)])
 def test_history_max_points_normalizes_untrusted_limits(monkeypatch, raw, maximum):
     _install_server(monkeypatch)
-    monkeypatch.setattr(monitor_app.storage, 'get_history_page',
-                        lambda *a, **kw: {'points': [{'ts_ms': i} for i in range(2000)],
-                                         'total': 2000}, raising=False)
+    calls = []
+    def page(server_id, **kwargs):
+        calls.append(kwargs['max_points'])
+        return {'points': [{'ts_ms': 1999}], 'total': 2000}
+    monkeypatch.setattr(monitor_app.storage, 'get_history_page', page)
     with monitor_app.app.test_client() as client:
         payload = client.get('/api/history/n1?max_points=' + raw).get_json()
-    assert len(payload['points']) == maximum
-    assert payload['points'][-1]['ts_ms'] == 1999
+    assert calls == [maximum]
+    assert payload['max_points'] == maximum
+    assert payload['points'] == [{'ts_ms': 1999}]
 
 
 def test_gpu_usage_cache_keys_queries_and_expires_after_about_15_seconds(monkeypatch):

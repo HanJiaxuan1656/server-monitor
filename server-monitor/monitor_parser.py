@@ -8,6 +8,8 @@ import math
 import re
 import time
 
+from monitor_metrics import gpu_memory_values, metric_value
+
 MONTH_MAP = {
     'Jan': '01', 'Feb': '02', 'Mar': '03', 'Apr': '04',
     'May': '05', 'Jun': '06', 'Jul': '07', 'Aug': '08',
@@ -510,7 +512,8 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
             gpu_by_idx[gpu_idx]['processes'].append(proc)
 
     for g in data['gpus']:
-        g['free'] = is_gpu_free(g)
+        g['allocation_state'] = gpu_allocation_state(g)
+        g['free'] = g['allocation_state'] == 'free'
 
     # 在线用户
     data['users'] = parse_users(sec.get('w', []), sec.get('who', []))
@@ -526,12 +529,16 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
 
 def is_gpu_free(gpu):
     """判定单张 GPU 是否处于空闲可分配状态。"""
-    if gpu.get('processes'):
-        return False
-    if (gpu.get('utilization') or 0) > GPU_FREE_UTIL_THRESHOLD:
-        return False
-    mem_total = gpu.get('memory_total') or 0
-    mem_used = gpu.get('memory_used') or 0
-    if mem_total > 0 and (mem_used / mem_total) >= GPU_FREE_MEM_RATIO:
-        return False
-    return True
+    return gpu_allocation_state(gpu) == 'free'
+
+
+def gpu_allocation_state(gpu):
+    """Unknown readings cannot establish that a GPU is safe to allocate."""
+    util = metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100)
+    used, total = gpu_memory_values(gpu)
+    if util is None or total is None:
+        return 'unknown'
+    if (gpu.get('processes') or util > GPU_FREE_UTIL_THRESHOLD
+            or used / total >= GPU_FREE_MEM_RATIO):
+        return 'busy'
+    return 'free'

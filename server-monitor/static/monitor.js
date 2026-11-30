@@ -2,6 +2,30 @@ const nativeFetch = window.fetch.bind(window);
 const OFFLINE_RETRY_SEC = Number((document.querySelector('meta[name="offline-retry"]') || {}).content) || 30;
 let eventsOpen = false;
 
+// Keep missing/invalid readings distinct from a measured zero.
+function metricValue(value, valid = true) {
+  if (valid === false || value === null || value === undefined || value === '' || typeof value === 'boolean') return null;
+  const number = Number(value);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+function percentText(value) {
+  const number = metricValue(value);
+  return number === null ? '未知' : number + '%';
+}
+function gpuMemoryPercent(gpu) {
+  const used = metricValue(gpu.memory_used, gpu.memory_valid);
+  const total = metricValue(gpu.memory_total, gpu.memory_valid);
+  return used === null || total === null || total <= 0 || used > total ? null : Math.round(used / total * 100);
+}
+function gpuMemoryText(gpu) {
+  const pct = gpuMemoryPercent(gpu);
+  return pct === null ? '未知' : `${gpu.memory_used} / ${gpu.memory_total} MiB (${pct}%)`;
+}
+function meanMetric(values) {
+  const valid = values.map(value => metricValue(value)).filter(value => value !== null);
+  return valid.length ? valid.reduce((sum, value) => sum + value, 0) / valid.length : null;
+}
+
 function csrfToken() {
   const meta = document.querySelector('meta[name="csrf-token"]');
   return meta ? meta.content : '';
@@ -117,11 +141,18 @@ function renderEvents(payload) {
   ).join('');
 }
 
-async function refreshEvents() {
+async function refreshEvents(options = {}) {
+  if (eventsRequest) return;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener('abort', cancel, { once: true });
+  }
+  eventsRequest = controller;
   try {
-    const res = await apiFetch('/api/events?limit=2000');
-    if (!res.ok) return;
-    const payload = await res.json();
+    const payload = await apiFetchJson('/api/events?limit=2000', { signal: controller.signal });
+    if (controller.signal.aborted) return;
     const all = payload.events || [];
     // 右上角面板：有未读就全部展示未读；全读后只展示最近 5 条
     const unreadList = all.filter(e => !Number(e.acknowledged));
@@ -131,7 +162,10 @@ async function refreshEvents() {
     });
     // 集群总览：警告区域显示全部事件（含已读）
     renderOverviewEvents(payload);
-  } catch (_) {}
+  } catch (_) {} finally {
+    if (options.signal) options.signal.removeEventListener('abort', cancel);
+    if (eventsRequest === controller) eventsRequest = null;
+  }
 }
 
 function toggleAlertPanel(force) {
@@ -171,12 +205,25 @@ let gpuUsageRequest = null;
 const gpuUsageResponseCache = new Map();
 let lastGpuUsageItems = [];
 let servers = {};
+let summaryRequestVersion = 0;
+let summaryAppliedVersion = 0;
 let cache = {};
+const detailResponseVersions = new Map();
 let probing = new Set();
+const nodeRefreshRequests = new Map();
+const manualRefreshRequests = new Map();
+const refreshQueryControllers = new Set();
+const pageVisibleWaiters = new Set();
 let isFetching = false;
 let autoRefresh = true;
 let pollIntervalMs = 1000;
 let autoTimer = null;
+const autoTimers = new Map();
+const autoControllers = new Map();
+let lastHistoryMeta = {};
+let mainRequest = null;
+let eventsRequest = null;
+let pollingEpoch = 0;
 let switchEpoch = 0;
 let consecutiveErrors = 0;
 
@@ -208,19 +255,20 @@ const ICONS = {
 
 document.addEventListener('DOMContentLoaded', () => {
   initDelegates();
-  fetchAll();
   startAutoRefresh();
-  refreshEvents();
-  setInterval(refreshEvents, 10000);
-  setInterval(() => { if (current !== OVERVIEW_ID) loadHistory(); }, 30000);
-  setInterval(() => { if (current !== OVERVIEW_ID) loadGpuUsage(); }, 60000);
+  refreshPageResources();
   window.addEventListener('resize', updateTabIndicator);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      refreshQueryControllers.forEach(controller => controller.abort());
       stopAutoRefresh();
-    } else if (autoRefresh) {
-      fetchAll();
-      startAutoRefresh();
+    } else {
+      pageVisibleWaiters.forEach(resolve => resolve());
+      pageVisibleWaiters.clear();
+      if (autoRefresh) {
+        startAutoRefresh();
+        refreshPageResources();
+      }
     }
   });
 });
@@ -363,14 +411,50 @@ function copyText(text, label) {
 
 function startAutoRefresh() {
   stopAutoRefresh();
-  autoTimer = setInterval(fetchAll, pollIntervalMs);
+  if (!autoRefresh || document.hidden) return;
+  const epoch = pollingEpoch;
+  const tasks = [
+    ['main', () => pollIntervalMs, signal => fetchAll({ signal, automatic: true })],
+    ['events', () => 10000, signal => refreshEvents({ signal })],
+    ['history', () => 30000, signal => loadHistory(false, { signal })],
+    ['gpuUsage', () => 60000, signal => loadGpuUsage(false, { signal })],
+  ];
+  tasks.forEach(([kind, delay, run]) => {
+    const schedule = () => {
+      if (epoch !== pollingEpoch || !autoRefresh || document.hidden) return;
+      autoTimers.set(kind, setTimeout(async () => {
+        autoTimers.delete(kind);
+        if (epoch !== pollingEpoch || !autoRefresh || document.hidden) return;
+        const controller = new AbortController();
+        autoControllers.set(kind, controller);
+        try { await run(controller.signal); } finally {
+          if (autoControllers.get(kind) === controller) autoControllers.delete(kind);
+          schedule();
+        }
+      }, delay()));
+    };
+    schedule();
+  });
 }
 
 function stopAutoRefresh() {
-  if (autoTimer) {
-    clearInterval(autoTimer);
-    autoTimer = null;
-  }
+  pollingEpoch++;
+  autoTimers.forEach(timer => clearTimeout(timer));
+  autoTimers.clear();
+  autoControllers.forEach(controller => controller.abort());
+  autoControllers.clear();
+  if (mainRequest && mainRequest.automatic) { mainRequest.controller.abort(); mainRequest = null; isFetching = false; }
+  if (eventsRequest) eventsRequest.abort();
+  abortRangeRequest('history');
+  abortRangeRequest('gpuUsage');
+  autoTimer = null;
+}
+
+function refreshPageResources() {
+  if (!autoRefresh || document.hidden) return;
+  fetchAll({ automatic: true });
+  refreshEvents();
+  if (current !== OVERVIEW_ID) { loadHistory(true); loadGpuUsage(true); }
 }
 
 function toggleAutoRefresh() {
@@ -381,7 +465,7 @@ function toggleAutoRefresh() {
   const label = document.getElementById('refreshStatusLabel');
   if (autoRefresh) {
     startAutoRefresh();
-    fetchAll();
+    refreshPageResources();
     btn.className = 'toggle-refresh-btn ripple-btn on';
     btn.textContent = '⏸ 暂停';
     btn.title = '暂停自动实时刷新';
@@ -430,15 +514,30 @@ function pickInitialServer() {
   return OVERVIEW_ID;
 }
 
-async function fetchAll() {
+async function refreshServerSummary(options = {}) {
+  const version = ++summaryRequestVersion;
+  const payload = await apiFetchJson('/api/servers', options);
+  if ((options.signal && options.signal.aborted) || version < summaryAppliedVersion) return false;
+  servers = payload;
+  summaryAppliedVersion = version;
+  return true;
+}
+
+async function fetchAll(options = {}) {
   if (isFetching) return;
   isFetching = true;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener('abort', cancel, { once: true });
+  }
+  const activeRequest = { controller, automatic: Boolean(options.automatic) };
+  mainRequest = activeRequest;
   const reqTarget = current;
   const reqEpoch = switchEpoch;
   try {
-    const srvRes = await apiFetch('/api/servers');
-    if (!srvRes.ok) throw new Error(`HTTP ${srvRes.status}`);
-    servers = await srvRes.json();
+    if (!await refreshServerSummary({ signal: controller.signal })) return;
 
     // 若配置的节点只有一个且当前仍是概览，自动切入该单机节点
     if (current === OVERVIEW_ID && Object.keys(servers).length === 1) {
@@ -458,10 +557,10 @@ async function fetchAll() {
       }
     } else {
       const targetId = current;
-      const dataRes = await apiFetch(`/api/server/${encodeURIComponent(targetId)}`);
-      if (!dataRes.ok) throw new Error(`HTTP ${dataRes.status}`);
-      const data = await dataRes.json();
-      cache[targetId] = data;
+      const detailVersion = detailResponseVersions.get(targetId) || 0;
+      const data = await apiFetchJson(`/api/server/${encodeURIComponent(targetId)}`, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      if (!storeServerDetail(targetId, data, detailVersion)) return;
       if (targetId === current && reqEpoch === switchEpoch) {
         renderDashboard(data);
         document.getElementById('lastUpdate').textContent = data.timestamp || '--:--:--';
@@ -470,10 +569,12 @@ async function fetchAll() {
     }
     setConnectionError(false);
   } catch (e) {
+    if (controller.signal.aborted || (e && e.name === 'AbortError')) return;
     console.error(e);
     setConnectionError(true);
   } finally {
-    isFetching = false;
+    if (options.signal) options.signal.removeEventListener('abort', cancel);
+    if (mainRequest === activeRequest) { mainRequest = null; isFetching = false; }
   }
 }
 
@@ -486,62 +587,129 @@ function setRefreshBtnState(isLoading) {
   txt.textContent = isLoading ? '探测中...' : '刷新';
 }
 
-async function manualRefresh(targetId = current) {
-  if (targetId === OVERVIEW_ID) {
-    const ids = Object.keys(servers);
-    if (!ids.length) return;
-    setRefreshBtnState(true);
-    try {
-      await Promise.all(ids.map(id => apiFetch(`/api/server/${encodeURIComponent(id)}/refresh`, { method: 'POST' })));
-      await fetchAll();
-      showToast('已探测全部节点');
-    } catch (e) {
-      console.error(e);
-      setConnectionError(true);
-    } finally {
-      setRefreshBtnState(false);
-    }
-    return;
-  }
+function syncRefreshButtonState() {
+  setRefreshBtnState(manualRefreshRequests.size > 0
+    || (current === OVERVIEW_ID ? probing.size > 0 : probing.has(current)));
+}
 
-  if (probing.has(targetId)) return;
-  probing.add(targetId);
-  if (targetId === current) setRefreshBtnState(true);
-  const offBtn = document.getElementById(`probeBtn-${targetId}`);
-  if (offBtn) {
-    offBtn.disabled = true;
-    offBtn.textContent = '正在探测...';
+function storeServerDetail(targetId, data, expectedVersion) {
+  const previous = cache[targetId];
+  const watermark = data.refresh && data.refresh.completed_id;
+  const previousWatermark = previous && previous.refresh && previous.refresh.completed_id;
+  if (Number.isInteger(watermark) && Number.isInteger(previousWatermark) && watermark < previousWatermark) return false;
+  const version = detailResponseVersions.get(targetId) || 0;
+  if (expectedVersion !== undefined && expectedVersion !== version) return false;
+  cache[targetId] = data;
+  detailResponseVersions.set(targetId, version + 1);
+  return true;
+}
+
+function pauseDelay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function readVisibleRefreshResult(url, fetchResult) {
+  while (true) {
+    if (document.hidden) {
+      await new Promise(resolve => pageVisibleWaiters.add(resolve));
+      continue;
+    }
+    const controller = new AbortController();
+    refreshQueryControllers.add(controller);
+    try {
+      const payload = fetchResult ? await fetchResult(controller.signal)
+        : await apiFetchJson(url, { signal: controller.signal });
+      if (!controller.signal.aborted && !document.hidden) return payload;
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      refreshQueryControllers.delete(controller);
+    }
   }
+}
+
+function requestNodeRefresh(targetId) {
+  if (nodeRefreshRequests.has(targetId)) return nodeRefreshRequests.get(targetId);
+  const request = performNodeRefresh(targetId).finally(() => {
+    nodeRefreshRequests.delete(targetId);
+    syncRefreshButtonState();
+  });
+  nodeRefreshRequests.set(targetId, request);
+  syncRefreshButtonState();
+  return request;
+}
+
+async function performNodeRefresh(targetId) {
+  probing.add(targetId);
+  const offBtn = document.getElementById('probeBtn-' + targetId);
+  if (offBtn) { offBtn.disabled = true; offBtn.textContent = '正在探测...'; }
   try {
-    const [dataRes, srvRes] = await Promise.all([
-      apiFetch(`/api/server/${encodeURIComponent(targetId)}/refresh`, { method: 'POST' }),
-      apiFetch('/api/servers')
-    ]);
-    if (!dataRes.ok || !srvRes.ok) throw new Error('探测请求失败');
-    const data = await dataRes.json();
-    servers = await srvRes.json();
-    cache[targetId] = data;
-    renderTabs();
-    if (targetId === current) {
+    const accepted = await apiFetch('/api/server/' + encodeURIComponent(targetId) + '/refresh', { method: 'POST' }, async res => {
+      if (!res.ok) throw apiError('探测请求失败', 'HTTP_ERROR', res.status);
+      return { status: res.status, payload: await res.json() };
+    });
+    let data = accepted.payload;
+    const taskId = data.refresh && data.refresh.id;
+    if (accepted.status === 202) {
+      showToast('探测已提交');
+      if (!Number.isInteger(taskId)) throw apiError('探测任务编号缺失', 'INVALID_JSON');
+      const deadline = Date.now() + 60000;
+      while (Date.now() < deadline) {
+        data = await readVisibleRefreshResult('/api/server/' + encodeURIComponent(targetId));
+        if (data.refresh && Number(data.refresh.completed_id) >= taskId) break;
+        await pauseDelay(500);
+      }
+      if (!data.refresh || Number(data.refresh.completed_id) < taskId) {
+        throw apiError('探测仍在进行，请稍后查看', 'REFRESH_PENDING');
+      }
+    }
+    if (storeServerDetail(targetId, data) && targetId === current) {
       renderDashboard(data);
       document.getElementById('lastUpdate').textContent = data.timestamp || '--:--:--';
       pulseRefreshDot();
-    } else if (current === OVERVIEW_ID) {
-      renderFleetOverview();
+      loadHistory(true); loadGpuUsage(true);
     }
-    setConnectionError(false);
-  } catch (e) {
-    console.error(e);
-    setConnectionError(true);
+    return data;
   } finally {
-    if (current !== OVERVIEW_ID) loadHistory(true);
     probing.delete(targetId);
-    setRefreshBtnState(probing.has(current));
-    const ob = document.getElementById(`probeBtn-${targetId}`);
-    if (ob) {
-      ob.disabled = false;
-      ob.textContent = '↻ 重新探测连接';
+    const button = document.getElementById('probeBtn-' + targetId);
+    if (button) { button.disabled = false; button.textContent = '↻ 重新探测连接'; }
+    syncRefreshButtonState();
+  }
+}
+
+function manualRefresh(targetId = current) {
+  if (manualRefreshRequests.has(targetId)) return manualRefreshRequests.get(targetId);
+  const request = performManualRefresh(targetId).finally(() => {
+    if (manualRefreshRequests.get(targetId) === request) manualRefreshRequests.delete(targetId);
+    syncRefreshButtonState();
+  });
+  manualRefreshRequests.set(targetId, request);
+  return request;
+}
+
+async function performManualRefresh(targetId) {
+  const ids = targetId === OVERVIEW_ID ? Object.keys(servers) : [targetId];
+  if (!ids.length) return;
+  setRefreshBtnState(true);
+  const results = await Promise.allSettled(ids.map(requestNodeRefresh));
+  try {
+    const summaryUpdated = await readVisibleRefreshResult('/api/servers',
+      signal => refreshServerSummary({ signal }));
+    if (summaryUpdated) {
+      renderTabs();
+      if (current === OVERVIEW_ID) renderFleetOverview();
     }
+    const failed = results.filter(result => result.status === 'rejected'
+      || (result.value && result.value.status === 'offline'));
+    if (failed.length) {
+      if (ids.length > 1) showToast((ids.length - failed.length) + ' 个节点已完成，' + failed.length + ' 个节点探测失败或仍在进行');
+      else showToast(failed[0].reason ? failed[0].reason.message : '节点当前离线');
+    } else showToast(ids.length > 1 ? '全部节点探测已完成' : '节点探测已完成');
+  } catch (error) {
+    showToast(error.message || '无法读取节点摘要，请稍后重试');
+  } finally {
+    syncRefreshButtonState();
   }
 }
 
@@ -552,7 +720,7 @@ function switchServer(id) {
   current = id;
   switchEpoch++;
   lastViewSig = '';
-  setRefreshBtnState(probing.has(current));
+  syncRefreshButtonState();
   renderTabs();
 
   const dash = document.getElementById('dashboard');
@@ -577,7 +745,12 @@ function switchServer(id) {
 function tabBadgeInfo(s) {
   if (s.status === 'offline') return { cls: 'off', text: '离线' };
   if (s.status !== 'online') return { cls: '', text: '...' };
+  if (s.stale) return { cls: '', text: '数据过期' };
   if (!s.gpu_total) return { cls: '', text: '无GPU' };
+  const gpus = s.gpus_brief || [];
+  if (gpus.length < s.gpu_total || gpus.some(g => gpuStatusInfo(g).cls === 'unknown')) {
+    return { cls: '', text: '状态未知' };
+  }
   if (s.gpu_free > 0) return { cls: 'has-free', text: `${s.gpu_free}/${s.gpu_total} 空闲` };
   return { cls: 'full', text: `0/${s.gpu_total} 满载` };
 }
@@ -658,7 +831,8 @@ function freeBarColor(freePct) {
 }
 
 function freeGpuIds(gpus) {
-  return (gpus || []).filter(g => g.free).map(g => g.index);
+  return (gpus || []).filter(g => g.free && !g.stale && g.allocation_state !== 'unknown'
+    && g.utilization_valid !== false && g.memory_valid !== false).map(g => g.index);
 }
 
 function freeGpuButtonHTML(gpus, compact = false) {
@@ -683,22 +857,29 @@ function fleetAggregates(entries) {
   const result = {
     memUsed: 0, memTotal: 0, gpuMemUsed: 0, gpuMemTotal: 0,
     rx: 0, tx: 0, hot: 0, hotNames: [], freeCards: [], users: {},
+    memValid: 0, rxValid: 0, txValid: 0, gpuMemValid: 0, tempValid: 0, gpuTotal: 0,
   };
   entries.forEach(([id, s]) => {
-    if (!s || s.status !== 'online') return;
-    result.memUsed += Number(s.mem_used) || 0;
-    result.memTotal += Number(s.mem_total) || 0;
-    result.rx += Number(s.net_rx_bps) || 0;
-    result.tx += Number(s.net_tx_bps) || 0;
+    result.gpuTotal += (s.gpus_brief || []).length;
+    if (!s || s.status !== 'online' || s.stale) return;
+    if (s.mem_percent_valid !== false && metricValue(s.mem_total) > 0
+        && metricValue(s.mem_used) !== null && Number(s.mem_used) <= Number(s.mem_total)) {
+      result.memUsed += Number(s.mem_used); result.memTotal += Number(s.mem_total); result.memValid++;
+    }
+    const rx = metricValue(s.net_rx_bps, s.net_rx_valid), tx = metricValue(s.net_tx_bps, s.net_tx_valid);
+    if (rx !== null) { result.rx += rx; result.rxValid++; }
+    if (tx !== null) { result.tx += tx; result.txValid++; }
     (s.gpus_brief || []).forEach(g => {
-      result.gpuMemUsed += Number(g.memory_used) || 0;
-      result.gpuMemTotal += Number(g.memory_total) || 0;
+      if (gpuMemoryPercent(g) !== null) {
+        result.gpuMemUsed += Number(g.memory_used); result.gpuMemTotal += Number(g.memory_total); result.gpuMemValid++;
+      }
+      if (metricValue(g.temperature) !== null) result.tempValid++;
       if (g.temperature !== null && g.temperature !== undefined
           && Number(g.temperature) > OVERVIEW_HOT_TEMP) {
         result.hot += 1;
         result.hotNames.push(`${id} GPU${g.index}`);
       }
-      if (g.free) {
+      if (freeGpuIds([g]).length) {
         result.freeCards.push({
           id: id, index: g.index, name: g.name || '',
           mem: Number(g.memory_used) || 0, total: Number(g.memory_total) || 0,
@@ -709,12 +890,14 @@ function fleetAggregates(entries) {
         if (!u) return;
         if (!result.users[u]) result.users[u] = { name: u, cards: 0, mem: 0 };
         result.users[u].cards += 1;
-        result.users[u].mem += Number(g.memory_used) || 0;
+        if (gpuMemoryPercent(g) !== null) result.users[u].mem += Number(g.memory_used);
       });
     });
   });
-  result.memPct = result.memTotal ? Math.round(result.memUsed / result.memTotal * 100) : 0;
-  result.gpuMemPct = result.gpuMemTotal ? Math.round(result.gpuMemUsed / result.gpuMemTotal * 100) : 0;
+  result.memPct = result.memValid ? Math.round(result.memUsed / result.memTotal * 100) : null;
+  result.gpuMemPct = result.gpuMemValid ? Math.round(result.gpuMemUsed / result.gpuMemTotal * 100) : null;
+  if (!result.rxValid) result.rx = null;
+  if (!result.txValid) result.tx = null;
   result.rank = Object.values(result.users).sort(
     (a, b) => b.mem - a.mem || b.cards - a.cards || a.name.localeCompare(b.name)
   );
@@ -789,17 +972,23 @@ function renderFleetOverview() {
   }
 
   const sig = 'fleet|' + entries.map(([id, s]) =>
-    `${id}:${s.status}:${(s.gpus_brief || []).map(g => g.index).join(',')}:${s.error || ''}:${probing.has(id) ? 1 : 0}`
+    `${id}:${s.status}:${Boolean(s.stale)}:${(s.gpus_brief || []).map(g => g.index).join(',')}:${s.error || ''}:${probing.has(id) ? 1 : 0}`
   ).join('|');
-  const onlineEntries = entries.filter(([, s]) => s.status === 'online');
+  const onlineEntries = entries.filter(([, s]) => s.status === 'online' && !s.stale);
   const totalFree = onlineEntries.reduce((a, [, s]) => a + (s.gpu_free || 0), 0);
   const totalGpus = onlineEntries.reduce((a, [, s]) => a + (s.gpu_total || 0), 0);
   const totalUsers = onlineEntries.reduce((a, [, s]) => a + (s.users_count || 0), 0);
-  const avgCpu = onlineEntries.length
-    ? (onlineEntries.reduce((a, [, s]) => a + (s.cpu_usage || 0), 0) / onlineEntries.length).toFixed(1)
-    : '0.0';
+  const cpuValues = onlineEntries.map(([, s]) => metricValue(s.cpu_usage, s.cpu_usage_valid));
+  const cpuMean = meanMetric(cpuValues);
+  const avgCpu = cpuMean === null ? null : Number(cpuMean.toFixed(1));
   const freePct = totalGpus ? Math.round(totalFree / totalGpus * 100) : 0;
   const agg = fleetAggregates(entries);
+  const temperatureCoverage = agg.tempValid + '/' + agg.gpuTotal + ' 张温度有效 · '
+    + (agg.hot ? agg.hotNames.join(' · ') + ' · ≥' + OVERVIEW_HOT_TEMP + '°C'
+      : agg.tempValid ? '已测显卡未超温' : '温度状态未知');
+  const memoryCoverage = '内存 ' + percentText(agg.memPct) + '（' + agg.memValid + '/' + entries.length + ' 台有效）';
+  const networkCoverage = '有效在线节点合计 · 下行 ' + agg.rxValid + '/' + entries.length
+    + ' 台有效 / 上行 ' + agg.txValid + '/' + entries.length + ' 台有效';
 
   if (lastViewSig !== sig) {
     lastViewSig = sig;
@@ -819,9 +1008,9 @@ function renderFleetOverview() {
         </div>
         <div class="card metric-card theme-mem anim-enter" style="--stagger:2">
           <div class="metric-top"><span class="metric-label">节点平均 CPU</span><span class="metric-icon-box ic-emerald">${ICONS.cpu}</span></div>
-          <div class="metric-value num" id="fl-avg-cpu">${avgCpu}%</div>
-          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-cpu-bar" style="width:${clampPct(avgCpu)}%;background:var(--grad-mem)"></div></div>
-          <div class="metric-sub">所有在线节点瞬时均值</div>
+          <div class="metric-value num" id="fl-avg-cpu">${percentText(avgCpu)}</div>
+          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-cpu-bar" style="width:${clampPct(avgCpu)}%;background:${avgCpu === null ? 'var(--text3)' : 'var(--grad-mem)'}"></div></div>
+          <div class="metric-sub" id="fl-cpu-coverage">${cpuValues.filter(v => v !== null).length}/${entries.length} 台节点 CPU 指标有效</div>
         </div>
         <div class="card metric-card theme-load anim-enter" style="--stagger:3">
           <div class="metric-top"><span class="metric-label">活跃终端会话</span><span class="metric-icon-box ic-sky">${ICONS.users}</span></div>
@@ -833,19 +1022,19 @@ function renderFleetOverview() {
       <div class="metrics-grid metrics-grid-sub anim-enter" style="--stagger:4">
         <div class="card metric-card theme-gpu anim-enter" style="--stagger:4">
           <div class="metric-top"><span class="metric-label">集群显存水位</span><span class="metric-icon-box ic-amber">${ICONS.mem}</span></div>
-          <div class="metric-value num" id="fl-vram-val">${agg.gpuMemPct}%</div>
-          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-vram-bar" style="width:${agg.gpuMemPct}%;background:${grad(agg.gpuMemPct)}"></div></div>
-          <div class="metric-sub num" id="fl-vram-sub">${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · 内存 ${agg.memPct}%</div>
+          <div class="metric-value num" id="fl-vram-val">${percentText(agg.gpuMemPct)}</div>
+          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-vram-bar" style="width:${clampPct(agg.gpuMemPct)}%;background:${agg.gpuMemPct === null ? 'var(--text3)' : grad(agg.gpuMemPct)}"></div></div>
+          <div class="metric-sub num" id="fl-vram-sub">${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}</div>
         </div>
         <div class="card metric-card theme-load anim-enter" style="--stagger:5">
           <div class="metric-top"><span class="metric-label">集群网络吞吐</span><span class="metric-icon-box ic-sky">${ICONS.link}</span></div>
           <div class="metric-value num" id="fl-band-val" style="font-size:1.15rem">↓${fmtRate(agg.rx)} ↑${fmtRate(agg.tx)}</div>
-          <div class="metric-sub">全部在线节点合计 · 下行 / 上行</div>
+          <div class="metric-sub" id="fl-band-sub">${networkCoverage}</div>
         </div>
         <div class="card metric-card theme-cpu anim-enter" style="--stagger:6">
           <div class="metric-top"><span class="metric-label">高温 GPU</span><span class="metric-icon-box ic-amber">${ICONS.temp}</span></div>
           <div class="metric-value num" id="fl-hot-val">${agg.hot}</div>
-          <div class="metric-sub" id="fl-hot-sub">${agg.hot ? esc(agg.hotNames.join(' · ')) + ` · ≥${OVERVIEW_HOT_TEMP}°C` : `当前无 ≥${OVERVIEW_HOT_TEMP}°C 显卡`}</div>
+          <div class="metric-sub" id="fl-hot-sub">${esc(temperatureCoverage)}</div>
         </div>
       </div>
       <div class="section anim-enter" style="--stagger:7">
@@ -888,16 +1077,18 @@ function renderFleetOverview() {
     setBar('fl-gpu-bar', freePct, freeBarColor(freePct));
     setText('fl-online-cnt', onlineEntries.length);
     setBar('fl-online-bar', Math.round(onlineEntries.length / entries.length * 100), 'var(--grad-cpu)');
-    setText('fl-avg-cpu', avgCpu + '%');
-    setBar('fl-cpu-bar', clampPct(avgCpu), 'var(--grad-mem)');
+    setText('fl-avg-cpu', percentText(avgCpu));
+    setText('fl-cpu-coverage', `${cpuValues.filter(v => v !== null).length}/${entries.length} 台节点 CPU 指标有效`);
+    setBar('fl-cpu-bar', clampPct(avgCpu), avgCpu === null ? 'var(--text3)' : 'var(--grad-mem)');
     setText('fl-users-cnt', totalUsers);
     setBar('fl-users-bar', Math.min(100, totalUsers * 10), 'var(--grad-load)');
-    setText('fl-vram-val', agg.gpuMemPct + '%');
-    setBar('fl-vram-bar', agg.gpuMemPct, grad(agg.gpuMemPct));
-    setText('fl-vram-sub', `${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · 内存 ${agg.memPct}%`);
+    setText('fl-vram-val', percentText(agg.gpuMemPct));
+    setBar('fl-vram-bar', agg.gpuMemPct, agg.gpuMemPct === null ? 'var(--text3)' : grad(agg.gpuMemPct));
+    setText('fl-vram-sub', `${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}`);
     setText('fl-band-val', `↓${fmtRate(agg.rx)} ↑${fmtRate(agg.tx)}`);
+    setText('fl-band-sub', networkCoverage);
     setText('fl-hot-val', agg.hot);
-    setText('fl-hot-sub', agg.hot ? agg.hotNames.join(' · ') + ` · ≥${OVERVIEW_HOT_TEMP}°C` : `当前无 ≥${OVERVIEW_HOT_TEMP}°C 显卡`);
+    setText('fl-hot-sub', temperatureCoverage);
     setText('fl-free-count', `${agg.freeCards.length} 张空闲`);
     setHTMLIfChanged('fl-free-pool', freeGpuPoolHTML(agg.freeCards));
     setHTMLIfChanged('fl-user-rank', userOccupancyHTML(agg.rank));
@@ -912,25 +1103,25 @@ function patchFleetOverview(entries) {
       return;
     }
     if (s.status !== 'online') return;
-    setText(`fl-cpu-${id}`, `${s.cpu_usage}%`, true);
-    setText(`fl-mem-${id}`, `${s.mem_percent}%`, true);
+    setText(`fl-cpu-${id}`, percentText(metricValue(s.cpu_usage, s.cpu_usage_valid)), true);
+    setText(`fl-mem-${id}`, percentText(metricValue(s.mem_percent, s.mem_percent_valid)), true);
     setText(`fl-net-${id}`, `↓${fmtRate(s.net_rx_bps)} ↑${fmtRate(s.net_tx_bps)}`);
     setText(`fl-foot-info-${id}`, `空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}`);
-    setText(`fl-ts-${id}`, `采集于 ${s.timestamp}`);
-    setHTMLIfChanged(`fl-cuda-wrap-${id}`, freeGpuButtonHTML(s.gpus_brief || [], true));
+    setText(`fl-ts-${id}`, `${s.stale ? '数据已过期 · ' : '采集于 '}${s.timestamp}`);
+    setHTMLIfChanged(`fl-cuda-wrap-${id}`, freeGpuButtonHTML((s.gpus_brief || []).map(g => ({...g, stale:s.stale})), true));
 
     (s.gpus_brief || []).forEach(g => {
-      const mp = g.memory_total > 0 ? clampPct(Math.round(g.memory_used / g.memory_total * 100)) : 0;
+      const mp = gpuMemoryPercent(g);
       const usersTxt = (g.proc_users || []).length ? g.proc_users.join(', ') : (g.free ? '空闲可抢占' : '低载占用');
-      const pillCls = g.temperature !== null && g.temperature > 80 ? 'hot' : g.free ? 'idle' : 'busy';
-      const pillTxt = g.free ? '空闲' : `${g.utilization}%`;
+      const pillCls = gpuStatusInfo({...g, stale:s.stale}).cls;
+      const pillTxt = pillCls === 'unknown' ? '未知' : g.free ? '空闲' : percentText(g.utilization);
       const pillEl = document.getElementById(`fl-gpu-pill-${id}-${g.index}`);
       if (pillEl) {
         pillEl.className = `gpu-status-pill ${pillCls}`;
         if (pillEl.textContent !== pillTxt) pillEl.textContent = pillTxt;
       }
-      setBar(`fl-gpu-bar-${id}-${g.index}`, mp, grad(mp));
-      setText(`fl-gpu-mem-${id}-${g.index}`, `${g.memory_used} / ${g.memory_total} MiB (${mp}%)`);
+      setBar(`fl-gpu-bar-${id}-${g.index}`, mp, mp === null ? 'var(--text3)' : grad(mp));
+      setText(`fl-gpu-mem-${id}-${g.index}`, gpuMemoryText(g));
       setText(`fl-gpu-meta-${id}-${g.index}`, `${g.temperature === null ? 'N/A' : g.temperature + '°C'} · ${usersTxt}`);
     });
   });
@@ -963,13 +1154,13 @@ function fleetCardHTML(id, s, idx, animate = true) {
     </div>`;
   }
 
-  const gpus = s.gpus_brief || [];
+  const gpus = (s.gpus_brief || []).map(g => ({...g,stale:Boolean(s.stale),free:s.stale ? false : g.free}));
   const gpusHtml = gpus.length
     ? gpus.map(g => {
-        const mp = g.memory_total > 0 ? clampPct(Math.round(g.memory_used / g.memory_total * 100)) : 0;
+        const mp = gpuMemoryPercent(g);
         const usersTxt = (g.proc_users || []).length ? g.proc_users.join(', ') : (g.free ? '空闲可抢占' : '低载占用');
-        const pillCls = g.temperature !== null && g.temperature > 80 ? 'hot' : g.free ? 'idle' : 'busy';
-        const pillTxt = g.free ? '空闲' : `${g.utilization}%`;
+        const pillCls = gpuStatusInfo(g).cls;
+        const pillTxt = pillCls === 'unknown' ? '未知' : g.free ? '空闲' : percentText(g.utilization);
         return `<div class="fleet-gpu-row">
           <div class="fleet-gpu-top">
             <span class="fleet-gpu-name">
@@ -978,9 +1169,9 @@ function fleetCardHTML(id, s, idx, animate = true) {
             </span>
             <span class="gpu-status-pill ${pillCls}" id="fl-gpu-pill-${esc(id)}-${g.index}">${pillTxt}</span>
           </div>
-          <div class="pbar" style="height:6px"><div class="pbar-fill" id="fl-gpu-bar-${esc(id)}-${g.index}" style="width:${mp}%;background:${grad(mp)}"></div></div>
+          <div class="pbar" style="height:6px"><div class="pbar-fill" id="fl-gpu-bar-${esc(id)}-${g.index}" style="width:${clampPct(mp)}%;background:${mp === null ? 'var(--text3)' : grad(mp)}"></div></div>
           <div class="fleet-gpu-top" style="font-size:.72rem;color:var(--text2)">
-            <span class="mono" id="fl-gpu-mem-${esc(id)}-${g.index}">${g.memory_used} / ${g.memory_total} MiB (${mp}%)</span>
+            <span class="mono" id="fl-gpu-mem-${esc(id)}-${g.index}">${gpuMemoryText(g)}</span>
             <span id="fl-gpu-meta-${esc(id)}-${g.index}">${g.temperature === null ? 'N/A' : g.temperature + '°C'} · ${esc(usersTxt)}</span>
           </div>
         </div>`;
@@ -1000,20 +1191,23 @@ function fleetCardHTML(id, s, idx, animate = true) {
       </div>
     </div>
     <div class="fleet-stats-row">
-      <div class="fleet-mini-stat"><div class="lbl">CPU</div><div class="val num" id="fl-cpu-${esc(id)}">${s.cpu_usage}%</div></div>
-      <div class="fleet-mini-stat"><div class="lbl">内存</div><div class="val num" id="fl-mem-${esc(id)}">${s.mem_percent}%</div></div>
+      <div class="fleet-mini-stat"><div class="lbl">CPU</div><div class="val num" id="fl-cpu-${esc(id)}">${percentText(metricValue(s.cpu_usage, s.cpu_usage_valid))}</div></div>
+      <div class="fleet-mini-stat"><div class="lbl">内存</div><div class="val num" id="fl-mem-${esc(id)}">${percentText(metricValue(s.mem_percent, s.mem_percent_valid))}</div></div>
       <div class="fleet-mini-stat"><div class="lbl">网络 I/O</div><div class="val num" id="fl-net-${esc(id)}" style="font-size:.72rem">↓${fmtRate(s.net_rx_bps)} ↑${fmtRate(s.net_tx_bps)}</div></div>
     </div>
     <div class="fleet-gpus">${gpusHtml}</div>
     <div class="fleet-foot">
       <span id="fl-foot-info-${esc(id)}">空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}</span>
-      <span class="mono" id="fl-ts-${esc(id)}">采集于 ${esc(s.timestamp)}</span>
+      <span class="mono" id="fl-ts-${esc(id)}">${s.stale ? '数据已过期 · ' : '采集于 '}${esc(s.timestamp)}</span>
     </div>
   </div>`;
 }
 
 /* === SINGLE SERVER DASHBOARD === */
 function renderDashboard(d) {
+  d = { ...d, gpus: (d.gpus || []).map(g => ({ ...g,
+    stale: Boolean(d.stale || g.stale), free: d.stale ? false : g.free,
+    allocation_state: d.stale ? 'unknown' : g.allocation_state })) };
   const el = document.getElementById('dashboard');
   el.style.transition = 'opacity .18s ease';
 
@@ -1035,7 +1229,7 @@ function renderDashboard(d) {
   }
 
   const disks = getFilteredDisks(d);
-  const viewSig = `online|${d.server_id}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
+  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
 
   if (lastViewSig !== viewSig) {
     lastViewSig = viewSig;
@@ -1057,6 +1251,38 @@ function renderDashboard(d) {
   } else {
     patchDashboard(d, disks);
   }
+  applyDetailValidity(d);
+}
+
+function applyDetailValidity(d) {
+  const cpu = metricValue(d.cpu.usage, d.cpu.usage_valid);
+  const mem = metricValue(d.memory.percent, d.memory.percent_valid);
+  setText('ov-cpu-val', percentText(cpu));
+  setText('ov-mem-val', percentText(mem));
+  setText('sys-cpu-detail', percentText(cpu));
+  if (cpu === null) { setBar('ov-cpu-bar', 0, 'var(--text3)'); setBar('sys-cpu-bar', 0, 'var(--text3)'); }
+  if (mem === null) {
+    setText('ov-mem-sub', '未知'); setText('sys-mem-detail', '未知');
+    setBar('ov-mem-bar', 0, 'var(--text3)'); setBar('sys-mem-bar', 0, 'var(--text3)');
+  }
+  const gpuValues = d.gpus.map(g => metricValue(g.utilization, g.utilization_valid));
+  const gpuMean = meanMetric(gpuValues);
+  setText('ov-gpu-avg', '张 · 均载 ' + percentText(gpuMean === null ? null : Math.round(gpuMean)));
+  setText('ov-gpu-sub', gpuValues.filter(v => v !== null).length + '/' + d.gpus.length + ' 张 GPU 指标有效');
+  setBar('ov-gpu-bar', gpuMean, gpuMean === null ? 'var(--text3)' : 'var(--grad-gpu)');
+  d.gpus.forEach(g => {
+    const util = metricValue(g.utilization, g.utilization_valid);
+    const memory = gpuMemoryPercent(g);
+    setText('gpu-gauge-pct-' + g.index, percentText(util));
+    const arc = document.getElementById('gpu-gauge-arc-' + g.index);
+    if (arc && util === null) { arc.setAttribute('stroke', 'var(--text3)'); arc.setAttribute('stroke-dashoffset', 2 * Math.PI * (126 / 2 - 13)); }
+    setText('gpu-mem-text-' + g.index, gpuMemoryText(g));
+    if (memory === null) setBar('gpu-mem-bar-' + g.index, 0, 'var(--text3)');
+  });
+  const network = d.network || {};
+  setText('sys-net-rx', fmtRate(metricValue(network.rx_bps, network.rx_valid)));
+  setText('sys-net-tx', fmtRate(metricValue(network.tx_bps, network.tx_valid)));
+  setText('sample-freshness', d.stale ? '数据已过期 · 等待新的采样' : '');
 }
 
 function detailGroupHTML(key, title, count, inner) {
@@ -1103,10 +1329,11 @@ function patchDashboard(d, disks) {
 
   const gpus = d.gpus || [];
   const gpuNames = gpus.map(g => g.name.replace('NVIDIA ', '').replace('GeForce ', '')).join(' + ');
-  const avgGpu = gpus.length ? clampPct(Math.round(gpus.reduce((s, g) => s + g.utilization, 0) / gpus.length)) : 0;
+  const gpuMean = meanMetric(gpus.map(g => metricValue(g.utilization, g.utilization_valid)));
+  const avgGpu = gpuMean === null ? null : clampPct(Math.round(gpuMean));
   setText('ov-gpu-count', gpus.length);
-  setTextPulse('ov-gpu-avg', `张 · 均载 ${avgGpu}%`);
-  setBar('ov-gpu-bar', avgGpu, 'var(--grad-gpu)');
+  setTextPulse('ov-gpu-avg', '张 · 均载 ' + percentText(avgGpu));
+  setBar('ov-gpu-bar', avgGpu, avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)');
   setText('ov-gpu-sub', gpuNames || '未检测到 GPU');
 
   const loadStr = d.cpu.load_avg.map(v => Number(v).toFixed(2)).join(' / ');
@@ -1169,12 +1396,12 @@ function patchDashboard(d, disks) {
 
     const gpuHist = history.map(h => {
       const found = (h.gpus || []).find(item => item.index === idx);
-      return found ? found.util : 0;
+      return found ? metricValue(found.util) : null;
     });
-    const gpuTimes = history.map(h => h.ts || h.t || '');
+    const gpuTimes = history.map(h => h.ts ?? h.t ?? '');
     setText(`gpu-spark-count-${idx}`, Math.max(1, gpuHist.length));
     const sparkBox = document.getElementById(`gpu-spark-box-${idx}`);
-    if (sparkBox) sparkBox.innerHTML = gpuTrendChartSVG(idx, gpuHist, gpuTimes);
+    if (sparkBox) sparkBox.innerHTML = gpuTrendChartSVG(idx, gpuHist, gpuTimes, (d.poll_interval || 1) * 1000);
 
     const pSig = computeProcsSig(g.processes);
     if (lastProcSigs[idx] !== pSig) {
@@ -1209,11 +1436,10 @@ function patchDashboard(d, disks) {
   setText('sys-load-5', Number(d.cpu.load_avg[1]).toFixed(2));
   setText('sys-load-15', Number(d.cpu.load_avg[2]).toFixed(2));
 
-  const net = d.network || { rx_bps: 0, tx_bps: 0 };
-  const netSeries = history.map(h => (h.rx_bps || 0) + (h.tx_bps || 0));
-  const netPeak = netSeries.length ? Math.max(...netSeries) : (net.rx_bps + net.tx_bps);
-  setText('sys-net-rx', fmtRate(net.rx_bps));
-  setText('sys-net-tx', fmtRate(net.tx_bps));
+  const net = d.network || {};
+  const { series: netSeries, peak: netPeak } = networkHistoryMetrics(history, net);
+  setText('sys-net-rx', fmtRate(metricValue(net.rx_bps, net.rx_valid)));
+  setText('sys-net-tx', fmtRate(metricValue(net.tx_bps, net.tx_valid)));
   setText('sys-net-peak', `峰值 ${fmtRate(netPeak)}`);
   updateSparkline('sys-net-spark', netSeries, '#059669', null);
 
@@ -1299,7 +1525,7 @@ function setBar(id, pct, bg) {
 }
 
 function sparklineSVG(id, values, color, fixedMax = 100, w = 88, h = 28) {
-  const { pts, area } = buildSparkPoints(values, fixedMax, w, h);
+  const { linePath, areaPath, dots } = buildSparkPoints(values, fixedMax, w, h);
   const gradId = `sg-${id}`;
   return `<svg id="${esc(id)}" viewBox="0 0 ${w} ${h}" width="100%" height="100%" preserveAspectRatio="none">
     <defs>
@@ -1308,25 +1534,38 @@ function sparklineSVG(id, values, color, fixedMax = 100, w = 88, h = 28) {
         <stop offset="100%" stop-color="${color}" stop-opacity="0.02"/>
       </linearGradient>
     </defs>
-    <polygon id="${esc(id)}-area" points="${area}" fill="url(#${esc(gradId)})"/>
-    <polyline id="${esc(id)}-line" points="${pts}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <path id="${esc(id)}-area" d="${areaPath}" fill="url(#${esc(gradId)})"/>
+    <path id="${esc(id)}-line" d="${linePath}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="${esc(id)}-dots">${dots.map(point => `<circle cx="${point.split(',')[0]}" cy="${point.split(',')[1]}" r="1.8" fill="${color}"/>`).join('')}</g>
   </svg>`;
 }
 
 function buildSparkPoints(values, fixedMax, w, h) {
-  const arr = (values && values.length >= 2) ? values : [0, ...(values || [0])];
-  const maxVal = fixedMax !== null ? fixedMax : Math.max(1, ...arr);
+  const arr = (values || []).map(value => metricValue(value));
+  const maxVal = fixedMax !== null ? Math.max(1, fixedMax) : Math.max(1, ...arr.filter(value => value !== null));
   const pad = 2;
   const usableH = h - pad * 2;
-  const coords = arr.map((v, i) => {
-    const x = (i / (arr.length - 1)) * w;
-    const ratio = Math.max(0, Math.min(1, (Number(v) || 0) / maxVal));
+  const parts = [];
+  let part = [];
+  arr.forEach((v, i) => {
+    if (v === null) {
+      if (part.length) parts.push(part);
+      part = [];
+      return;
+    }
+    const x = arr.length > 1 ? (i / (arr.length - 1)) * w : w;
+    const ratio = Math.max(0, Math.min(1, v / maxVal));
     const y = h - pad - ratio * usableH;
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
+    part.push(`${x.toFixed(1)},${y.toFixed(1)}`);
   });
-  const pts = coords.join(' ');
-  const area = `0,${h} ${pts} ${w},${h}`;
-  return { pts, area };
+  if (part.length) parts.push(part);
+  const pts = parts.flat().join(' ');
+  const linePath = parts.map(coords => 'M' + coords.join(' L')).join(' ');
+  const areaPath = parts.filter(coords => coords.length > 1).map(coords =>
+    'M' + coords[0].split(',')[0] + ',' + h + ' L' + coords.join(' L') + ' L'
+    + coords[coords.length - 1].split(',')[0] + ',' + h + ' Z').join(' ');
+  const dots = parts.filter(coords => coords.length === 1).map(coords => coords[0]);
+  return { pts, area: areaPath, linePath, areaPath, dots };
 }
 
 
@@ -1346,60 +1585,62 @@ function trendTickLabel(v) {
   return String(v).slice(0, 8);
 }
 
-function gpuTrendChartSVG(idx, values, times) {
-  const g = GPU_TREND_GEOM;
-  const color = 'var(--series-temp)';
-  const pw = g.W - g.l - g.r;
-  const ph = g.H - g.t - g.b;
-  const arr = (values && values.length >= 2) ? values : [0, ...(values || [0])];
-  const xAt = i => g.l + (i / (arr.length - 1)) * pw;
-  const yAt = v => g.t + ph - (Math.max(0, Math.min(100, Number(v) || 0)) / 100) * ph;
-  const pts = arr.map((v, i) => `${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(' ');
-  const area = `${g.l},${g.t + ph} ${pts} ${g.l + pw},${g.t + ph}`;
-  const gradId = `gpu-trend-grad-${idx}`;
-  const yTicks = [0, 50, 100];
-  const hGrid = yTicks.map(v => `
-    <line x1="${g.l}" y1="${yAt(v)}" x2="${g.l + pw}" y2="${yAt(v)}" style="stroke:var(--grid-line)" stroke-width="1"/>
-    <text x="${g.l - 8}" y="${yAt(v) + 4}" text-anchor="end" class="hist-axis-text">${v}%</text>`).join('');
+function gpuTrendChartSVG(idx, values, times, sampleIntervalMs = 1000) {
+  const g = GPU_TREND_GEOM, color = 'var(--series-temp)';
+  const pw = g.W - g.l - g.r, ph = g.H - g.t - g.b;
+  const arr = (values || []).map(value => metricValue(value));
   const labels = times || [];
-  const xTicks = [...new Set([0, Math.round((arr.length - 1) / 3), Math.round((arr.length - 1) * 2 / 3), arr.length - 1])];
-  const vGrid = [];
-  const xLabels = [];
-  xTicks.forEach((pos, i) => {
-    const idx2 = Math.max(0, Math.min(arr.length - 1, pos));
-    const x = xAt(idx2);
-    vGrid.push(`<line x1="${x}" y1="${g.t}" x2="${x}" y2="${g.t + ph}" style="stroke:var(--grid-line)" stroke-width="1" stroke-dasharray="4 4"/>`);
-    const anchor = i === 0 ? 'start' : (i === xTicks.length - 1 ? 'end' : 'middle');
-    xLabels.push(`<text x="${x}" y="${g.t + ph + 16}" text-anchor="${anchor}" class="hist-axis-text">${esc(trendTickLabel(labels[idx2]))}</text>`);
+  const timestamps = arr.map((_, i) => {
+    const numeric = metricValue(labels[i]);
+    if (numeric !== null) return numeric;
+    const parsed = Date.parse('1970-01-01T' + String(labels[i] || '') + 'Z');
+    return Number.isFinite(parsed) ? parsed : i * sampleIntervalMs;
   });
-  return `<svg viewBox="0 0 ${g.W} ${g.H}" width="100%" height="${g.H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="GPU 算力利用率趋势，横坐标为采样时间，纵坐标为利用率百分比">
-    <defs>
-      <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" style="stop-color:${color}" stop-opacity="0.30"/>
-        <stop offset="100%" style="stop-color:${color}" stop-opacity="0.02"/>
-      </linearGradient>
-    </defs>
-    <rect x="${g.l}" y="${g.t}" width="${pw}" height="${ph}" style="fill:var(--bg-subtle)"/>
-    ${hGrid}${vGrid.join('')}
-    <line x1="${g.l}" y1="${g.t + ph}" x2="${g.l + pw}" y2="${g.t + ph}" style="stroke:var(--text3)" stroke-width="1.2"/>
-    <line x1="${g.l}" y1="${g.t}" x2="${g.l}" y2="${g.t + ph}" style="stroke:var(--text3)" stroke-width="1.2"/>
-    <polygon points="${area}" fill="url(#${gradId})"/>
-    <polyline points="${pts}" fill="none" style="stroke:${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-    ${xLabels.join('')}
-    <text x="12" y="${g.t + ph / 2}" transform="rotate(-90 12 ${g.t + ph / 2})" text-anchor="middle" class="hist-axis-title">利用率 (%)</text>
-    <text x="${g.l + pw / 2}" y="${g.H - 4}" text-anchor="middle" class="hist-axis-title">采样时间</text>
-  </svg>`;
+  const start = timestamps.length ? timestamps[0] : 0;
+  const end = Math.max(start + 1, timestamps.length ? timestamps[timestamps.length - 1] : 1);
+  const xAt = i => g.l + (timestamps[i] - start) / (end - start) * pw;
+  const yAt = value => g.t + ph - Math.max(0, Math.min(100, value)) / 100 * ph;
+  const parts = []; let part = [];
+  arr.forEach((value, i) => {
+    if (value === null || (i && timestamps[i] - timestamps[i - 1] > 3 * sampleIntervalMs)) {
+      if (part.length) parts.push(part); part = [];
+    }
+    if (value !== null) part.push([xAt(i), yAt(value)]);
+  });
+  if (part.length) parts.push(part);
+  const gradId = 'gpu-trend-grad-' + idx;
+  const grid = [0,50,100].map(value => '<line x1="' + g.l + '" y1="' + yAt(value) + '" x2="' + (g.l + pw)
+    + '" y2="' + yAt(value) + '" style="stroke:var(--grid-line)"/><text x="' + (g.l - 8) + '" y="' + (yAt(value) + 4)
+    + '" text-anchor="end" class="hist-axis-text">' + value + '%</text>').join('');
+  const lines = parts.map(coords => {
+    const points = coords.map(pair => pair.map(v => v.toFixed(1)).join(',')).join(' ');
+    const area = coords[0][0] + ',' + (g.t + ph) + ' ' + points + ' ' + coords[coords.length - 1][0] + ',' + (g.t + ph);
+    return '<polygon points="' + area + '" fill="url(#' + gradId + ')"/><polyline points="' + points
+      + '" fill="none" style="stroke:' + color + '" stroke-width="2" stroke-linejoin="round"/>';
+  }).join('');
+  const ticks = timestamps.length ? [0, Math.floor((timestamps.length - 1) / 2), timestamps.length - 1] : [];
+  const xLabels = [...new Set(ticks)].map(i => '<line x1="' + xAt(i) + '" y1="' + g.t + '" x2="' + xAt(i) + '" y2="' + (g.t + ph) + '" style="stroke:var(--grid-line)" stroke-dasharray="4 4"/><text x="' + xAt(i) + '" y="' + (g.t + ph + 16)
+    + '" text-anchor="middle" class="hist-axis-text">' + esc(trendTickLabel(labels[i])) + '</text>').join('');
+  return '<svg viewBox="0 0 ' + g.W + ' ' + g.H + '" width="100%" height="' + g.H
+    + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="GPU 算力利用率趋势，横坐标为采样时间，纵坐标为利用率百分比">'
+    + '<defs><linearGradient id="' + gradId + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" style="stop-color:'
+    + color + '" stop-opacity="0.30"/><stop offset="100%" style="stop-color:' + color + '" stop-opacity="0.02"/></linearGradient></defs>'
+    + grid + lines + xLabels + '<text x="12" y="' + (g.t + ph / 2) + '" transform="rotate(-90 12 ' + (g.t + ph / 2)
+    + ')" text-anchor="middle" class="hist-axis-title">利用率 (%)</text><text x="' + (g.l + pw / 2) + '" y="' + (g.H - 4)
+    + '" text-anchor="middle" class="hist-axis-title">采样时间</text></svg>';
 }
 
 function updateSparkline(id, values, color, fixedMax) {
   const svg = document.getElementById(id);
   if (!svg) return;
   const vb = (svg.getAttribute('viewBox') || '0 0 88 28').split(' ').map(Number);
-  const { pts, area } = buildSparkPoints(values, fixedMax, vb[2] || 88, vb[3] || 28);
+  const { linePath, areaPath, dots } = buildSparkPoints(values, fixedMax, vb[2] || 88, vb[3] || 28);
   const line = document.getElementById(`${id}-line`);
   const poly = document.getElementById(`${id}-area`);
-  if (line) line.setAttribute('points', pts);
-  if (poly) poly.setAttribute('points', area);
+  if (line) line.setAttribute('d', linePath);
+  if (poly) poly.setAttribute('d', areaPath);
+  const markers = document.getElementById(`${id}-dots`);
+  if (markers) markers.innerHTML = dots.map(point => `<circle cx="${point.split(',')[0]}" cy="${point.split(',')[1]}" r="1.8" fill="${color}"/>`).join('');
 }
 
 function formatUptime(raw) {
@@ -1425,6 +1666,7 @@ function serverInfoHTML(d) {
       <span class="info-chip"><span class="info-chip-icon">${ICONS.link}</span><span class="mono copyable" id="info-host" title="点击复制 IP" data-copy="${esc(d.host)}" data-copy-label="IP ${esc(d.host)}">${esc(d.host)}</span></span>
       <span class="info-chip mobile-only-ts">🕒 <strong class="mono" id="info-ts">${esc(d.timestamp || '--:--:--')}</strong></span>
     </div>
+    <span id="sample-freshness" class="sample-freshness" role="status">${d.stale ? '数据已过期 · 等待新的采样' : ''}</span>
     <span class="info-uptime-badge">⏱ 运行时间 <span id="info-uptime">${esc(up)}</span></span>
   </div>`;
 }
@@ -1433,7 +1675,8 @@ function overviewHTML(d) {
   const gpus = d.gpus || [];
   const history = d.history || [];
   const gpuNames = gpus.map(g => g.name.replace('NVIDIA ', '').replace('GeForce ', '')).join(' + ');
-  const avgGpu = gpus.length ? clampPct(Math.round(gpus.reduce((s, g) => s + g.utilization, 0) / gpus.length)) : 0;
+  const gpuMean = meanMetric(gpus.map(g => metricValue(g.utilization, g.utilization_valid)));
+  const avgGpu = gpuMean === null ? null : clampPct(Math.round(gpuMean));
   const loadPct = d.cpu.cores > 0 ? clampPct(Math.round(d.cpu.load_avg[0] / d.cpu.cores * 100)) : 0;
   const cpuPct = clampPct(d.cpu.usage);
   const memPct = clampPct(d.memory.percent);
@@ -1459,8 +1702,8 @@ function overviewHTML(d) {
     </div>
     <div class="card metric-card theme-gpu anim-enter" style="--stagger:3">
       <div class="metric-top"><span class="metric-label">GPU 设备</span><span class="metric-icon-box ic-amber">${ICONS.gpu}</span></div>
-      <div class="metric-value num"><span id="ov-gpu-count">${gpus.length}</span> <span id="ov-gpu-avg" style="font-size:.9rem;font-weight:600;color:var(--text2)">张 · 均载 ${avgGpu}%</span></div>
-      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-gpu-bar" style="width:${avgGpu}%;background:var(--grad-gpu)"></div></div>
+      <div class="metric-value num"><span id="ov-gpu-count">${gpus.length}</span> <span id="ov-gpu-avg" style="font-size:.9rem;font-weight:600;color:var(--text2)">张 · 均载 ${percentText(avgGpu)}</span></div>
+      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-gpu-bar" style="width:${clampPct(avgGpu)}%;background:${avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)'}"></div></div>
       <div class="metric-sub" id="ov-gpu-sub">${esc(gpuNames || '未检测到 GPU')}</div>
     </div>
     <div class="card metric-card theme-load anim-enter" style="--stagger:4">
@@ -1473,9 +1716,11 @@ function overviewHTML(d) {
 }
 
 function gpuStatusInfo(g) {
+  if (g.stale || g.allocation_state === 'unknown' || g.utilization_valid === false || g.memory_valid === false
+      || metricValue(g.utilization) === null || gpuMemoryPercent(g) === null) return { cls: 'unknown', label: g.stale ? '数据已过期' : '状态未知' };
   if (g.temperature !== null && g.temperature > 80) return { cls: 'hot', label: '高温警戒' };
-  if (g.utilization > 10 || (g.processes && g.processes.length > 0)) return { cls: 'busy', label: '计算运行中' };
-  return { cls: 'idle', label: '空闲待命' };
+  return g.free || g.allocation_state === 'free'
+    ? { cls: 'idle', label: '空闲待命' } : { cls: 'busy', label: '计算运行中' };
 }
 
 function gpuSectionHTML(d) {
@@ -1493,7 +1738,7 @@ function gpuSectionHTML(d) {
       <span id="gpu-cuda-copy-wrap">${freeGpuButtonHTML(d.gpus)}</span>
       <span class="section-line"></span>
     </div>
-    <div class="gpu-grid">${d.gpus.map((g, i) => gpuCardHTML(g, i, history)).join('')}</div>
+    <div class="gpu-grid">${d.gpus.map((g, i) => gpuCardHTML(g, i, history, d.poll_interval || 1)).join('')}</div>
   </div>`;
 }
 
@@ -1524,9 +1769,9 @@ function gpuProcRowsHTML(procs, gpuIdx) {
   }).join('');
 }
 
-function gpuCardHTML(g, arrIdx, history = []) {
-  const util = clampPct(g.utilization);
-  const mp = g.memory_total > 0 ? clampPct(Math.round(g.memory_used / g.memory_total * 100)) : 0;
+function gpuCardHTML(g, arrIdx, history = [], pollInterval = 1) {
+  const util = metricValue(g.utilization, g.utilization_valid);
+  const mp = gpuMemoryPercent(g);
   const st = gpuStatusInfo(g);
 
   const hasTemp = g.temperature !== null && g.temperature !== undefined;
@@ -1544,7 +1789,7 @@ function gpuCardHTML(g, arrIdx, history = []) {
 
   const gpuHist = history.map(h => {
     const found = (h.gpus || []).find(item => item.index === g.index);
-    return found ? found.util : 0;
+    return found ? metricValue(found.util) : null;
   });
 
   return `<div class="card gpu-card anim-enter" style="--stagger:${6 + arrIdx}">
@@ -1582,12 +1827,12 @@ function gpuCardHTML(g, arrIdx, history = []) {
       </div>
     </div>
     <div class="gpu-mem">
-      <div class="gpu-mem-header"><span class="l">显存占用</span><span class="r mono" id="gpu-mem-text-${g.index}">${g.memory_used} / ${g.memory_total} MiB (${mp}%)</span></div>
-      <div class="pbar"><div class="pbar-fill" id="gpu-mem-bar-${g.index}" style="width:${mp}%;background:${grad(mp)}"></div></div>
+      <div class="gpu-mem-header"><span class="l">显存占用</span><span class="r mono" id="gpu-mem-text-${g.index}">${gpuMemoryText(g)}</span></div>
+      <div class="pbar"><div class="pbar-fill" id="gpu-mem-bar-${g.index}" style="width:${clampPct(mp)}%;background:${mp === null ? 'var(--text3)' : grad(mp)}"></div></div>
     </div>
     <div class="gpu-spark-wrap">
       <div class="gpu-spark-head"><span>算力利用率趋势 (最近 <span id="gpu-spark-count-${g.index}">${Math.max(1, gpuHist.length)}</span> 次采样)</span><span class="gpu-trend-axis-note">横轴：采样时间　·　纵轴：利用率 %</span></div>
-      <div class="gpu-spark-box" id="gpu-spark-box-${g.index}">${gpuTrendChartSVG(g.index, gpuHist, history.map(h => h.ts || h.t || ''))}</div>
+      <div class="gpu-spark-box" id="gpu-spark-box-${g.index}">${gpuTrendChartSVG(g.index, gpuHist, history.map(h => h.ts ?? h.t ?? ''), pollInterval * 1000)}</div>
     </div>
     <div class="gpu-procs">
       <h4><span>运行中的 GPU 进程 (<span id="gpu-proc-count-${g.index}">${g.processes.length}</span>)</span><span style="font-weight:500;text-transform:none;letter-spacing:0">点击目录可复制 · 点击命令展开</span></h4>
@@ -1601,7 +1846,8 @@ function gpuCardHTML(g, arrIdx, history = []) {
 
 function sysAndDiskHTML(d, disks) {
   const history = d.history || [];
-  const net = d.network || { rx_bps: 0, tx_bps: 0 };
+  const net = d.network || {};
+  const { series: netSeries, peak: netPeak } = networkHistoryMetrics(history, net);
   const cpuPct = clampPct(d.cpu.usage);
   const memPct = clampPct(d.memory.percent);
   const swapPct = clampPct(d.swap.percent);
@@ -1634,12 +1880,12 @@ function sysAndDiskHTML(d, disks) {
         </div>
         <div class="net-box">
           <div class="net-rates">
-            <div class="net-rate-item"><span class="net-rate-lbl">网络接收 (RX)</span><span class="net-rate-val mono net-rx" id="sys-net-rx">${fmtRate(net.rx_bps)}</span></div>
-            <div class="net-rate-item"><span class="net-rate-lbl">网络发送 (TX)</span><span class="net-rate-val mono net-tx" id="sys-net-tx">${fmtRate(net.tx_bps)}</span></div>
+            <div class="net-rate-item"><span class="net-rate-lbl">网络接收 (RX)</span><span class="net-rate-val mono net-rx" id="sys-net-rx">${fmtRate(metricValue(net.rx_bps, net.rx_valid))}</span></div>
+            <div class="net-rate-item"><span class="net-rate-lbl">网络发送 (TX)</span><span class="net-rate-val mono net-tx" id="sys-net-tx">${fmtRate(metricValue(net.tx_bps, net.tx_valid))}</span></div>
           </div>
           <div class="net-spark-wrap">
-            <span class="net-peak mono" id="sys-net-peak">峰值 ${fmtRate(history.length ? Math.max(...history.map(h => (h.rx_bps || 0) + (h.tx_bps || 0))) : (net.rx_bps + net.tx_bps))}</span>
-            <div class="sparkline-box" style="width:140px;height:32px">${sparklineSVG('sys-net-spark', history.map(h => (h.rx_bps || 0) + (h.tx_bps || 0)), '#059669', null, 140, 32)}</div>
+            <span class="net-peak mono" id="sys-net-peak">峰值 ${fmtRate(netPeak)}</span>
+            <div class="sparkline-box" style="width:140px;height:32px">${sparklineSVG('sys-net-spark', netSeries, '#059669', null, 140, 32)}</div>
           </div>
         </div>
       </div>
@@ -1696,14 +1942,14 @@ function gaugeHTML(pct, size, idx) {
   const clamped = clampPct(pct);
   const r = size / 2 - 13, c = 2 * Math.PI * r;
   const off = c * (1 - clamped / 100);
-  const color = gaugeStroke(clamped);
+  const color = metricValue(pct) === null ? 'var(--text3)' : gaugeStroke(clamped);
   return `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">
     <circle cx="${size/2}" cy="${size/2}" r="${r + 6}" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="1" stroke-dasharray="2 4"/>
     <circle cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="#e2e8f0" stroke-width="10"/>
     <circle id="gpu-gauge-arc-${idx}" cx="${size/2}" cy="${size/2}" r="${r}" fill="none" stroke="${color}" stroke-width="10"
       stroke-dasharray="${c}" stroke-dashoffset="${off}" transform="rotate(-90 ${size/2} ${size/2})"
       stroke-linecap="round" style="transition:stroke-dashoffset .75s cubic-bezier(.4,0,.2,1);filter:drop-shadow(0 2px 6px rgba(15,23,42,0.12))"/>
-    <text id="gpu-gauge-pct-${idx}" x="${size/2}" y="${size/2 - 3}" text-anchor="middle" fill="#0f172a" font-size="22" font-weight="800">${clamped}%</text>
+    <text id="gpu-gauge-pct-${idx}" x="${size/2}" y="${size/2 - 3}" text-anchor="middle" fill="#0f172a" font-size="22" font-weight="800">${percentText(pct)}</text>
     <text x="${size/2}" y="${size/2 + 16}" text-anchor="middle" fill="#64748b" font-size="10.5" font-weight="600">GPU 利用率</text>
   </svg>`;
 }
@@ -1734,7 +1980,21 @@ function fmtB(b) {
   const i = Math.min(u.length - 1, Math.floor(Math.log(b) / Math.log(1024)));
   return (b / Math.pow(1024, i)).toFixed(1) + ' ' + u[i];
 }
+function networkReadingTotal(sample = {}) {
+  const rx = metricValue(sample.rx_bps, sample.rx_valid);
+  const tx = metricValue(sample.tx_bps, sample.tx_valid);
+  return rx === null || tx === null ? null : rx + tx;
+}
+
+function networkHistoryMetrics(history, network) {
+  const series = (history || []).map(sample => networkReadingTotal(sample));
+  const measured = series.filter(value => value !== null);
+  const peak = series.length ? (measured.length ? Math.max(...measured) : null) : networkReadingTotal(network);
+  return { series, peak };
+}
+
 function fmtRate(bps) {
+  if (metricValue(bps) === null) return '未知';
   if (!bps || bps <= 0 || !Number.isFinite(Number(bps))) return '0 B/s';
   return fmtB(bps) + '/s';
 }
@@ -1828,31 +2088,34 @@ function downsamplePoints(points, max) {
 
 function historyRowValues(p) {
   const gs = p.gpus || [];
-  const util = gs.length
-    ? gs.reduce((a, g) => a + (Number(g.util) || 0), 0) / gs.length : 0;
-  const temps = gs.map(g => Number(g.temp)).filter(Number.isFinite);
+  const util = Object.prototype.hasOwnProperty.call(p, 'gpu_util_avg')
+    ? metricValue(p.gpu_util_avg) : meanMetric(gs.map(g => g.util));
+  const temps = gs.map(g => metricValue(g.temp)).filter(value => value !== null);
   return {
-    cpu: Number(p.cpu) || 0,
-    mem: Number(p.mem) || 0,
+    cpu: metricValue(p.cpu),
+    mem: metricValue(p.mem),
     gpu: util,
     temp: temps.length ? Math.max(...temps) : null,
-    rx: Number(p.rx_bps) || 0,
-    tx: Number(p.tx_bps) || 0,
+    rx: metricValue(p.rx_bps),
+    tx: metricValue(p.tx_bps),
   };
 }
 
-function renderHistoryChart(points) {
+function renderHistoryChart(points, meta = lastHistoryMeta) {
   const W = 900, H = 280;
   const m = { l: 62, r: 20, t: 18, b: 50 };
   const pw = W - m.l - m.r;
   const ph = H - m.t - m.b;
-  const enriched = points.map(p => ({
-    ts: p.ts_ms, cpu: Number(p.cpu) || 0, mem: Number(p.mem) || 0,
-    gpu: historyRowValues(p).gpu,
-  }));
+  const enriched = points.filter(p => Number.isFinite(Number(p.ts_ms))).map(p => ({
+    ts: Number(p.ts_ms), ...historyRowValues(p), segments: p.segments || {},
+  })).sort((a, b) => a.ts - b.ts);
   const n = enriched.length;
   lastChartPoints = enriched;
-  const xAt = i => m.l + (n === 1 ? pw / 2 : (i / (n - 1)) * pw);
+  const start = metricValue(meta.start_ms) ?? (n ? enriched[0].ts : Date.now());
+  const end = Math.max(start + 1, metricValue(meta.end_ms) ?? (n ? enriched[n - 1].ts : start + 1));
+  const xTime = ts => m.l + Math.max(0, Math.min(1, (ts - start) / (end - start))) * pw;
+  const xAt = i => xTime(enriched[i].ts);
+  lastHistoryGeometry = { start, end, m, pw, W, H };
   const yAt = v => m.t + ph - (Math.max(0, Math.min(100, v)) / 100) * ph;
 
   const yTicks = [0, 25, 50, 75, 100];
@@ -1860,24 +2123,36 @@ function renderHistoryChart(points) {
     <line x1="${m.l}" y1="${yAt(v)}" x2="${m.l + pw}" y2="${yAt(v)}" style="stroke:var(--grid-line)" stroke-width="1"/>
     <text x="${m.l - 10}" y="${yAt(v) + 4}" text-anchor="end" class="hist-axis-text">${v}%</text>`).join('');
 
-  const tickCount = Math.min(6, n);
+  const tickCount = n ? 6 : 0;
   const vGrid = [];
   const xLabels = [];
   const axisLabel = historyHours >= 24 ? formatAxisDateTime : formatAxisTime;
   for (let i = 0; i < tickCount; i++) {
-    const idx = tickCount === 1 ? 0 : Math.round(i * (n - 1) / (tickCount - 1));
-    const x = xAt(idx);
+    const ts = start + i * (end - start) / (tickCount - 1);
+    const x = xTime(ts);
     vGrid.push(`<line x1="${x}" y1="${m.t}" x2="${x}" y2="${m.t + ph}" style="stroke:var(--grid-line)" stroke-width="1" stroke-dasharray="4 4"/>`);
-    xLabels.push(`<text x="${x}" y="${m.t + ph + 20}" text-anchor="middle" class="hist-axis-text">${esc(axisLabel(enriched[idx].ts))}</text>`);
+    xLabels.push(`<text x="${x}" y="${m.t + ph + 20}" text-anchor="middle" class="hist-axis-text">${esc(axisLabel(ts))}</text>`);
   }
 
   const visibleSeries = HIST_SERIES.filter(s => !hiddenHistorySeries.has(s.key));
+  const hasMeasurements = enriched.some(point => visibleSeries.some(series => point[series.key] !== null));
+  const unknownNotice = hasMeasurements ? '' : `<text x="${m.l + pw / 2}" y="${m.t + ph / 2}" text-anchor="middle" class="hist-axis-title">指标未知 · 暂无有效采样</text>`;
   const lines = visibleSeries.map(s => {
-    const coords = enriched.map((p, i) => `${xAt(i).toFixed(1)},${yAt(p[s.key]).toFixed(1)}`).join(' ');
-    const dots = n <= 60 ? enriched.map((p, i) =>
+    const parts = [];
+    let part = [], previous = null;
+    enriched.forEach((p, i) => {
+      const value = p[s.key], segment = p.segments[s.key];
+      const changed = previous && (segment !== undefined && segment !== previous.segments[s.key]);
+      const rawGap = previous && segment === undefined && p.ts - previous.ts > 3 * (meta.sample_interval_ms || 10000);
+      if (value === null || changed || rawGap) { if (part.length) parts.push(part); part = []; }
+      if (value !== null) part.push(`${xAt(i).toFixed(1)},${yAt(value).toFixed(1)}`);
+      previous = value === null ? null : p;
+    });
+    if (part.length) parts.push(part);
+    const dots = n <= 60 ? enriched.map((p, i) => p[s.key] === null ? '' :
       `<circle cx="${xAt(i).toFixed(1)}" cy="${yAt(p[s.key]).toFixed(1)}" r="2.4" style="fill:${s.color}"><title>${esc(fmtHistoryTime(p.ts))} · ${esc(s.label)} ${p[s.key].toFixed(1)}%</title></circle>`
     ).join('') : '';
-    return `<polyline points="${coords}" fill="none" style="stroke:${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>${dots}`;
+    return parts.map(coords => `<polyline points="${coords.join(' ')}" fill="none" style="stroke:${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`).join('') + dots;
   }).join('');
 
   return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="历史利用率趋势图，横坐标为采集时间，纵坐标为百分比">
@@ -1885,7 +2160,7 @@ function renderHistoryChart(points) {
     ${hGrid}${vGrid.join('')}
     <line x1="${m.l}" y1="${m.t + ph}" x2="${m.l + pw}" y2="${m.t + ph}" style="stroke:var(--text3)" stroke-width="1.2"/>
     <line x1="${m.l}" y1="${m.t}" x2="${m.l}" y2="${m.t + ph}" style="stroke:var(--text3)" stroke-width="1.2"/>
-    ${lines}${xLabels.join('')}
+    ${lines}${unknownNotice}${xLabels.join('')}
     <text x="16" y="${m.t + ph / 2}" transform="rotate(-90 16 ${m.t + ph / 2})" text-anchor="middle" class="hist-axis-title">纵坐标 · 利用率 (%)</text>
     <text x="${m.l + pw / 2}" y="${H - 8}" text-anchor="middle" class="hist-axis-title">横坐标 · 采集时间</text>
   </svg>`;
@@ -1893,6 +2168,30 @@ function renderHistoryChart(points) {
 
 
 var lastChartPoints = [];
+let lastHistoryGeometry = null;
+
+function historyHoverSample(timestamp) {
+  if (!lastChartPoints.length) return null;
+  let lo = 0, hi = lastChartPoints.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (lastChartPoints[mid].ts < timestamp) lo = mid + 1; else hi = mid;
+  }
+  const left = lastChartPoints[Math.max(0, lo - 1)];
+  const right = lastChartPoints[Math.min(lastChartPoints.length - 1, lo)];
+  const point = Math.abs(timestamp - left.ts) <= Math.abs(right.ts - timestamp) ? left : right;
+  const missing = {};
+  HIST_SERIES.forEach(series => {
+    const key = series.key;
+    const outside = timestamp < lastChartPoints[0].ts || timestamp > lastChartPoints[lastChartPoints.length - 1].ts;
+    const segmentGap = left !== right && timestamp > left.ts && timestamp < right.ts
+      && (left.segments[key] !== right.segments[key] || left[key] === null || right[key] === null);
+    const legacyGap = left !== right && left.segments[key] === undefined
+      && right.ts - left.ts > 3 * (lastHistoryMeta.sample_interval_ms || 10000);
+    missing[key] = outside || segmentGap || legacyGap;
+  });
+  return { point, missing };
+}
 
 function bindHistoryHover() {
   const wrap = document.getElementById('hist-chart');
@@ -1902,20 +2201,38 @@ function bindHistoryHover() {
     const tooltip = document.getElementById('hist-tooltip');
     const cross = document.getElementById('hist-crosshair');
     const stage = wrap.parentElement;
-    if (!tooltip || !cross || !stage || !lastChartPoints.length) return;
-    const rect = wrap.getBoundingClientRect();
+    const svg = wrap.querySelector('svg');
+    const geom = lastHistoryGeometry;
+    if (!tooltip || !cross || !stage || !svg || !geom || !lastChartPoints.length) return;
+    const rect = svg.getBoundingClientRect();
     if (!rect.width) return;
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const p = lastChartPoints[Math.round(ratio * (lastChartPoints.length - 1))];
-    if (!p) return;
+    let svgX;
+    const matrix = svg.getScreenCTM && svg.getScreenCTM();
+    if (matrix && svg.createSVGPoint) {
+      const cursor = svg.createSVGPoint(); cursor.x = e.clientX; cursor.y = e.clientY;
+      svgX = cursor.matrixTransform(matrix.inverse()).x;
+    } else {
+      const scale = Math.min(rect.width / geom.W, rect.height / geom.H);
+      svgX = (e.clientX - rect.left - (rect.width - geom.W * scale) / 2) / scale;
+    }
+    const ratio = Math.max(0, Math.min(1, (svgX - geom.m.l) / geom.pw));
+    const sample = historyHoverSample(geom.start + ratio * (geom.end - geom.start));
+    if (!sample) return;
+    const p = sample.point;
+    const visible = HIST_SERIES.filter(s => !hiddenHistorySeries.has(s.key));
+    const noSample = visible.length && visible.every(s => sample.missing[s.key]);
     const stageRect = stage.getBoundingClientRect();
-    const x = e.clientX - stageRect.left;
-    cross.style.left = x + 'px';
-    cross.style.display = 'block';
-    const rows = HIST_SERIES.filter(s => !hiddenHistorySeries.has(s.key)).map(s =>
-      `<div class="tt-row"><span>${esc(s.label)}</span><b>${Number(p[s.key]).toFixed(1)}%</b></div>`
-    ).join('');
-    tooltip.innerHTML = `<b>${esc(fmtHistoryTime(p.ts))}</b>${rows}`;
+    let x = e.clientX - stageRect.left;
+    if (!noSample && matrix && svg.createSVGPoint) {
+      const position = svg.createSVGPoint();
+      position.x = geom.m.l + (p.ts - geom.start) / (geom.end - geom.start) * geom.pw;
+      position.y = geom.m.t;
+      x = position.matrixTransform(matrix).x - stageRect.left;
+    }
+    cross.style.left = x + 'px'; cross.style.display = noSample ? 'none' : 'block';
+    const rows = visible.map(s => '<div class="tt-row"><span>' + esc(s.label) + '</span><b>'
+      + (sample.missing[s.key] ? '无采样' : percentText(p[s.key])) + '</b></div>').join('');
+    tooltip.innerHTML = '<b>' + (noSample ? '无采样' : esc(fmtHistoryTime(p.ts))) + '</b>' + rows;
     tooltip.style.display = 'block';
     tooltip.style.left = Math.max(0, Math.min(x + 10, stageRect.width - 180)) + 'px';
     tooltip.style.top = '12px';
@@ -1941,7 +2258,7 @@ function historyLegendHTML() {
 function refreshHistoryChart() {
   const chartEl = document.getElementById('hist-chart');
   if (!chartEl || !lastHistoryPoints.length) return;
-  chartEl.innerHTML = renderHistoryChart(downsamplePoints(lastHistoryPoints, 120)) + historyLegendHTML();
+  chartEl.innerHTML = renderHistoryChart(lastHistoryPoints) + historyLegendHTML();
   bindHistoryHover();
 }
 
@@ -2005,18 +2322,19 @@ function showRangeError(kind, error) {
     + kind + '">重试</button></div>';
 }
 
-function renderHistorySection(points, total, rangeKey) {
+function renderHistorySection(points, total, rangeKey, meta = {}) {
   const countEl = document.getElementById('hist-count');
   const chartEl = document.getElementById('hist-chart');
   clearRangeDisplay('history');
   finishRangeLoading(chartEl, rangeKey);
   if (countEl) countEl.textContent = (Number.isFinite(total) ? total : points.length) + ' 点';
   lastHistoryPoints = points;
+  lastHistoryMeta = meta;
   if (!points.length) {
     if (chartEl) chartEl.innerHTML = emptyStateHTML('该时间范围内暂无采样数据', '稍后再试，或切换到更长的时间范围');
     return;
   }
-  if (chartEl) chartEl.innerHTML = renderHistoryChart(downsamplePoints(points, 120)) + historyLegendHTML();
+  if (chartEl) chartEl.innerHTML = renderHistoryChart(points, meta) + historyLegendHTML();
   bindHistoryHover();
 }
 
@@ -2100,7 +2418,7 @@ function renderGpuUsage(items, total, truncated, rangeKey) {
   setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML(lastGpuUsageItems, total, truncated));
 }
 
-async function loadGpuUsage(force) {
+async function loadGpuUsage(force, options = {}) {
   if (current === OVERVIEW_ID) return;
   const box = document.getElementById('gpu-usage-table');
   if (!box) return;
@@ -2126,6 +2444,11 @@ async function loadGpuUsage(force) {
   lastGpuUsageKey = key;
   lastGpuUsageAt = Date.now();
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener('abort', cancel, { once: true });
+  }
   const activeRequest = { key, controller };
   gpuUsageRequest = activeRequest;
   try {
@@ -2134,17 +2457,19 @@ async function loadGpuUsage(force) {
     });
     if (!payload || !Array.isArray(payload.items)) throw apiError('返回数据格式异常', 'INVALID_JSON');
     if (!controller.signal.aborted) rememberRangeResponse(gpuUsageResponseCache, cacheKey, payload);
-    if (isCurrent()) renderGpuUsage(payload.items || [], payload.total, payload.truncated, key);
+    if (!controller.signal.aborted && isCurrent()) renderGpuUsage(payload.items || [], payload.total, payload.truncated, key);
   } catch (error) {
-    if (!isCurrent()) return;
+    if (controller.signal.aborted || !isCurrent()) return;
     showRangeError('gpuUsage', error);
   } finally {
+    if (options.signal) options.signal.removeEventListener('abort', cancel);
+    if (controller.signal.aborted && gpuUsageRequest === activeRequest) finishRangeLoading(box);
     if (gpuUsageLoading === key) gpuUsageLoading = '';
     if (gpuUsageRequest === activeRequest) gpuUsageRequest = null;
   }
 }
 
-async function loadHistory(force) {
+async function loadHistory(force, options = {}) {
   if (current === OVERVIEW_ID) return;
   if (!document.getElementById('hist-section')) return;
   const chart = document.getElementById('hist-chart');
@@ -2160,7 +2485,7 @@ async function loadHistory(force) {
   const cached = historyResponseCache.get(cacheKey);
   const cacheFresh = cached && Date.now() - cached.at < 25000;
   if (cacheFresh) {
-    renderHistorySection(cached.payload.points || [], cached.payload.total, key);
+    renderHistorySection(cached.payload.points || [], cached.payload.total, key, cached.payload);
     if (!force) return;
   }
   if (!force && chart.dataset.rangeKey === key && key === lastHistoryKey && Date.now() - lastHistoryAt < 25000) return;
@@ -2171,6 +2496,11 @@ async function loadHistory(force) {
   lastHistoryKey = key;
   lastHistoryAt = Date.now();
   const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort();
+    else options.signal.addEventListener('abort', cancel, { once: true });
+  }
   const activeRequest = { key, controller };
   historyRequest = activeRequest;
   try {
@@ -2179,11 +2509,13 @@ async function loadHistory(force) {
     });
     if (!payload || !Array.isArray(payload.points)) throw apiError('返回数据格式异常', 'INVALID_JSON');
     if (!controller.signal.aborted) rememberRangeResponse(historyResponseCache, cacheKey, payload);
-    if (isCurrent()) renderHistorySection(payload.points || [], payload.total, key);
+    if (!controller.signal.aborted && isCurrent()) renderHistorySection(payload.points || [], payload.total, key, payload);
   } catch (error) {
-    if (!isCurrent()) return;
+    if (controller.signal.aborted || !isCurrent()) return;
     showRangeError('history', error);
   } finally {
+    if (options.signal) options.signal.removeEventListener('abort', cancel);
+    if (controller.signal.aborted && historyRequest === activeRequest) finishRangeLoading(chart);
     if (historyLoading === key) historyLoading = '';
     if (historyRequest === activeRequest) historyRequest = null;
   }
@@ -2192,8 +2524,8 @@ async function loadHistory(force) {
 function abortRangeRequest(kind) {
   const active = kind === 'history' ? historyRequest : gpuUsageRequest;
   if (active) active.controller.abort();
-  if (kind === 'history') historyRequest = null;
-  else gpuUsageRequest = null;
+  if (kind === 'history') { historyRequest = null; historyLoading = ''; finishRangeLoading(document.getElementById('hist-chart')); }
+  else { gpuUsageRequest = null; gpuUsageLoading = ''; finishRangeLoading(document.getElementById('gpu-usage-table')); }
 }
 
 function rememberRangeResponse(cache, key, payload) {

@@ -67,8 +67,8 @@ def test_unauthenticated_access_is_blocked(client):
     assert detail.status_code == 401
 
     health = client.get('/api/health')
-    assert health.status_code == 200
-    assert health.get_json()['status'] == 'ok'
+    assert health.status_code == 503
+    assert health.get_json()['status'] == 'degraded'
 
 
 def test_login_rejects_wrong_password_and_succeeds_with_correct(client):
@@ -117,7 +117,8 @@ def test_refresh_requires_csrf_and_is_rate_limited(client, monkeypatch):
     assert bad_csrf.status_code == 403
 
     ok = client.post('/api/server/n1/refresh', headers={'X-CSRF-Token': token})
-    assert ok.status_code == 200
+    assert ok.status_code == 202
+    assert ok.get_json()['refresh']['id'] > 0
 
     limited = client.post('/api/server/n1/refresh', headers={'X-CSRF-Token': token})
     assert limited.status_code == 429
@@ -210,7 +211,7 @@ def test_refresh_without_csrf_when_auth_disabled(client, monkeypatch):
     )
     assert client.post('/api/server/n2/refresh').status_code == 403
     token = _meta_token(client.get('/').get_data(as_text=True))
-    assert client.post('/api/server/n2/refresh', headers={'X-CSRF-Token': token}).status_code == 200
+    assert client.post('/api/server/n2/refresh', headers={'X-CSRF-Token': token}).status_code == 202
     assert client.get('/').status_code == 200
 
 

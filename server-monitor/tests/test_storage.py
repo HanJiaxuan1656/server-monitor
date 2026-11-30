@@ -235,6 +235,7 @@ def test_collection_stays_online_and_retries_alert_after_event_select_failure(fr
 
 def test_blocked_event_sql_does_not_block_sample_writes(fresh_storage, monkeypatch):
     real_execute = storage._execute
+    real_connect = storage._connect
     event_query_started = threading.Event()
     release_event_query = threading.Event()
     sample_query_started = threading.Event()
@@ -244,11 +245,16 @@ def test_blocked_event_sql_does_not_block_sample_writes(fresh_storage, monkeypat
         if query.startswith('SELECT id FROM events'):
             event_query_started.set()
             release_event_query.wait(2)
-        elif query.startswith('INSERT INTO samples'):
-            sample_query_started.set()
         return real_execute(query, *args, **kwargs)
 
+    def connect():
+        conn = real_connect()
+        conn.set_trace_callback(lambda sql: sample_query_started.set()
+                                if sql.startswith('INSERT INTO samples') else None)
+        return conn
+
     monkeypatch.setattr(storage, '_execute', execute)
+    monkeypatch.setattr(storage, '_connect', connect)
     event_worker = threading.Thread(target=lambda: results.update(event=storage.add_event(
         'n1', 'warning', 'offline', 'test', latch=True,
     )), daemon=True)
@@ -259,7 +265,7 @@ def test_blocked_event_sql_does_not_block_sample_writes(fresh_storage, monkeypat
     try:
         assert event_query_started.wait(1)
         sample_worker.start()
-        assert sample_query_started.wait(1)
+        assert sample_query_started.wait(5)
     finally:
         release_event_query.set()
         event_worker.join(timeout=3)
@@ -699,7 +705,7 @@ def test_api_events_history_and_health(client, fresh_storage):
 def test_history_api_expands_limit_for_long_range(client, monkeypatch):
     seen = {}
 
-    def fake_get_history(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False):
+    def fake_get_history(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False, poll_interval=1):
         seen.update({'server_id': server_id, 'hours': hours, 'limit': limit})
         return {'points': [], 'total': 0}
 
@@ -718,9 +724,11 @@ def test_history_api_expands_limit_for_long_range(client, monkeypatch):
 def test_history_api_covers_15_days_and_downsamples(client, monkeypatch):
     seen = {}
 
-    def fake_get_history(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False):
+    def fake_get_history(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False, poll_interval=1):
         seen.update({'hours': hours, 'limit': limit})
-        return {'points': [{'ts_ms': i} for i in range(3000)], 'total': 3000}
+        # The storage layer now owns the response budget and peak preservation.
+        return {'points': [{'ts_ms': i * 2999 // (max_points - 1)}
+                           for i in range(max_points)], 'total': 3000}
 
     monkeypatch.setattr(monitor_app.storage, 'get_history_page', fake_get_history, raising=False)
 

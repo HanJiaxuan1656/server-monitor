@@ -14,3 +14,7 @@ server-monitor/*.log
 server-monitor/.venv/
 .workbuddy/
 .idea/
+server-monitor/.venv-test/
+server-monitor/.venv-lock-check/
+server-monitor/test-results/
+server-monitor/playwright-report/

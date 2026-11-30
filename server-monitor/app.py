@@ -2,7 +2,7 @@
 """实验室服务器监控仪表盘 - 后端服务"""
 
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_for_futures
 from datetime import datetime, timedelta
 import base64
 import copy
@@ -25,6 +25,7 @@ from flask import Flask, jsonify, redirect, render_template, request, session, u
 import paramiko
 
 import monitor_storage as storage
+from monitor_metrics import metric_value, gpu_average, gpu_memory_values, history_values
 from monitor_config import (
     DEFAULT_CONFIG as _DEFAULT_CONFIG,
     load_config as _load_config, load_dotenv as _load_dotenv,
@@ -101,6 +102,15 @@ _inflight_started = {}
 _last_submit = {}
 _stalled_reported = set()
 _scheduler_lock = threading.Lock()
+_collection_tasks = {}
+_collection_context = threading.local()
+_collector_thread = None
+_collector_stop = threading.Event()
+_collector_started_mono = None
+_collector_tick_mono = None
+_last_success_mono = {}
+_last_success_ms = {}
+_collector_lifecycle_lock = threading.Lock()
 COLLECT_TIMEOUT = 15
 STALL_TIMEOUT = 45
 
@@ -337,28 +347,17 @@ from monitor_parser import (
     set_gpu_free_thresholds, parse_sections, safe_int, safe_float,
     parse_optional_int, parse_optional_float, parse_cpu_stat_line,
     calc_cpu_usage, parse_meminfo, parse_net_dev, parse_who_login_map,
-    parse_users, parse_server_data, is_gpu_free,
+    parse_users, parse_server_data, is_gpu_free, gpu_allocation_state,
 )
 
 
 def _build_history_point(data):
-    return {
-        't': data['timestamp'],
-        'ts': data.get('timestamp_ms'),
-        'cpu': data['cpu']['usage'],
-        'mem': data['memory']['percent'],
-        'rx_bps': data['network']['rx_bps'],
-        'tx_bps': data['network']['tx_bps'],
-        'gpus': [
-            {
-                'index': g['index'],
-                'util': g['utilization'],
-                'temp': g['temperature'],
-                'mem_pct': round(g['memory_used'] / g['memory_total'] * 100, 1) if g['memory_total'] else 0.0,
-            }
-            for g in data.get('gpus', [])
-        ],
-    }
+    return dict(history_values(data), t=data['timestamp'], ts=data.get('timestamp_ms'))
+
+
+def _collection_cancelled():
+    task = getattr(_collection_context, 'task', None)
+    return bool(task and task.get('cancelled'))
 
 
 def collect_server_data(server_id):
@@ -376,7 +375,12 @@ def collect_server_data(server_id):
             sample_cpu_twice=not has_cpu_prev,
         )
         try:
+            if _collection_cancelled():
+                return server_cache.get(server_id)
             client = get_ssh_client(server_id)
+            if _collection_cancelled():
+                _close_ssh_client(server_id)
+                return server_cache.get(server_id)
             _, stdout, _ = client.exec_command(cmd, timeout=COLLECT_TIMEOUT)
             output = stdout.read().decode('utf-8', errors='replace')
             now_mono = time.monotonic()
@@ -391,14 +395,20 @@ def collect_server_data(server_id):
             )
             hist_limit = max(10, safe_int(CONFIG.get('history_size', 60), 60))
             with cache_lock:
+                if _collection_cancelled():
+                    return server_cache.get(server_id)
                 static_cache[server_id] = new_static
                 prev_samples[server_id] = new_sample
                 server_cache[server_id] = data
+                _last_success_mono[server_id] = now_mono
+                _last_success_ms[server_id] = data['timestamp_ms']
                 if server_id not in history_cache or history_cache[server_id].maxlen != hist_limit:
                     history_cache[server_id] = deque(
                         history_cache.get(server_id, []), maxlen=hist_limit
                     )
                 history_cache[server_id].append(_build_history_point(data))
+            if _collection_cancelled():
+                return server_cache.get(server_id)
             storage.record_sample(server_id, data, now_mono)
             evaluate_health_events(server_id, data)
             offline_cleared = _note_recovery(server_id, 'offline')
@@ -408,6 +418,8 @@ def collect_server_data(server_id):
                                   '%s 已恢复在线' % data.get('name', server_id))
             return data
         except Exception as exc:
+            if _collection_cancelled():
+                return server_cache.get(server_id)
             _close_ssh_client(server_id)
             srv = SERVERS.get(server_id, {'name': server_id, 'host': ''})
             offline_data = {
@@ -417,8 +429,11 @@ def collect_server_data(server_id):
                 'host': srv.get('host', ''),
                 'error': str(exc),
                 'timestamp': datetime.now().strftime('%H:%M:%S'),
+                'timestamp_ms': int(time.time() * 1000),
             }
             with cache_lock:
+                if _collection_cancelled():
+                    return server_cache.get(server_id)
                 prev_status = (server_cache.get(server_id) or {}).get('status')
                 # 节点离线后清除动态差值基准与静态缓存，便于恢复后重新抓取
                 prev_samples.pop(server_id, None)
@@ -628,19 +643,40 @@ def start_storage_maintenance():
     return _storage_maintenance_thread
 
 
+def _start_persistence():
+    path = storage.init_storage(CONFIG, BASE_DIR)
+    if storage.stats().get('migration_pending'):
+        raise RuntimeError('历史数据库迁移未完成，采集尚未启动；请修复存储故障后重试')
+    if path is not None:
+        start_storage_maintenance()
+    return path
+
+
 def shutdown_resources():
-    """进程退出时唤醒维护线程，关闭采集线程池与所有 SSH 连接。"""
+    """Stop submitting before closing transports that unblock running reads."""
+    global _collector_pool
+    _collector_stop.set()
     _storage_maintenance_stop.set()
-    worker = _storage_maintenance_thread
-    if worker and worker is not threading.current_thread():
-        worker.join(timeout=6)
+    with _scheduler_lock:
+        for task in _collection_tasks.values():
+            if task['state'] in ('queued', 'running'):
+                task['cancelled'] = True
+        futures = list(_inflight.values())
+    for future in futures:
+        future.cancel()
+    ssh_manager.close_all()
+    for worker in (_collector_thread, _storage_maintenance_thread):
+        if worker and worker is not threading.current_thread():
+            worker.join(timeout=6)
+    if futures:
+        wait_for_futures(futures, timeout=6)
     try:
         pool = _collector_pool
         if pool:
             pool.shutdown(wait=False, cancel_futures=True)
+            _collector_pool = None
     except Exception as exc:
         logger.debug('关闭采集线程池失败: %s', exc)
-    ssh_manager.close_all()
     logger.info('采集线程池与 SSH 连接已关闭')
 
 
@@ -657,6 +693,7 @@ def _record_future_failure(sid, exc):
             'host': srv.get('host', ''),
             'error': str(exc),
             'timestamp': datetime.now().strftime('%H:%M:%S'),
+            'timestamp_ms': int(time.time() * 1000),
         }
     _resolve_active_health(sid)
     storage.add_event(sid, 'warning', 'offline',
@@ -664,24 +701,109 @@ def _record_future_failure(sid, exc):
                       latch=True)
 
 
+def _task_public(task):
+    return {key: task[key] for key in ('id', 'state', 'completed_id')}
+
+
+def _refresh_metadata(server_id):
+    with _scheduler_lock:
+        task = _collection_tasks.get(server_id)
+        return _task_public(task) if task else {'id': 0, 'state': 'idle', 'completed_id': 0}
+
+
+def _run_collection(server_id):
+    with _scheduler_lock:
+        task = _collection_tasks[server_id]
+        if task.get('cancelled'):
+            return None
+        task['state'] = 'running'
+        _inflight_started[server_id] = time.monotonic()
+    _collection_context.task = task
+    try:
+        return collect_server_data(server_id)
+    except Exception as exc:
+        # Publish failure before clients can observe the completed watermark.
+        if not task.get('cancelled'):
+            _record_future_failure(server_id, exc)
+        return None
+    finally:
+        with _scheduler_lock:
+            if task['state'] != 'timed_out':
+                task['completed_id'] = task['id']
+                task['state'] = 'completed'
+        _collection_context.task = None
+
+
+def submit_collection(server_id, force=False, now=None):
+    """Submit once per node, returning existing work without waiting for I/O."""
+    now = time.monotonic() if now is None else now
+    with _scheduler_lock:
+        if _collector_stop.is_set():
+            return None
+        future = _inflight.get(server_id)
+        if future is not None:
+            current_task = _collection_tasks[server_id]
+            if (not future.done() or current_task['completed_id'] < current_task['id']
+                    or (not future.cancelled() and future.exception() is not None)):
+                return _task_public(current_task)
+            _inflight.pop(server_id, None)
+            _inflight_started.pop(server_id, None)
+            _stalled_reported.discard(server_id)
+        interval = max(1, safe_int(CONFIG.get('poll_interval', 1), 1))
+        if not force and now - _last_submit.get(server_id, 0.0) < interval:
+            return None
+        previous = _collection_tasks.get(server_id, {})
+        task = {
+            'id': previous.get('id', 0) + 1, 'state': 'queued',
+            'completed_id': previous.get('completed_id', 0), 'cancelled': False,
+        }
+        _collection_tasks[server_id] = task
+        try:
+            _inflight[server_id] = _get_collector_pool().submit(_run_collection, server_id)
+        except Exception:
+            if previous:
+                _collection_tasks[server_id] = previous
+            else:
+                _collection_tasks.pop(server_id, None)
+            raise
+        _last_submit[server_id] = now
+        return _task_public(task)
+
+
 def _drain_inflight(now):
-    """回收已完成任务；对长时间卡住的节点强制断开连接以打断阻塞读取。"""
+    """Do not time out queued work or release slots until workers actually exit."""
+    expired, finished = [], []
     with _scheduler_lock:
         for sid, future in list(_inflight.items()):
+            task = _collection_tasks.get(sid)
+            started = _inflight_started.get(sid)
             if not future.done():
-                if (now - _inflight_started.get(sid, now) > STALL_TIMEOUT
+                if (started is not None and now - started > STALL_TIMEOUT
                         and sid not in _stalled_reported):
                     _stalled_reported.add(sid)
-                    logger.warning('节点 %s 采集超过 %ss，强制断开连接', sid, STALL_TIMEOUT)
-                    _close_ssh_client(sid)
+                    if task:
+                        task.update(state='timed_out', cancelled=True)
+                    expired.append((sid, task))
                 continue
-            try:
+            finished.append((sid, future, bool(task and task.get('cancelled'))))
+    for sid, task in expired:
+        _record_future_failure(sid, TimeoutError('采集超过 %s 秒' % STALL_TIMEOUT))
+        _close_ssh_client(sid)
+        with _scheduler_lock:
+            if task:
+                task['completed_id'] = task['id']
+    for sid, future, cancelled in finished:
+        try:
+            if not cancelled and not future.cancelled():
                 future.result()
-            except Exception as exc:
-                _record_future_failure(sid, exc)
-            _inflight.pop(sid, None)
-            _inflight_started.pop(sid, None)
-            _stalled_reported.discard(sid)
+        except Exception as exc:
+            _record_future_failure(sid, exc)
+        finally:
+            with _scheduler_lock:
+                if _inflight.get(sid) is future:
+                    _inflight.pop(sid, None)
+                    _inflight_started.pop(sid, None)
+                    _stalled_reported.discard(sid)
 
 
 def collector_tick(now=None):
@@ -701,30 +823,82 @@ def collector_tick(now=None):
             elif now - last_probe_mono.get(sid, 0.0) >= offline_retry:
                 candidates.append(sid)
 
-    with _scheduler_lock:
-        due = [
-            sid for sid in candidates
-            if sid not in _inflight
-            and now - _last_submit.get(sid, 0.0) >= poll_interval
-        ]
-        if due:
-            pool = _get_collector_pool()
-            for sid in due:
-                try:
-                    _inflight[sid] = pool.submit(collect_server_data, sid)
-                    _inflight_started[sid] = now
-                    _last_submit[sid] = now
-                except Exception as exc:
-                    logger.error('提交节点 %s 采集任务失败: %s', sid, exc)
+    due = []
+    for sid in candidates:
+        with _scheduler_lock:
+            already_running = sid in _inflight
+        if already_running:
+            continue
+        try:
+            if submit_collection(sid, now=now):
+                due.append(sid)
+        except Exception as exc:
+            logger.error('提交节点 %s 采集任务失败: %s', sid, exc)
     return due
 
 
 def background_collector():
-    """后台调度循环：短 tick 驱动，每节点按自身节奏独立采样。"""
-    while True:
-        poll_interval = max(1, safe_int(CONFIG.get('poll_interval', 1), 1))
-        collector_tick()
-        time.sleep(min(0.25, poll_interval))
+    global _collector_tick_mono
+    while not _collector_stop.is_set():
+        try:
+            collector_tick()
+            _collector_tick_mono = time.monotonic()
+        except Exception:
+            logger.exception('采集调度异常，将在下一轮重试')
+        _collector_stop.wait(0.25)
+
+
+def _freshness(server_id, cached, now=None):
+    now = time.monotonic() if now is None else now
+    last = _last_success_mono.get(server_id)
+    age = max(0.0, now - last) if last is not None else None
+    threshold = max(45, 3 * safe_int(CONFIG.get('poll_interval', 1), 1))
+    status = (cached or {}).get('status', 'loading')
+    stale = bool(status == 'online' and age is not None and age > threshold)
+    if status in ('loading', 'online') and last is None and _collector_started_mono is not None:
+        stale = now - _collector_started_mono > 45
+    return {
+        'last_success_ms': _last_success_ms.get(server_id),
+        'sample_age_seconds': round(age, 3) if age is not None else None,
+        'stale': stale,
+    }
+
+
+def _detail_payload(server_id):
+    # Read the watermark first: a newer cache with an older watermark is safe;
+    # an older cache with a newer watermark would finish a probe prematurely.
+    refresh = _refresh_metadata(server_id)
+    with cache_lock:
+        cached = server_cache.get(server_id)
+        payload = copy.deepcopy(cached) if cached else {
+            'status': 'loading', 'server_id': server_id,
+            'name': SERVERS[server_id]['name'], 'host': SERVERS[server_id]['host'],
+        }
+        payload.update(_freshness(server_id, cached))
+        payload['history'] = list(history_cache.get(server_id, []))
+        payload['poll_interval'] = safe_int(CONFIG.get('poll_interval', 1), 1)
+        for gpu in payload.get('gpus', []):
+            allocation = 'unknown' if payload['stale'] else gpu_allocation_state(gpu)
+            gpu.update(allocation_state=allocation, free=allocation == 'free')
+    payload['refresh'] = refresh
+    return payload
+
+
+def _gpu_brief(gpu, stale):
+    utilization = metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100)
+    temperature = metric_value(gpu.get('temperature'), gpu.get('temperature_valid', True))
+    used, total = gpu_memory_values(gpu)
+    allocation = 'unknown' if stale else gpu_allocation_state(gpu)
+    return {
+        'index': gpu['index'], 'name': gpu['name'],
+        'utilization': utilization, 'temperature': temperature,
+        'memory_used': used, 'memory_total': total,
+        'utilization_valid': utilization is not None,
+        'temperature_valid': temperature is not None,
+        'memory_valid': used is not None and total is not None,
+        'free': allocation == 'free', 'allocation_state': allocation,
+        'proc_users': list(dict.fromkeys(p['user'] for p in gpu.get('processes', []))),
+    }
 
 
 def summarize_server(sid, srv_meta, cached):
@@ -734,6 +908,7 @@ def summarize_server(sid, srv_meta, cached):
             'status': 'loading',
             'name': srv_meta['name'],
             'host': srv_meta['host'],
+            **_freshness(sid, cached),
         }
 
     status = cached.get('status', 'loading')
@@ -742,6 +917,7 @@ def summarize_server(sid, srv_meta, cached):
         'name': srv_meta['name'],
         'host': srv_meta['host'],
         'timestamp': cached.get('timestamp', ''),
+        **_freshness(sid, cached),
     }
     if status == 'offline':
         summary['error'] = cached.get('error', '')
@@ -751,36 +927,35 @@ def summarize_server(sid, srv_meta, cached):
 
     gpus = cached.get('gpus', [])
     gpu_total = len(gpus)
-    gpu_free = sum(1 for g in gpus if is_gpu_free(g))
-    avg_gpu = round(sum(g['utilization'] for g in gpus) / gpu_total) if gpu_total else 0
+    gpu_free = 0 if summary['stale'] else sum(1 for g in gpus if is_gpu_free(g))
+    avg_gpu = gpu_average(gpus)
+    cpu = cached.get('cpu', {})
+    memory = cached.get('memory', {})
+    network = cached.get('network', {})
+    cpu_value = metric_value(cpu.get('usage'), cpu.get('usage_valid', True), maximum=100)
+    mem_value = metric_value(memory.get('percent'), memory.get('percent_valid', True), maximum=100)
+    rx = metric_value(network.get('rx_bps'), network.get('rx_valid', True))
+    tx = metric_value(network.get('tx_bps'), network.get('tx_valid', True))
 
     summary.update({
         'hostname': cached.get('hostname', ''),
         'uptime': cached.get('uptime', ''),
-        'cpu_usage': cached.get('cpu', {}).get('usage', 0.0),
+        'cpu_usage': cpu_value,
+        'cpu_usage_valid': cpu_value is not None,
         'cpu_cores': cached.get('cpu', {}).get('cores', 0),
-        'mem_percent': cached.get('memory', {}).get('percent', 0.0),
-        'mem_used': cached.get('memory', {}).get('used', 0),
-        'mem_total': cached.get('memory', {}).get('total', 0),
-        'net_rx_bps': cached.get('network', {}).get('rx_bps', 0.0),
-        'net_tx_bps': cached.get('network', {}).get('tx_bps', 0.0),
+        'mem_percent': mem_value,
+        'mem_percent_valid': mem_value is not None,
+        'mem_used': metric_value(memory.get('used'), mem_value is not None),
+        'mem_total': metric_value(memory.get('total'), mem_value is not None),
+        'net_rx_bps': rx,
+        'net_tx_bps': tx,
+        'net_rx_valid': rx is not None,
+        'net_tx_valid': tx is not None,
         'users_count': len(cached.get('users', [])),
         'gpu_total': gpu_total,
         'gpu_free': gpu_free,
         'avg_gpu_util': avg_gpu,
-        'gpus_brief': [
-            {
-                'index': g['index'],
-                'name': g['name'],
-                'utilization': g['utilization'],
-                'temperature': g['temperature'],
-                'memory_used': g['memory_used'],
-                'memory_total': g['memory_total'],
-                'free': is_gpu_free(g),
-                'proc_users': list(dict.fromkeys(p['user'] for p in g.get('processes', []))),
-            }
-            for g in gpus
-        ],
+        'gpus_brief': [_gpu_brief(g, summary['stale']) for g in gpus],
     })
     return summary
 
@@ -900,12 +1075,28 @@ def logout():
 
 @app.route('/api/health')
 def health():
+    now = time.monotonic()
+    running = bool(_collector_thread and _collector_thread.is_alive() and not _collector_stop.is_set())
+    tick_age = max(0.0, now - _collector_tick_mono) if _collector_tick_mono is not None else None
+    with cache_lock:
+        nodes = {'online': 0, 'offline': 0, 'loading': 0, 'stale': 0}
+        for sid in SERVERS:
+            cached = server_cache.get(sid)
+            status = (cached or {}).get('status', 'loading')
+            nodes[status if status in nodes else 'loading'] += 1
+            nodes['stale'] += int(_freshness(sid, cached, now)['stale'])
+    storage_state = storage.stats()
+    storage_enabled = bool(storage_state.get('enabled'))
+    storage_available = bool(storage_state.get('available', storage_enabled))
+    healthy = running and tick_age is not None and tick_age <= 5 and not nodes['stale'] and storage_available
     return jsonify({
-        'status': 'ok',
+        'status': 'ok' if healthy else 'degraded',
         'auth_enabled': bool(AUTH_STATE['enabled']),
         'servers': len(SERVERS),
-        'storage': storage.stats(),
-    })
+        'storage': {'enabled': storage_enabled, 'available': storage_available},
+        'collector': {'running': running, 'last_tick_age_seconds': tick_age},
+        'nodes': nodes,
+    }), 200 if healthy else 503
 
 
 # ============ Flask 路由 ============
@@ -934,19 +1125,7 @@ def api_servers():
 def api_server(server_id):
     if server_id not in SERVERS:
         return jsonify({'error': 'Unknown server'}), 404
-    with cache_lock:
-        data = server_cache.get(server_id)
-        if data is None:
-            return jsonify({
-                'status': 'loading',
-                'server_id': server_id,
-                'name': SERVERS[server_id]['name'],
-                'host': SERVERS[server_id]['host'],
-            })
-        payload = dict(data)
-        payload['history'] = list(history_cache.get(server_id, []))
-        payload['poll_interval'] = safe_int(CONFIG.get('poll_interval', 1), 1)
-    return jsonify(payload)
+    return jsonify(_detail_payload(server_id))
 
 
 @app.route('/api/server/<server_id>/refresh', methods=['POST'])
@@ -958,12 +1137,16 @@ def api_server_refresh(server_id):
         return jsonify({'error': '该节点探测过于频繁，请稍后再试'}), 429
     if not _refresh_limiter.allow(('ip', ip), 30, 60):
         return jsonify({'error': '请求过于频繁，请稍后再试'}), 429
-    data = collect_server_data(server_id)
-    with cache_lock:
-        payload = dict(data)
-        payload['history'] = list(history_cache.get(server_id, []))
-        payload['poll_interval'] = safe_int(CONFIG.get('poll_interval', 1), 1)
-    return jsonify(payload)
+    try:
+        task = submit_collection(server_id, force=True)
+    except Exception:
+        logger.exception('无法提交节点 %s 的手动采集', server_id)
+        return jsonify({'error': '采集调度暂不可用'}), 503
+    if task is None:
+        return jsonify({'error': '采集器正在停止'}), 503
+    payload = _detail_payload(server_id)
+    payload['refresh'] = task
+    return jsonify(payload), 202
 
 
 HISTORY_API_MAX_POINTS = 200000
@@ -978,18 +1161,6 @@ def _history_point_limit(hours):
     return max(2000, min(HISTORY_API_MAX_POINTS, needed))
 
 
-def _downsample_history(points, max_points=HISTORY_API_DEFAULT_RESPONSE_POINTS):
-    """均匀抽样历史点，保留区间首尾，限制 API 响应体大小。"""
-    n = len(points)
-    max_points = max(1, safe_int(max_points, HISTORY_API_DEFAULT_RESPONSE_POINTS))
-    if n <= max_points:
-        return points
-    if max_points == 1:
-        return [points[-1]]
-    # 整数步进可确保输出不超过上限，同时保留最早与最新读数。
-    return [points[(i * (n - 1)) // (max_points - 1)] for i in range(max_points)]
-
-
 @app.route('/api/history/<server_id>')
 def api_history(server_id):
     if server_id not in SERVERS:
@@ -1001,10 +1172,11 @@ def api_history(server_id):
         request.args.get('max_points'), HISTORY_API_DEFAULT_RESPONSE_POINTS)))
     started = time.perf_counter()
     page = storage.get_history_page(
-        server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True)
+        server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True,
+        poll_interval=CONFIG.get('poll_interval', 1))
     storage_ms = (time.perf_counter() - started) * 1000
     started = time.perf_counter()
-    sampled_points = _downsample_history(page['points'], max_points=max_points)
+    sampled_points = page['points']
     sample_ms = (time.perf_counter() - started) * 1000
     response = jsonify({
         'server_id': server_id,
@@ -1013,6 +1185,9 @@ def api_history(server_id):
         'total': page['total'],
         'max_points': max_points,
         'points': sampled_points,
+        'start_ms': page.get('start_ms'),
+        'end_ms': page.get('end_ms'),
+        'sample_interval_ms': page.get('sample_interval_ms'),
     })
     response.headers['Server-Timing'] = (
         'storage;dur=%.2f, sample;dur=%.2f' % (storage_ms, sample_ms))
@@ -1124,9 +1299,18 @@ def serve_app(host, port, backend):
 
 
 def start_background_collector():
-    collector = threading.Thread(target=background_collector, daemon=True)
-    collector.start()
-    return collector
+    global _collector_thread, _collector_started_mono, _collector_tick_mono
+    with _collector_lifecycle_lock:
+        if _collector_thread and _collector_thread.is_alive():
+            return _collector_thread
+        ssh_manager.reopen()
+        _collector_stop.clear()
+        _collector_started_mono = time.monotonic()
+        _collector_tick_mono = None
+        _collector_thread = threading.Thread(
+            target=background_collector, name='collection-scheduler', daemon=True)
+        _collector_thread.start()
+        return _collector_thread
 
 
 if __name__ == '__main__':
@@ -1145,8 +1329,7 @@ if __name__ == '__main__':
         CONFIG.get('gpu_free_util_threshold', 10),
         CONFIG.get('gpu_free_mem_ratio', 0.05),
     )
-    if storage.init_storage(CONFIG, BASE_DIR) is not None:
-        start_storage_maintenance()
+    _start_persistence()
     atexit.register(shutdown_resources)
 
     listen_host = CONFIG.get('listen_host', '127.0.0.1')
@@ -1177,4 +1360,7 @@ if __name__ == '__main__':
         print('  访问方式: 本机免登录（已绑定回环地址）')
         print('  安全策略: 改为局域网监听前必须先启用 auth.enabled')
     print('=' * 60)
-    serve_app(listen_host, listen_port, _backend)
+    try:
+        serve_app(listen_host, listen_port, _backend)
+    finally:
+        shutdown_resources()
