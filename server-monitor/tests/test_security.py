@@ -145,11 +145,14 @@ def test_open_listener_without_auth_is_rejected(monkeypatch):
 
 def test_auth_disabled_allows_local_access(client, monkeypatch):
     monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
+    monkeypatch.setattr(monitor_app.storage, '_initialized', False)
     assert client.get('/').status_code == 200
     assert client.get('/api/servers').status_code == 200
     assert client.post('/api/events/ack').status_code == 403
     token = _meta_token(client.get('/').get_data(as_text=True))
-    assert client.post('/api/events/ack', headers={'X-CSRF-Token': token}).status_code == 200
+    acknowledged = client.post('/api/events/ack', headers={'X-CSRF-Token': token})
+    assert acknowledged.status_code == 503
+    assert acknowledged.get_json()['error']
 
 
 def test_load_config_merges_auth_defaults_and_env(tmp_path, monkeypatch):
@@ -199,6 +202,119 @@ def test_cli_set_password_writes_verifiable_hash(tmp_path, monkeypatch, capsys):
     assert monitor_app.handle_cli(['app.py', '--hash-password', 'another-pass-123']) is True
     printed = capsys.readouterr().out.strip()
     assert monitor_app.verify_password('another-pass-123', printed)
+
+
+@pytest.mark.parametrize('credential_source', ['cli', 'config', 'env_hash', 'env_password'])
+def test_password_change_invalidates_existing_browser_session(
+        tmp_path, monkeypatch, client, credential_source):
+    monkeypatch.setattr(monitor_app, 'AUTH_STATE', dict(monitor_app.AUTH_STATE))
+    target = tmp_path / 'auth.json'
+    secret = monitor_app.app.secret_key
+    old_hash = monitor_app.hash_password(TEST_PASSWORD)
+    target.write_text(json.dumps({
+        'secret_key': secret, 'password_hash': old_hash,
+    }), encoding='utf-8')
+    monkeypatch.setattr(monitor_app, 'AUTH_LOCAL_PATH', str(target))
+    monkeypatch.setenv('SERVER_MONITOR_SECRET_KEY', secret)
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_HASH', raising=False)
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_PASSWORD', raising=False)
+    cfg = {'auth': {'enabled': True, 'username': TEST_USERNAME}}
+    if credential_source == 'config':
+        cfg['auth']['password_hash'] = old_hash
+    elif credential_source == 'env_hash':
+        monkeypatch.setenv('SERVER_MONITOR_AUTH_HASH', old_hash)
+    elif credential_source == 'env_password':
+        monkeypatch.setenv('SERVER_MONITOR_AUTH_PASSWORD', TEST_PASSWORD)
+    old_state, _ = monitor_app.init_auth(cfg)
+    monitor_app.AUTH_STATE.update(old_state)
+
+    assert _do_login(client).status_code == 302
+    assert client.get('/api/servers').status_code == 200
+    unchanged_state, _ = monitor_app.init_auth(cfg)
+    monitor_app.AUTH_STATE.update(unchanged_state)
+    assert client.get('/api/servers').status_code == 200
+
+    if credential_source == 'cli':
+        assert monitor_app.handle_cli(['app.py', '--set-password', 'new-password-123']) is True
+    elif credential_source == 'config':
+        cfg['auth']['password_hash'] = monitor_app.hash_password('new-password-123')
+    elif credential_source == 'env_hash':
+        monkeypatch.setenv('SERVER_MONITOR_AUTH_HASH', monitor_app.hash_password('new-password-123'))
+    else:
+        monkeypatch.setenv('SERVER_MONITOR_AUTH_PASSWORD', 'new-password-123')
+    new_state, _ = monitor_app.init_auth(cfg)
+    monitor_app.AUTH_STATE.update(new_state)
+
+    assert monitor_app.verify_password('new-password-123', new_state['password_hash'])
+    assert client.get('/api/servers').status_code == 401
+    assert _do_login(client, 'new-password-123').status_code == 302
+    assert client.get('/api/servers').status_code == 200
+
+
+def test_credential_version_tracks_effective_config_and_environment_credentials(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor_app, 'AUTH_LOCAL_PATH', str(tmp_path / 'auth.json'))
+    monkeypatch.setenv('SERVER_MONITOR_SECRET_KEY', 'stable-test-secret')
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_HASH', raising=False)
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_PASSWORD', raising=False)
+
+    first_config, _ = monitor_app.init_auth({
+        'auth': {'enabled': True, 'password_hash': monitor_app.hash_password('first-config-pass')},
+    })
+    second_config, _ = monitor_app.init_auth({
+        'auth': {'enabled': True, 'password_hash': monitor_app.hash_password('second-config-pass')},
+    })
+    assert first_config['credential_version'] != second_config['credential_version']
+
+    monkeypatch.setenv('SERVER_MONITOR_AUTH_HASH', monitor_app.hash_password('first-env-pass'))
+    first_env, _ = monitor_app.init_auth({'auth': {'enabled': True}})
+    monkeypatch.setenv('SERVER_MONITOR_AUTH_HASH', monitor_app.hash_password('second-env-pass'))
+    second_env, _ = monitor_app.init_auth({'auth': {'enabled': True}})
+    assert first_env['credential_version'] != second_env['credential_version']
+
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_HASH')
+    monkeypatch.setenv('SERVER_MONITOR_AUTH_PASSWORD', 'stable-plain-env-pass')
+    first_plain, _ = monitor_app.init_auth({'auth': {'enabled': True}})
+    second_plain, _ = monitor_app.init_auth({'auth': {'enabled': True}})
+    assert first_plain['password_hash'] != second_plain['password_hash']
+    assert first_plain['credential_version'] == second_plain['credential_version']
+    assert first_plain['credential_version'] != first_plain['password_hash']
+    monkeypatch.setenv('SERVER_MONITOR_SECRET_KEY', 'different-test-secret')
+    changed_secret, _ = monitor_app.init_auth({'auth': {'enabled': True}})
+    assert first_plain['credential_version'] != changed_secret['credential_version']
+
+
+def test_legacy_session_without_credential_version_is_rejected(client):
+    with client.session_transaction() as browser_session:
+        browser_session['auth_user'] = TEST_USERNAME
+    assert client.get('/api/servers').status_code == 401
+
+
+def test_login_session_contains_only_opaque_credential_version(client):
+    assert _do_login(client).status_code == 302
+    with client.session_transaction() as browser_session:
+        values = list(browser_session.values())
+        assert browser_session['auth_credential_version']
+        assert monitor_app.AUTH_STATE['password_hash'] not in values
+        assert TEST_PASSWORD not in values
+
+
+def test_generated_password_session_survives_unchanged_restart(tmp_path, monkeypatch, client):
+    monkeypatch.setattr(monitor_app, 'AUTH_STATE', dict(monitor_app.AUTH_STATE))
+    monkeypatch.setattr(monitor_app, 'AUTH_LOCAL_PATH', str(tmp_path / 'generated-auth.json'))
+    monkeypatch.setenv('SERVER_MONITOR_SECRET_KEY', monitor_app.app.secret_key)
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_HASH', raising=False)
+    monkeypatch.delenv('SERVER_MONITOR_AUTH_PASSWORD', raising=False)
+    cfg = {'auth': {'enabled': True, 'username': TEST_USERNAME}}
+    first_state, generated = monitor_app.init_auth(cfg)
+    assert generated
+    monitor_app.AUTH_STATE.update(first_state)
+    assert _do_login(client, generated).status_code == 302
+
+    restarted_state, second_generated = monitor_app.init_auth(cfg)
+    assert second_generated is None
+    monitor_app.AUTH_STATE.update(restarted_state)
+    assert client.get('/api/servers').status_code == 200
 
 
 def test_refresh_without_csrf_when_auth_disabled(client, monkeypatch):

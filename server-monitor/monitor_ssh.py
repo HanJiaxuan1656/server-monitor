@@ -35,18 +35,16 @@ echo "##S:meminfo##"; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SR
 echo "##S:disk##"; df -B1 --output=source,size,used,avail,pcent,target 2>/dev/null | grep '^/dev' | grep -v loop
 echo "##S:net_dev##"; cat /proc/net/dev 2>/dev/null
 echo "##S:gpu_info##"; nvidia-smi --query-gpu=index,gpu_bus_id,name,temperature.gpu,fan.speed,power.draw,power.limit,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null || echo "NONE"
-echo "##S:gpu_procs##"
-c_procs=$(nvidia-smi --query-compute-apps=pid,gpu_bus_id,used_memory --format=csv,noheader,nounits 2>/dev/null)
-g_procs=$(nvidia-smi --query-graphics-apps=pid,gpu_bus_id,used_memory --format=csv,noheader,nounits 2>/dev/null)
-if [ -n "$c_procs$g_procs" ]; then
-  if [ -n "$c_procs" ]; then printf '%s\n' "$c_procs" | sed 's/$/, compute/'; fi
-  if [ -n "$g_procs" ]; then printf '%s\n' "$g_procs" | sed 's/$/, graphics/'; fi
+echo "##S:gpu_procs_xml##"
+if gpu_procs_xml=$(nvidia-smi -q -x 2>/dev/null); then
+  printf '%s\n' "$gpu_procs_xml"
 else
-  echo "NONE"
+  gpu_procs_xml=''
+  echo "UNAVAILABLE"
 fi
 echo "##S:proc_details##"
-if [ -n "$c_procs$g_procs" ]; then
-  pids=$(printf '%s\n%s\n' "$c_procs" "$g_procs" | cut -d',' -f1 | tr -d ' ' | grep -E '^[0-9]+$' | sort -u | tr '\n' ',' | sed 's/,$//')
+if [ -n "$gpu_procs_xml" ]; then
+  pids=$(printf '%s\n' "$gpu_procs_xml" | sed -n 's|^[[:space:]]*<pid>\([0-9][0-9]*\)</pid>[[:space:]]*$|\1|p' | sort -u | tr '\n' ',' | sed 's/,$//')
   if [ -n "$pids" ]; then
     LC_ALL=C ps -p "$pids" -o pid=,user:32=,pcpu=,pmem=,args= 2>/dev/null | while read -r p u c m a; do
       [ -z "$p" ] && continue

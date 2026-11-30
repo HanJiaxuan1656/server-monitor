@@ -178,10 +178,15 @@ function toggleAlertPanel(force) {
 
 async function ackAllEvents() {
   try {
-    await apiFetch('/api/events/ack', { method: 'POST' });
+    const payload = await apiFetchJson('/api/events/ack', { method: 'POST', timeoutToast: false });
+    if (!payload || !Number.isInteger(payload.acknowledged) || payload.acknowledged < 0) {
+      throw apiError('返回数据格式异常', 'INVALID_JSON');
+    }
     await refreshEvents();
     showToast('已全部标记为已读');
-  } catch (_) {}
+  } catch (error) {
+    showToast('标记已读失败：' + (error.message || '请稍后重试'));
+  }
 }
 
 
@@ -715,6 +720,11 @@ async function performManualRefresh(targetId) {
 
 function switchServer(id) {
   if (id === current) return;
+  if (mainRequest) {
+    mainRequest.controller.abort();
+    mainRequest = null;
+    isFetching = false;
+  }
   abortRangeRequest('history');
   abortRangeRequest('gpuUsage');
   current = id;

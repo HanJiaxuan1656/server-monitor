@@ -7,6 +7,7 @@ from datetime import datetime
 import math
 import re
 import time
+import xml.etree.ElementTree as ET
 
 from monitor_metrics import gpu_memory_values, metric_value
 
@@ -315,6 +316,48 @@ def _should_skip_mount(mount):
     )
 
 
+def _gpu_bus_key(bus_id):
+    """Normalize XML/CSV domain padding and hex case for the same PCI device."""
+    parts = re.fullmatch(r'([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-9a-fA-F]+)', bus_id)
+    return tuple(int(part, 16) for part in parts.groups()) if parts else bus_id
+
+
+def _xml_gpu_processes(lines, bus_map):
+    """Return legacy-shaped process rows plus the GPUs with complete process data."""
+    rows, valid = [], set()
+    try:
+        root = ET.fromstring('\n'.join(lines))
+    except (ET.ParseError, ValueError):
+        return rows, valid
+    if root.tag != 'nvidia_smi_log':
+        return rows, valid
+    for device in root.findall('gpu'):
+        bus_id = device.findtext('pci/pci_bus_id') or device.get('id', '')
+        index = bus_map.get(_gpu_bus_key(bus_id))
+        processes = device.find('processes')
+        if index is None or processes is None:
+            continue
+        complete = not (processes.text or '').strip()
+        for process in processes:
+            if process.tag != 'process_info':
+                complete = False
+                continue
+            pid = (process.findtext('pid') or '').strip()
+            if not pid.isascii() or not pid.isdigit() or int(pid) <= 0:
+                complete = False
+                continue
+            types = (process.findtext('type') or '').strip().upper().split('+')
+            labels = {'C': 'compute', 'G': 'graphics', 'M': 'mps'}
+            kind = '+'.join(labels.get(value, value.lower()) for value in types if value) or 'unknown'
+            memory = re.fullmatch(r'([0-9]+) MiB', (process.findtext('used_memory') or '').strip())
+            # An unsupported per-process memory reading still establishes occupancy.
+            rows.append((pid, bus_id, memory[1] if memory else '0', kind,
+                         process.findtext('process_name') or 'unknown'))
+        if complete:
+            valid.add(index)
+    return rows, valid
+
+
 def parse_server_data(output, server_id, server_meta=None, static_info=None, prev_sample=None, now_mono=None, nonce=None):
     """将远端采集输出解析为结构化指标，返回 (data, new_static_info, new_sample)。"""
     sec = parse_sections(output, nonce=nonce)
@@ -441,7 +484,7 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
             if idx < 0:
                 continue
             bus_id = p[1]
-            bus_map[bus_id] = idx
+            bus_map[_gpu_bus_key(bus_id)] = idx
             utilization = _finite_optional_float(p[9])
             memory_used = _finite_optional_float(p[7])
             memory_total = _finite_optional_float(p[8])
@@ -479,14 +522,22 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
 
     gpu_by_idx = {g['index']: g for g in data['gpus']}
     gpu_proc_seen = {}
-    for line in sec.get('gpu_procs', []):
-        if line.strip().upper() == 'NONE':
-            break
-        p = [x.strip() for x in line.split(',')]
+    if 'gpu_procs_xml' in sec:
+        process_rows, valid_process_gpus = _xml_gpu_processes(sec['gpu_procs_xml'], bus_map)
+    elif 'gpu_procs' in sec:
+        # Compatibility with previously recorded CSV collection output.
+        process_rows = [[x.strip() for x in line.split(',')]
+                        for line in sec['gpu_procs'] if line.strip().upper() != 'NONE']
+        valid_process_gpus = set(gpu_by_idx)
+    else:
+        process_rows, valid_process_gpus = [], set()
+    for gpu in data['gpus']:
+        gpu['processes_valid'] = gpu['index'] in valid_process_gpus
+    for p in process_rows:
         if len(p) >= 3:
             pid, bus_id, gpu_mem = p[0], p[1], safe_int(p[2])
             proc_type = p[3].lower() if len(p) >= 4 and p[3] else 'compute'
-            gpu_idx = bus_map.get(bus_id, -1)
+            gpu_idx = bus_map.get(_gpu_bus_key(bus_id), -1)
             if gpu_idx not in gpu_by_idx:
                 continue
             pid_int = safe_int(pid)
@@ -503,7 +554,7 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 'gpu_memory': gpu_mem,
                 'type': proc_type,
                 'user': info.get('user', 'unknown'),
-                'command': info.get('command', 'unknown'),
+                'command': info.get('command', p[4] if len(p) >= 5 else 'unknown'),
                 'cpu_percent': info.get('cpu_percent', 0.0),
                 'mem_percent': info.get('mem_percent', 0.0),
                 'cwd': info.get('cwd', ''),
@@ -541,4 +592,6 @@ def gpu_allocation_state(gpu):
     if (gpu.get('processes') or util > GPU_FREE_UTIL_THRESHOLD
             or used / total >= GPU_FREE_MEM_RATIO):
         return 'busy'
+    if gpu.get('processes_valid', True) is not True:
+        return 'unknown'
     return 'free'

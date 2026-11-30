@@ -91,6 +91,74 @@ async function testInitialPageRequestsSurviveSchedulerStartup() {
   assert.strictEqual(h.run('isFetching'), false, 'initial summary must finish normally');
 }
 
+async function testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight() {
+  const h = harness();
+  h.run("servers = { 'node-a': { status: 'online' }, 'node-b': { status: 'online' } }; current = 'node-a'");
+  h.context.toggleAutoRefresh();
+  const stale = h.context.fetchAll();
+  assert.strictEqual(h.requests.length, 1);
+
+  h.context.switchServer('node-b');
+  h.fireDelay(130);
+  assert.strictEqual(h.requests.filter(request => request.url === '/api/servers').length, 2,
+    'switching to an uncached node must start a fresh summary request while paused');
+
+  h.requests[0].resolve(response({ 'node-a': { status: 'offline' }, 'node-b': { status: 'offline' } }));
+  await stale;
+  assert.strictEqual(h.run('isFetching'), true, 'a stale completion must not release the active switched request');
+  const summary = h.requests[1];
+  summary.resolve(response({ 'node-a': { status: 'offline' }, 'node-b': { status: 'offline' } }));
+  await flush();
+  const detail = h.requests.find(request => request.url === '/api/server/node-b');
+  assert(detail, 'the switched node detail request must follow the new summary');
+  detail.resolve(response({ status: 'offline', server_id: 'node-b', error: 'recovered-node-b', timestamp: 'node-b-loaded' }));
+  await flush();
+  assert(h.el('dashboard').innerHTML.includes('recovered-node-b'),
+    'the switched node must replace the loading view with its response');
+  assert.strictEqual(h.run('isFetching'), false);
+}
+
+async function expectAckFailure(outcome, payload, status) {
+  const h = harness();
+  const pending = h.context.ackAllEvents();
+  const ack = h.requests[0];
+  assert.strictEqual(ack.url, '/api/events/ack');
+  if (outcome === 'network') ack.reject(new TypeError('Failed to fetch'));
+  else ack.resolve(response(payload, status));
+  await flush();
+  assert.notStrictEqual(h.el('toast').textContent, '已全部标记为已读', outcome + ' was reported as success');
+  assert(h.el('toast').textContent.includes('失败'), outcome + ' did not show a failure message');
+  assert.strictEqual(h.requests.filter(request => request.url.startsWith('/api/events?')).length, 0,
+    outcome + ' should not trigger a success refresh');
+  await pending;
+}
+
+async function testAckAllEventsReportsHttp500Failure() {
+  await expectAckFailure('HTTP 500', { error: 'server error' }, 500);
+}
+async function testAckAllEventsReportsHttp503Failure() {
+  await expectAckFailure('HTTP 503', { error: 'storage unavailable' }, 503);
+}
+async function testAckAllEventsReportsNetworkFailure() {
+  await expectAckFailure('network');
+}
+async function testAckAllEventsRejectsInvalidSuccessPayload() {
+  await expectAckFailure('error payload', { error: 'storage unavailable' }, 200);
+}
+
+async function testAckAllEventsRefreshesAfterSuccessfulAcknowledgement() {
+  const h = harness();
+  const pending = h.context.ackAllEvents();
+  assert.strictEqual(h.requests[0].url, '/api/events/ack');
+  h.requests[0].resolve(response({ acknowledged: 3 }));
+  await flush();
+  const refresh = h.requests.find(request => request.url === '/api/events?limit=2000');
+  assert(refresh, 'successful acknowledgement must refresh the event list');
+  refresh.resolve(response({ events: [], unread: 0 }));
+  await pending;
+  assert.strictEqual(h.el('toast').textContent, '已全部标记为已读');
+}
+
 async function testCancelledRangeCannotRenderLateResponse() {
   for (const [kind, load, boxId, payload, cacheName] of [
     ['history', 'loadHistory', 'hist-chart', history, 'historyResponseCache'],
@@ -485,6 +553,10 @@ function testNetworkPeakAndSparklineDoNotFabricateUnknownTotals() {
 async function main() {
   const failures = [];
   for (const test of [testUnknownMetricsAndTimeCoordinates, testInitialPageRequestsSurviveSchedulerStartup,
+    testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight, testAckAllEventsReportsHttp500Failure,
+    testAckAllEventsReportsHttp503Failure, testAckAllEventsReportsNetworkFailure,
+    testAckAllEventsRejectsInvalidSuccessPayload,
+    testAckAllEventsRefreshesAfterSuccessfulAcknowledgement,
     testCancelledRangeCannotRenderLateResponse, testPauseCancelsAllAutomaticTasksAndResumeRefreshesOnce,
     testManualRequestsRemainAvailableWhilePaused, testVisibilityRestoresEachResourceOnlyOnce,
     testAcceptedRefreshWaitsForCompletedWatermarkIncludingOffline, testHiddenRefreshQueryResumesOriginalTask,

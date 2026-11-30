@@ -47,7 +47,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, 'config.json')
 KNOWN_HOSTS_PATH = os.path.join(BASE_DIR, 'known_hosts')
 DOTENV_PATH = os.environ.get('SERVER_MONITOR_ENV_FILE') or os.path.join(BASE_DIR, '.env')
-AUTH_LOCAL_PATH = os.environ.get('SERVER_MONITOR_AUTH_FILE') or os.path.join(BASE_DIR, 'auth.local.json')
 PBKDF2_ITERATIONS = 200_000
 
 app = Flask(__name__)
@@ -162,6 +161,7 @@ def apply_config(cfg):
 
 
 apply_config(load_config())
+AUTH_LOCAL_PATH = os.environ.get('SERVER_MONITOR_AUTH_FILE') or os.path.join(BASE_DIR, 'auth.local.json')
 
 # ============ 组件装配（运行时状态仍由本模块持有） ============
 ssh_manager = SSHConnectionManager(
@@ -216,6 +216,12 @@ def _write_auth_local(data):
         return False
 
 
+def _auth_credential_version(secret_key, credential):
+    """Cookie-safe keyed fingerprint; never publish a credential or password hash."""
+    payload = b'server-monitor-auth-v1\0' + str(credential).encode('utf-8')
+    return hmac.new(str(secret_key).encode('utf-8'), payload, hashlib.sha256).hexdigest()
+
+
 def init_auth(cfg):
     """解析鉴权配置；缺失口令时生成随机口令并持久化，返回 (状态, 本次生成的明文口令)。"""
     auth_cfg = cfg.get('auth') or {}
@@ -258,6 +264,10 @@ def init_auth(cfg):
         'enabled': enabled,
         'username': username,
         'password_hash': password_hash,
+        # Plain environment credentials get a fresh PBKDF2 salt on each start.
+        # Fingerprint their unchanged input so a restart alone keeps sessions valid.
+        'credential_version': _auth_credential_version(
+            secret_key, env_password if env_password else password_hash),
         'secret_key': secret_key,
         'session_hours': session_hours,
     }, generated
@@ -410,9 +420,11 @@ def collect_server_data(server_id):
             if _collection_cancelled():
                 return server_cache.get(server_id)
             storage.record_sample(server_id, data, now_mono)
+            if _collection_cancelled():
+                return server_cache.get(server_id)
             evaluate_health_events(server_id, data)
             offline_cleared = _note_recovery(server_id, 'offline')
-            if offline_cleared:
+            if offline_cleared and not _collection_cancelled():
                 logger.info('节点 %s (%s) 已恢复在线', server_id, data.get('host', ''))
                 storage.add_event(server_id, 'info', 'online',
                                   '%s 已恢复在线' % data.get('name', server_id))
@@ -490,6 +502,8 @@ def _note_recovery(server_id, kind):
     key = (server_id, kind)
     now = time.monotonic()
     with _recovery_lock:
+        if _collection_cancelled():
+            return 0
         since = _recovery_pending.get(key)
         if since is None:
             _recovery_pending[key] = now
@@ -499,6 +513,8 @@ def _note_recovery(server_id, kind):
     resolved = storage.resolve_event(server_id, kind)
     if resolved is not None:
         with _recovery_lock:
+            if _collection_cancelled():
+                return 0
             if _recovery_pending.get(key) == since:
                 _recovery_pending.pop(key, None)
     return resolved
@@ -530,6 +546,8 @@ def _alert_reading(value, maximum=None):
 
 def evaluate_health_events(server_id, data):
     """连续有效越界达到等待时间后触发，持续故障去重，连续安全后解锁。"""
+    if _collection_cancelled():
+        return
     name = data.get('name', server_id)
     desired, safe, present = set(), set(), set()
     alerts = {}
@@ -588,6 +606,9 @@ def evaluate_health_events(server_id, data):
     now = time.monotonic()
     trigger_seconds = _alert_trigger_seconds()
     with _health_lock:
+        # Timeout cleanup uses the same state lock: late workers cannot recreate timers.
+        if _collection_cancelled():
+            return
         active = _active_health.setdefault(server_id, set())
         active.intersection_update(desired)
         # 未满足触发条件（含中间区、缺失和无效值）即中断连续超限计时。
@@ -601,12 +622,16 @@ def evaluate_health_events(server_id, data):
                 new_kinds.add(kind)
 
     for kind in sorted(new_kinds):
+        if _collection_cancelled():
+            return
         _reset_recovery(server_id, kind)
         message, log = alerts[kind]
         result = storage.add_event(server_id, 'warning', kind, message, latch=True, log=log)
         # False 也表示数据库中已有该告警；None 必须留待下次采样重试。
         if result is not None:
             with _health_lock:
+                if _collection_cancelled():
+                    return
                 _active_health.setdefault(server_id, set()).add(kind)
                 _alert_pending.pop((server_id, kind), None)
 
@@ -616,6 +641,8 @@ def evaluate_health_events(server_id, data):
     for kind in missing:
         _reset_recovery(server_id, kind)
     for kind in present:
+        if _collection_cancelled():
+            return
         if kind in safe:
             _note_recovery(server_id, kind)
         else:
@@ -988,7 +1015,12 @@ def security_gate():
     if request.endpoint in AUTH_EXEMPT_ENDPOINTS or request.path == '/favicon.ico':
         return None
     if session.get('auth_user') == AUTH_STATE['username']:
-        return None
+        session_version = str(session.get('auth_credential_version', ''))
+        current_version = str(AUTH_STATE['credential_version'])
+        if hmac.compare_digest(session_version.encode('utf-8'), current_version.encode('utf-8')):
+            return None
+        session.pop('auth_user', None)
+        session.pop('auth_credential_version', None)
     if request.path.startswith('/api/'):
         return jsonify({'error': '未登录或登录已过期', 'login_url': '/login'}), 401
     target = request.full_path if request.query_string else request.path
@@ -1057,6 +1089,7 @@ def login():
                     and verify_password(password, AUTH_STATE['password_hash'])):
                 session.clear()
                 session['auth_user'] = username
+                session['auth_credential_version'] = AUTH_STATE['credential_version']
                 session['csrf_token'] = secrets.token_urlsafe(24)
                 session.permanent = True
                 return redirect(next_url or url_for('index'))
@@ -1251,7 +1284,11 @@ def api_events():
 
 @app.route('/api/events/ack', methods=['POST'])
 def api_events_ack():
-    return jsonify({'acknowledged': storage.ack_events()})
+    try:
+        acknowledged = storage.ack_events(raise_on_error=True)
+    except Exception:
+        return jsonify({'error': '确认告警失败，存储暂不可用，请稍后重试'}), 503
+    return jsonify({'acknowledged': acknowledged})
 
 
 def resolve_server_backend():

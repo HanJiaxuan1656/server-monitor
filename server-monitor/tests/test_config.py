@@ -5,10 +5,49 @@ from pathlib import Path
 import subprocess
 import sys
 import socket
+import shutil
 import pytest
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE_DIR))
+
+
+@pytest.mark.parametrize('process_override', [False, True])
+def test_app_cli_auth_path_respects_dotenv_and_process_precedence(tmp_path, process_override):
+    source_dir = tmp_path / 'isolated-app'
+    source_dir.mkdir()
+    for source in [BASE_DIR / 'app.py', *BASE_DIR.glob('monitor_*.py')]:
+        shutil.copy2(source, source_dir / source.name)
+    config_path = source_dir / 'config.json'
+    config_path.write_text(json.dumps({'servers': {}, 'auth': {'enabled': True}}), encoding='utf-8')
+    dotenv_auth = tmp_path / 'dotenv-auth.json'
+    process_auth = tmp_path / 'process-auth.json'
+    (source_dir / '.env').write_text(
+        'SERVER_MONITOR_AUTH_FILE=' + str(dotenv_auth) + '\n'
+        'SERVER_MONITOR_SECRET_KEY=private-subprocess-test-secret\n', encoding='utf-8')
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith('SERVER_MONITOR_')}
+    env['PYTHONIOENCODING'] = 'utf-8'
+    if process_override:
+        env['SERVER_MONITOR_AUTH_FILE'] = str(process_auth)
+    script = '''
+import app
+import json
+app.handle_cli(['app.py', '--set-password', 'isolated-new-pass-123'])
+with open(app.AUTH_LOCAL_PATH, encoding='utf-8') as stream:
+    credentials = json.load(stream)
+assert app.verify_password('isolated-new-pass-123', credentials['password_hash'])
+print(json.dumps({'auth_path': app.AUTH_LOCAL_PATH}))
+'''
+    result = subprocess.run([sys.executable, '-c', script], cwd=source_dir, env=env,
+                            capture_output=True, text=True, encoding='utf-8', timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    target = process_auth if process_override else dotenv_auth
+    assert json.loads(result.stdout.splitlines()[-1])['auth_path'] == str(target)
+    assert target.exists()
+    assert not (source_dir / 'auth.local.json').exists()
+    if process_override:
+        assert not dotenv_auth.exists()
 
 
 def _summary(tmp_path, config, extra_env=None, *args):

@@ -102,8 +102,8 @@
 - 每张 GPU 的型号、利用率、温度、风扇、功耗、显存占用/总量；
 - GPU 上运行的计算/图形进程：PID、用户、CPU%、内存%、**完整命令行**与工作目录；
 - 按卡聚合的进程用户列表，快速判断“谁占着这张卡”；
-- GPU 空闲状态由 `gpu_free_util_threshold` 与 `gpu_free_mem_ratio` 两个阈值判定，可在配置中调整；
-- 利用率和显存必须有效才能判为可分配；缺失、`N/A`、非有限数、越界或陈旧数据显示未知，不进入空闲卡池；
+- GPU 可分配状态要求完整进程列表为空，且利用率与显存占用满足 `gpu_free_util_threshold`、`gpu_free_mem_ratio` 两个可配置阈值；
+- 利用率、显存和进程采集必须有效才能判为可分配；缺失、`N/A`、非有限数、越界、陈旧数据或进程采集失败均不能进入空闲卡池；
 - **算力利用率趋势图**：最近 60 次采样，带横纵坐标轴、时间刻度、网格线与渐变面积；
 - **近期 GPU 使用明细**：按「GPU + PID + 命令」聚合，展示用户、开始/结束时间、命令与工作目录、显存峰值/末次、持续时长与采样次数，支持 1 / 6 / 24 小时切换。
 
@@ -221,6 +221,8 @@
 远端执行的是一段组合 shell 脚本，通过形如 `##S:<nonce>:section##` 的标记分段输出。`<nonce>` 每次采集随机生成，解析器只认本次 nonce；即使某个用户的命令行里包含 `##S:...##` 也不会污染分段。
 
 CPU 使用率通过两次读取 `/proc/stat`（间隔 0.15 秒）计算；网络速率通过两次 `/proc/net/dev` 差值计算。解析层专门处理了 `N/A`、`[not supported]`、7 列 `w` 输出、命令行中含管道符等边界情况。
+
+GPU 进程通过 `nvidia-smi -q -x` 的 XML 同时采集计算与图形进程，再按 PID 补充用户、命令行和工作目录。进程列表缺失、解析失败或不完整时，低负载 GPU 显示为未知；已有进程或负载达到占用阈值时仍显示为占用。
 
 ### 3.5 调度模型
 
@@ -451,7 +453,7 @@ curl http://127.0.0.1:5000/api/health
    python app.py --set-password 你的新口令
    ```
 
-   口令至少 8 位，写入 `auth.local.json`，重启生效。
+   口令至少 8 位，写入 `auth.local.json`，重启生效。实际生效口令变更后，旧登录会话失效，需重新登录；口令和会话密钥未变时，重启保留有效会话。
 
 Windows 防火墙需放行 5000 端口入站。若使用反向代理且要求安全 Cookie，设置环境变量 `SERVER_MONITOR_COOKIE_SECURE=1`。
 
@@ -621,6 +623,7 @@ set SERVER_MONITOR_LOG_LEVEL=INFO
 - 口令使用 PBKDF2-HMAC-SHA256，20 万次迭代，带随机盐；
 - 比较使用 `hmac.compare_digest`，防止时序侧信道；
 - Flask 签名会话：`HttpOnly` + `SameSite=Lax`，HTTPS 下可开 `Secure`；
+- 会话保存由密钥派生的凭据版本，不包含口令或口令哈希；生效凭据变更并重启后拒绝旧会话；升级前未携带版本的旧会话需重新登录；
 - 首次启动自动生成 16 字符随机口令，仅打印一次；
 - 登录失败 8 次/分钟即临时锁定；
 - 刷新接口：同 IP 同节点 1 次/2 秒，同 IP 总计 30 次/分钟。
@@ -671,7 +674,7 @@ Cache-Control: no-store
 | `GET` | `/api/history/<id>?hours=24&limit=8760&max_points=120` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 200000）。`max_points` 控制响应点数，默认 120、范围 1～1200；预算允许时保留分桶极值与区间首尾（1 点时保留最新点），`total` 返回本次读取的原始点数 |
 | `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000` | 对完整时间窗口按 GPU + PID + 命令聚合，含用户、首末时间、完整采样数、峰值与末次显存；`limit` 限制返回的任务组数量（上限 100000），响应包含 `items`、总组数 `total` 和截断标记 `truncated`；相同节点/范围/上限的结果缓存 15 秒，数据库读取失败返回 500 且不缓存 |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数；`limit` 上限 2000，`unread=1` 只返回未读事件 |
-| `POST` | `/api/events/ack` | 全部标记已读 |
+| `POST` | `/api/events/ack` | 全部标记已读，成功返回 `acknowledged` 数量；存储不可用或写入失败返回 503，页面提示失败并保留重试入口 |
 
 `/api/servers` 摘要示例（节选）：
 
@@ -838,7 +841,7 @@ python -m pytest e2e -q
 
 后端与浏览器测试使用临时配置、空 `.env`、临时认证文件和数据库；pytest 在测试模块导入前安装真实 SSH 禁止边界，单个测试只能以显式 fake 替换。不会读取开发者真实配置或连接真实 SSH 节点。浏览器测试对未捕获运行错误做失败断言，失败截图和 Playwright trace 默认留在该测试的临时目录；设置 `TELEMETRY_E2E_ARTIFACTS` 可指定持久目录，CI 使用 `test-results` 并上传失败证据。
 
-`.github/workflows/ci.yml` 的后端/Node 矩阵为 Windows Python 3.10 / Node 18、Windows Python 3.14 / Node 22、Ubuntu Python 3.14 / Node 22，均安装开发锁、运行 `pip check`、pytest、JS 语法及两套 Node 回归。独立 Ubuntu Python 3.14 / Node 22 作业从浏览器锁安装依赖和 Chromium，运行真实交互测试。本次主机密钥、隔离及依赖验证命令的实测结果见根目录 `TRUST_TOOLING_REPORT.md`；本地测试不能代替 GitHub Actions 上的多平台运行结果。
+`.github/workflows/ci.yml` 的后端/Node 矩阵为 Windows Python 3.10 / Node 18、Windows Python 3.14 / Node 22、Ubuntu Python 3.14 / Node 22，均安装开发锁、运行 `pip check`、pytest、JS 语法及两套 Node 回归。独立 Ubuntu Python 3.14 / Node 22 作业从浏览器锁安装依赖和 Chromium，运行真实交互测试。本地测试不能代替 GitHub Actions 上的多平台运行结果。
 
 | 测试文件 | 覆盖内容 |
 |---|---|
@@ -852,6 +855,7 @@ python -m pytest e2e -q
 | `test_storage_quality.py` | 可空指标、事务与节流预留、旧库备份/断点迁移、极值选择与采样分段 |
 | `test_history_storage_queries.py` | 窄列查询、选中行才读取 JSON、点数预算与聚合窗口 |
 | `test_config.py` | 共用配置优先级、无副作用配置摘要、Windows 端口冲突退出、新增告警默认值与参数范围 |
+| `test_review_regressions.py` | GPU XML 进程与缺失数据、远程 shell PID 提取、取消任务计时隔离、确认告警失败与重试 |
 | `test_resource_alerts.py` | CPU/内存/GPU 利用率/显存/网络告警边界、独立闩锁、连续安全恢复、无效采样及存储故障重试 |
 | `test_alert_trigger.py` | 连续超限 5 分钟触发、299/300 秒边界、计时中断、逐节点/卡/方向隔离、失败重试 |
 | `test_event_formatting.py` | 新旧资源告警文案精简、历史数据保留、离线等其他事件文案不受影响 |

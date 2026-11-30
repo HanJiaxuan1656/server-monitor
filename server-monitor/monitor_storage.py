@@ -681,8 +681,10 @@ def get_events(limit=30, unread_only=False):
         return [], 0
 
 
-def ack_events():
+def ack_events(raise_on_error=False):
     if not _initialized:
+        if raise_on_error:
+            raise RuntimeError('Event storage is unavailable')
         return 0
     try:
         conn = _connect()
@@ -694,6 +696,8 @@ def ack_events():
             conn.close()
     except Exception as exc:
         logger.warning('确认事件失败: %s', exc)
+        if raise_on_error:
+            raise
         return 0
 
 
