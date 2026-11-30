@@ -10,7 +10,7 @@
   --border-h:rgba(99,102,241,0.34);
   --text:#0f172a;
   --text2:#475569;
-  --text3:#94a3b8;
+  --text3:#64748b;
 
   --accent:#4f46e5;
   --accent2:#7c3aed;
@@ -34,7 +34,7 @@
   --grad-load:linear-gradient(90deg,#0ea5e9,#6366f1);
 
   --shadow-sm:0 2px 6px rgba(15,23,42,0.03),0 8px 20px -6px rgba(15,23,42,0.06);
-  --shadow-md:0 8px 24px -4px rgba(15,23,42,0.08),0 20px 40px -12px rgba(79,70,229,0.14);
+  --shadow-md:0 6px 18px -4px rgba(15,23,42,0.07),0 14px 30px -12px rgba(79,70,229,0.11);
   --radius:18px;
 
   --r-xs:4px;
@@ -63,9 +63,9 @@
   --grid-line:rgba(15,23,42,0.13);
   --shadow-lg:0 12px 32px rgba(15,23,42,0.14);
 
-  --fs-xs:.72rem;
-  --fs-sm:.78rem;
-  --fs-md:.84rem;
+  --fs-xs:.75rem;
+  --fs-sm:.8125rem;
+  --fs-md:.875rem;
   --fs-lg:1rem;
 }
 
@@ -299,7 +299,7 @@ body{
   transition:transform .24s cubic-bezier(.22,1,.36,1),box-shadow .24s ease,outline-color .24s ease;
 }
 .card:hover{
-  transform:translateY(-2px);
+  transform:translateY(-1px);
   box-shadow:var(--shadow-md),inset 0 1px 0 rgba(255,255,255,0.95);
   outline-color:var(--border-h);
 }
@@ -393,6 +393,7 @@ body{
 .metric-value{font-size:1.95rem;font-weight:var(--fw-bold);color:var(--text);line-height:1.1;letter-spacing:-.035em;transition:color .2s ease}
 .metric-value-sm{font-size:1.26rem;font-weight:var(--fw-semibold);color:var(--accent);line-height:1.3;letter-spacing:-.02em}
 .metric-sub{color:var(--text3);font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+.metrics-grid-sub .metric-sub{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;line-height:1.45}
 .metric-mini-bar{height:4px;border-radius:var(--r-pill);background:var(--bg-muted);overflow:hidden;margin-top:.1rem}
 .metric-mini-fill{height:100%;border-radius:var(--r-pill);transition:width .7s cubic-bezier(.4,0,.2,1)}
 
@@ -671,8 +672,11 @@ body{
 }
 @media(max-width:1024px){
   .metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .gpu-grid,.sys-disk-grid,.fleet-grid{grid-template-columns:minmax(0,1fr)}
-  .metrics-grid-sub,.fleet-insight-grid{grid-template-columns:minmax(0,1fr)}
+  .metrics-grid-sub{grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr))}
+  .fleet-insight-grid{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:900px){
+  .sys-disk-grid{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:768px){
   .header{padding:.75rem 1rem;height:auto;min-height:70px;flex-wrap:wrap}
