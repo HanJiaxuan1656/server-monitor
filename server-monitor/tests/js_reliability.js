@@ -472,10 +472,13 @@ function testFleetMemoryAndNetworkCoverageInitialAndPatched() {
   const initial = h.el('dashboard').innerHTML;
   assert(initial.includes('内存 50%（1/2 台有效）'), 'initial memory aggregate did not disclose node coverage');
   assert(initial.includes('下行 1/2 台有效 / 上行 1/2 台有效'), 'initial network aggregate did not disclose valid node coverage');
+  assert(initial.includes('class="band-flow"') && initial.includes('band-down') && initial.includes('band-up'),
+    'network flow did not use spaced directional arrows');
   Object.assign(h.context.fixtureServers.b, { mem_percent_valid: true, mem_used: 0, mem_total: 100, net_rx_bps: 0, net_tx_bps: 0 });
   h.context.renderFleetOverview();
   assert(h.el('fl-vram-sub').textContent.includes('内存 25%（2/2 台有效）'), 'patched memory aggregate did not refresh coverage');
   assert(h.el('fl-band-sub').textContent.includes('下行 2/2 台有效 / 上行 2/2 台有效'), 'patched network aggregate did not refresh coverage');
+  assert(h.el('fl-band-val').innerHTML.includes('band-up'), 'patched network flow lost arrow markup');
 }
 
 async function testSummaryResponsesNeverRollBackNewerFleetState() {

@@ -255,8 +255,19 @@ const ICONS = {
   power: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
   users: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`,
   disk: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>`,
-  offline: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>`
+  offline: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M16.72 11.06A10.94 10.94 0 0 1 19 12.55"/><path d="M5 12.55a10.94 10.94 0 0 1 5.17-2.39"/><path d="M10.71 5.05A16 16 0 0 1 22.58 9"/><path d="M1.42 9a15.91 15.91 0 0 1 4.7-2.88"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>`,
+  arrowDown: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="3" x2="12" y2="20"/><polyline points="5 13 12 20 19 13"/></svg>`,
+  arrowUp: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="21" x2="12" y2="4"/><polyline points="5 11 12 4 19 11"/></svg>`
 };
+
+function bandFlowHTML(rx, tx, compact = false) {
+  const cls = compact ? 'band-flow compact' : 'band-flow';
+  return `<div class="${cls}">`
+    + `<span class="band-item band-down">${ICONS.arrowDown}<span class="num">${fmtRate(rx)}</span></span>`
+    + `<span class="band-divider" aria-hidden="true"></span>`
+    + `<span class="band-item band-up">${ICONS.arrowUp}<span class="num">${fmtRate(tx)}</span></span>`
+    + `</div>`;
+}
 
 document.addEventListener('DOMContentLoaded', () => {
   initDelegates();
@@ -1015,7 +1026,7 @@ function renderFleetOverview() {
         </div>
         <div class="card metric-card theme-load anim-enter" style="--stagger:5">
           <div class="metric-top"><span class="metric-label">集群网络吞吐</span><span class="metric-icon-box ic-sky">${ICONS.link}</span></div>
-          <div class="metric-value num" id="fl-band-val" style="font-size:1.15rem">↓${fmtRate(agg.rx)} ↑${fmtRate(agg.tx)}</div>
+          <div class="metric-value num" id="fl-band-val">${bandFlowHTML(agg.rx, agg.tx)}</div>
           <div class="metric-sub" id="fl-band-sub">${networkCoverage}</div>
         </div>
         <div class="card metric-card theme-cpu anim-enter" style="--stagger:6">
@@ -1072,7 +1083,7 @@ function renderFleetOverview() {
     setText('fl-vram-val', percentText(agg.gpuMemPct));
     setBar('fl-vram-bar', agg.gpuMemPct, agg.gpuMemPct === null ? 'var(--text3)' : grad(agg.gpuMemPct));
     setText('fl-vram-sub', `${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}`);
-    setText('fl-band-val', `↓${fmtRate(agg.rx)} ↑${fmtRate(agg.tx)}`);
+    setHTMLIfChanged('fl-band-val', bandFlowHTML(agg.rx, agg.tx));
     setText('fl-band-sub', networkCoverage);
     setText('fl-hot-val', agg.hot);
     setText('fl-hot-sub', temperatureCoverage);
@@ -1092,7 +1103,7 @@ function patchFleetOverview(entries) {
     if (s.status !== 'online') return;
     setText(`fl-cpu-${id}`, percentText(metricValue(s.cpu_usage, s.cpu_usage_valid)), true);
     setText(`fl-mem-${id}`, percentText(metricValue(s.mem_percent, s.mem_percent_valid)), true);
-    setText(`fl-net-${id}`, `↓${fmtRate(s.net_rx_bps)} ↑${fmtRate(s.net_tx_bps)}`);
+    setHTMLIfChanged(`fl-net-${id}`, bandFlowHTML(s.net_rx_bps, s.net_tx_bps, true));
     setText(`fl-foot-info-${id}`, `空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}`);
     setText(`fl-ts-${id}`, `${s.stale ? '数据已过期 · ' : '采集于 '}${s.timestamp}`);
     setHTMLIfChanged(`fl-cuda-wrap-${id}`, freeGpuButtonHTML((s.gpus_brief || []).map(g => ({...g, stale:s.stale})), true));
@@ -1180,7 +1191,7 @@ function fleetCardHTML(id, s, idx, animate = true) {
     <div class="fleet-stats-row">
       <div class="fleet-mini-stat"><div class="lbl">CPU</div><div class="val num" id="fl-cpu-${esc(id)}">${percentText(metricValue(s.cpu_usage, s.cpu_usage_valid))}</div></div>
       <div class="fleet-mini-stat"><div class="lbl">内存</div><div class="val num" id="fl-mem-${esc(id)}">${percentText(metricValue(s.mem_percent, s.mem_percent_valid))}</div></div>
-      <div class="fleet-mini-stat"><div class="lbl">网络 I/O</div><div class="val num" id="fl-net-${esc(id)}" style="font-size:.72rem">↓${fmtRate(s.net_rx_bps)} ↑${fmtRate(s.net_tx_bps)}</div></div>
+      <div class="fleet-mini-stat"><div class="lbl">网络 I/O</div><div class="val num" id="fl-net-${esc(id)}">${bandFlowHTML(s.net_rx_bps, s.net_tx_bps, true)}</div></div>
     </div>
     <div class="fleet-gpus">${gpusHtml}</div>
     <div class="fleet-foot">

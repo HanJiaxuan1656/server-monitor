@@ -183,13 +183,16 @@ def test_fleet_overview_insights():
                 'fl-free-pool', 'fl-user-rank', 'fl-events-wrap',
                 'fl-vram-val', 'fl-band-val', 'fl-hot-val'):
         assert key in js
-    assert '↑${fmtRate(s.net_tx_bps)}' in js
+    assert 'function bandFlowHTML(' in js
+    assert 'bandFlowHTML(s.net_rx_bps, s.net_tx_bps, true)' in js
+    assert 'setHTMLIfChanged(\'fl-band-val\', bandFlowHTML(agg.rx, agg.tx))' in js
     assert 'function fmtMiB(' in js
     assert 'fmtMiB(agg.gpuMemUsed)' in js
     assert 'fmtMiB(u.mem)' in js
     assert 'CUDA_VISIBLE_DEVICES=' in js
     for token in ('.metrics-grid-sub', '.fleet-insight-grid',
-                  '.fleet-user-bar', '.fleet-event-row'):
+                  '.fleet-user-bar', '.fleet-event-row',
+                  '.band-flow', '.band-item', '.band-divider'):
         assert token in css
 
 
