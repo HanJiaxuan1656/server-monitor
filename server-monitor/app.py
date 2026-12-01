@@ -1233,7 +1233,10 @@ def api_gpu_usage(server_id):
         return jsonify({'error': 'Unknown server'}), 404
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
     limit = max(1, min(100000, safe_int(request.args.get('limit'), 60000)))
-    key = (server_id, hours, limit)
+    sort = request.args.get('sort', 'time')
+    if sort not in ('time', 'duration'):
+        sort = 'time'
+    key = (server_id, hours, limit, sort)
     # Fixed stripes keep simultaneous equal keys single-flight without an
     # unbounded lock map for arbitrary query parameters.
     key_lock = _gpu_usage_key_locks[hash(key) % len(_gpu_usage_key_locks)]
@@ -1252,7 +1255,7 @@ def api_gpu_usage(server_id):
             cache_status = 'miss'
             started = time.perf_counter()
             page = storage.get_gpu_usage_page(
-                server_id, hours=hours, limit=limit, raise_on_error=True)
+                server_id, hours=hours, limit=limit, sort=sort, raise_on_error=True)
             storage_ms = (time.perf_counter() - started) * 1000
             snapshot = copy.deepcopy(page)
             with _gpu_usage_cache_lock:
@@ -1266,6 +1269,7 @@ def api_gpu_usage(server_id):
     response = jsonify({
         'server_id': server_id,
         'hours': hours,
+        'sort': sort,
         **page,
     })
     response.headers['Server-Timing'] = (

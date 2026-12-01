@@ -201,13 +201,24 @@ def test_gpu_usage_history_section():
     css = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.css')).read_text(encoding='utf-8')
     for key in ('function gpuUsageSectionHTML(', 'function renderGpuUsage(',
                 'function loadGpuUsage(', 'function gpuUsageTableHTML(',
-                'data-gpu-usage-hours', '/api/gpu-usage/',
+                'data-gpu-usage-hours', 'data-gpu-usage-sort', '/api/gpu-usage/',
+                'gpuUsageSort', "'duration'",
                 'gpu-usage-title', 'gpu-usage-table', 'gpu-usage-summary'):
         assert key in js
     assert 'gpuUsageSectionHTML(d)' in js
     assert 'loadGpuUsage();' in js
-    for token in ('.gpu-usage-summary', '.gpu-usage-cmd', '.gpu-usage-cwd'):
+    for token in ('.gpu-usage-summary', '.gpu-usage-cmd', '.gpu-usage-cwd',
+                  '.gpu-usage-toolbar', '.fleet-events'):
         assert token in css
+    # 排序工具条应独立于标题栏，避免与范围按钮挤在一行
+    assert 'class="gpu-usage-toolbar"' in js
+    sort_idx = js.index('class="gpu-usage-toolbar"')
+    head_end = js.index('</div>', js.index('data-gpu-usage-hours="360"'))
+    assert sort_idx > head_end
+    # 告警卡片必须有高度上限与滚动，避免事件增多时无限撑高页面
+    import re
+    fleet_css = re.search(r'\.fleet-events\{([^}]*)\}', css).group(1)
+    assert 'max-height' in fleet_css and 'overflow-y' in fleet_css
 
 
 def test_modules_are_separated():

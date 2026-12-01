@@ -107,7 +107,7 @@ const required = [
   'emptyStateHTML', 'bindHistoryHover', 'fmtEventClock', 'fleetAggregates',
   'freeGpuPoolHTML', 'userOccupancyHTML', 'renderOverviewEvents',
   'gpuUsageSectionHTML', 'gpuUsageTableHTML', 'renderGpuUsage',
-  'loadGpuUsage', 'fmtDuration',
+  'loadGpuUsage', 'fmtDuration', 'fmtUsageRange', 'fmtUsageTimeFull',
 ];
 for (const name of required) {
   if (typeof sandbox[name] !== 'function') {
@@ -319,9 +319,18 @@ for (const marker of ['fleet-event-row', 'GPU0 88C', '>a<']) {
     process.exit(1);
   }
 }
+// 总览告警时间需含年月日（到LocaleString），而非仅时分秒
+const overviewClock = sandbox.fmtEventClock(now);
+if (!/\d{4}[/-]\d{1,2}[/-]\d{1,2}/.test(overviewClock)
+    || overviewClock === new Date(now).toLocaleTimeString('zh-CN', { hour12: false })) {
+  console.error('overview event clock must include the date: ' + overviewClock);
+  process.exit(1);
+}
 
 const usageSection = sandbox.gpuUsageSectionHTML({ name: '182 服务器' });
-for (const marker of ['gpu-usage-title', 'gpu-usage-table', 'data-gpu-usage-hours="24"']) {
+for (const marker of ['gpu-usage-title', 'gpu-usage-table', 'data-gpu-usage-hours="24"',
+  'data-gpu-usage-hours="72"', 'data-gpu-usage-hours="168"', 'data-gpu-usage-hours="360"',
+  'data-gpu-usage-sort="time"', 'data-gpu-usage-sort="duration"']) {
   if (!usageSection.includes(marker)) {
     console.error('GPU usage section missing: ' + marker);
     process.exit(1);
@@ -329,6 +338,21 @@ for (const marker of ['gpu-usage-title', 'gpu-usage-table', 'data-gpu-usage-hour
 }
 if (sandbox.fmtDuration(60000) !== '1 分 00 秒') {
   console.error('fmtDuration() output is broken: ' + sandbox.fmtDuration(60000));
+  process.exit(1);
+}
+// 同一天只显示一次日期；跨天时两端都带日期，避免时长被误读
+const dayStart = new Date(2026, 10, 30, 21, 18, 16).getTime();
+if (sandbox.fmtUsageRange(dayStart, dayStart + 3600000) !== '11/30 21:18:16 ~ 22:18:16') {
+  console.error('same-day usage range is broken: ' + sandbox.fmtUsageRange(dayStart, dayStart + 3600000));
+  process.exit(1);
+}
+if (sandbox.fmtUsageRange(dayStart, dayStart + 22 * 3600000 + 9 * 60000) !==
+    '11/30 21:18:16 ~ 12/01 19:27:16') {
+  console.error('cross-day usage range is broken: ' + sandbox.fmtUsageRange(dayStart, dayStart + 22 * 3600000 + 9 * 60000));
+  process.exit(1);
+}
+if (!sandbox.fmtUsageTimeFull(dayStart).startsWith('2026-11-30 21:18:16')) {
+  console.error('full usage time is broken: ' + sandbox.fmtUsageTimeFull(dayStart));
   process.exit(1);
 }
 sandbox.renderGpuUsage([{
@@ -351,13 +375,15 @@ const usageItem = {
 };
 sandbox.renderGpuUsage([usageItem], 523, true);
 if (documentStub.getElementById('gpu-usage-count').textContent !== '523 条'
-    || !documentStub.getElementById('gpu-usage-table').innerHTML.includes('仅显示最近 1 条，共 523 条')) {
-  console.error('server-truncated GPU usage must show the true total and displayed count');
+    || !documentStub.getElementById('gpu-usage-table').innerHTML.includes('服务端仅返回 1 条，共 523 条')) {
+  console.error('server-truncated GPU usage must show the true total and returned count');
   process.exit(1);
 }
 sandbox.renderGpuUsage(Array.from({ length: 201 }, () => usageItem), 350, false);
-if (!documentStub.getElementById('gpu-usage-table').innerHTML.includes('仅显示最近 200 条，共 350 条')) {
-  console.error('client-limited GPU usage must show its 200-row cap and true total');
+const allRowsTable = documentStub.getElementById('gpu-usage-table').innerHTML;
+if ((allRowsTable.match(/data-copy-label="命令"/g) || []).length !== 201
+    || allRowsTable.includes('仅显示最近 200 条')) {
+  console.error('GPU usage must render all loaded rows without a 200-row cap');
   process.exit(1);
 }
 sandbox.renderGpuUsage([usageItem]);
@@ -473,7 +499,7 @@ async function testHistoryAndUsageViewTransitions() {
           throw new Error('current GPU usage response did not render');
         }
         if (documentStub.getElementById('gpu-usage-count').textContent !== '101 条'
-            || !documentStub.getElementById('gpu-usage-table').innerHTML.includes('仅显示最近 1 条，共 101 条')) {
+            || !documentStub.getElementById('gpu-usage-table').innerHTML.includes('服务端仅返回 1 条，共 101 条')) {
           throw new Error('GPU usage API total/truncated metadata did not reach the rendered view');
         }
       },
@@ -1244,6 +1270,42 @@ async function testRangeErrorRacesAndBackgroundFailure() {
   console.log('JS range error race regression OK (background failure cleanup/cache and stale timeout isolation)');
 }
 
+async function testGpuUsageSortSwitch() {
+  vm.runInContext("current = 'sort-node'; gpuUsageHours = 24; gpuUsageSort = 'time'; "
+    + 'gpuUsageRangeVersion++; switchEpoch++;', sandbox);
+  const first = sandbox.loadGpuUsage(true);
+  const firstCall = pendingFetch('/api/gpu-usage/sort-node?hours=24&sort=time');
+  if (!firstCall) throw new Error('initial time-sorted GPU usage request missing');
+  firstCall.resolve(response({ items: [{
+    gpu_index: 0, pid: 1, user: 'u', command: 'by-time',
+    first_seen: now - 1000, last_seen: now, duration_ms: 1000, samples: 1,
+    peak_gpu_mem: 1, last_gpu_mem: 1,
+  }], total: 1, truncated: false }));
+  await first;
+
+  const sortTarget = {
+    dataset: { gpuUsageSort: 'duration' },
+    closest(value) { return value === '[data-gpu-usage-sort]' ? this : null; },
+  };
+  handlers.click({ target: sortTarget, preventDefault() {}, stopPropagation() {} });
+  if (vm.runInContext('gpuUsageSort', sandbox) !== 'duration') {
+    throw new Error('clicking duration sort did not update gpuUsageSort');
+  }
+  const sortedCall = pendingFetch('/api/gpu-usage/sort-node?hours=24&sort=duration');
+  if (!sortedCall) throw new Error('duration sort did not issue a sorted request');
+  sortedCall.resolve(response({ items: [{
+    gpu_index: 0, pid: 2, user: 'u', command: 'by-duration',
+    first_seen: now - 90000, last_seen: now, duration_ms: 90000, samples: 9,
+    peak_gpu_mem: 1, last_gpu_mem: 1,
+  }], total: 1, truncated: false }));
+  await flushRequests();
+  const table = documentStub.getElementById('gpu-usage-table').innerHTML;
+  if (!table.includes('by-duration') || table.includes('by-time')) {
+    throw new Error('sorted response did not replace the time-sorted view');
+  }
+  console.log('JS GPU usage sort switch OK');
+}
+
 const smokeWatchdog = setTimeout(() => {
   console.error('async smoke did not finish resolving its controlled requests');
   process.exitCode = 1;
@@ -1257,7 +1319,8 @@ testRangeSwitchLoadingState().then(testRangeCacheLoadingAndBackgroundRefresh)
   .then(testRangeCancellationDuringResponseBody)
   .then(testRequestTimeoutAndErrorDetails)
   .then(testRangeFailureDetailsAndManualRetry)
-  .then(testRangeErrorRacesAndBackgroundFailure).then(() => {
+  .then(testRangeErrorRacesAndBackgroundFailure)
+  .then(testGpuUsageSortSwitch).then(() => {
   console.log('JS smoke OK');
 }).catch(error => {
   console.error(error.stack || error);

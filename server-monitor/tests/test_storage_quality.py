@@ -17,6 +17,7 @@ def quality_db(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, '_initialized', False)
     monkeypatch.setattr(storage, '_DB_PATH', '')
     monkeypatch.setattr(storage, '_last_written', {})
+    monkeypatch.setattr(storage, '_proc_candidates', {}, raising=False)
     monkeypatch.setattr(storage, '_pending_writes', set(), raising=False)
     monkeypatch.setattr(storage, '_migration_pending', False, raising=False)
     monkeypatch.setattr(storage, '_sample_write_failed', False, raising=False)
@@ -78,15 +79,18 @@ def test_history_normalization_keeps_partial_gpu_coverage_and_valid_zero():
 def test_sample_and_process_insert_rollback_together_and_retry_next_frame(quality_db):
     storage._execute(
         "CREATE TRIGGER fail_proc BEFORE INSERT ON gpu_procs BEGIN SELECT RAISE(ABORT, 'fail'); END")
-    assert storage.record_sample('n1', sample(), now_mono=100) is False
-    assert storage._execute('SELECT COUNT(*) AS n FROM samples', fetch=True)[0]['n'] == 0
+    # 进程需存活 7 帧（一分钟阈值）才落库；前六帧只写 samples，不触发 gpu_procs 触发器。
+    for mono in (100, 111, 122, 133, 144, 155):
+        assert storage.record_sample('n1', sample(), now_mono=mono) is True
+    assert storage.record_sample('n1', sample(), now_mono=166) is False
+    assert storage._execute('SELECT COUNT(*) AS n FROM samples', fetch=True)[0]['n'] == 6
     assert storage._execute('SELECT COUNT(*) AS n FROM gpu_procs', fetch=True)[0]['n'] == 0
-    assert 'n1' not in storage._last_written
+    assert storage._last_written['n1'] == 155  # 失败帧不推进节流时间
     assert storage.stats()['enabled'] is True
     assert storage.stats().get('available') is False
     storage._execute('DROP TRIGGER fail_proc')
-    assert storage.record_sample('n1', sample(), now_mono=101) is True
-    assert storage._last_written['n1'] == 101
+    assert storage.record_sample('n1', sample(), now_mono=167) is True
+    assert storage._last_written['n1'] == 167
     assert storage.stats().get('available') is True
 
 

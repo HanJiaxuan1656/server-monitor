@@ -23,6 +23,9 @@ _RETENTION_DAYS = 7
 _SAMPLE_INTERVAL = 10.0
 _last_written = {}
 _pending_writes = set()
+# 进程短生命周期过滤：先缓存候选快照，存活满 _PROC_MIN_SAMPLES 帧才落库（默认阈值一分钟）
+_proc_candidates = {}
+_PROC_MIN_SAMPLES = 7  # 默认 10s 采样间隔下，>=7 帧意味着持续 >=60s（一分钟）
 _event_seen = {}
 _latched = set()
 _lock = threading.Lock()
@@ -258,16 +261,39 @@ def record_sample(server_id, data, now_mono=None):
     try:
         ts_ms = int(data.get('timestamp_ms') or time.time() * 1000)
         readings = history_values(data)
-        procs = []
+        current = {}
         for g in data.get('gpus', []):
             for p in (g.get('processes') or []):
-                procs.append((
-                    server_id, ts_ms, int(g.get('index') or 0), int(p.get('pid') or 0),
+                key = (int(g.get('index') or 0), int(p.get('pid') or 0))
+                if key in current:
+                    continue
+                current[key] = (
+                    server_id, ts_ms, key[0], key[1],
                     str(p.get('user') or 'unknown'), int(p.get('gpu_memory') or 0),
                     str(p.get('type') or 'compute'),
                     float(p.get('cpu_percent') or 0), float(p.get('mem_percent') or 0),
                     str(p.get('cwd') or ''), str(p.get('command') or ''),
-                ))
+                )
+        # 候选进程：累计快照，存活超过阈值帧才写入，短进程直接丢弃。
+        # 只在数据库写入成功后才更新候选状态，保证失败重试不丢缓存帧。
+        with _lock:
+            candidates = _proc_candidates.setdefault(server_id, {})
+            for key in list(candidates):
+                if key not in current:
+                    del candidates[key]  # 进程消失即清除状态，PID 复用视为新进程
+            procs = []
+            updated = {}
+            for key, row in current.items():
+                entry = candidates.get(key) or {'rows': [], 'frames': 0, 'confirmed': False}
+                if entry['confirmed']:
+                    procs.append(row)
+                    continue
+                entry = {'rows': entry['rows'] + [row],
+                         'frames': entry['frames'] + 1, 'confirmed': False}
+                if entry['frames'] >= _PROC_MIN_SAMPLES:
+                    procs.extend(entry['rows'])
+                    entry = {'rows': [], 'frames': 0, 'confirmed': True}
+                updated[key] = entry
         conn = _connect()
         try:
             with conn:
@@ -287,6 +313,11 @@ def record_sample(server_id, data, now_mono=None):
         finally:
             conn.close()
         with _lock:
+            candidates = _proc_candidates.setdefault(server_id, {})
+            for key in list(candidates):
+                if key not in current:
+                    del candidates[key]
+            candidates.update(updated)
             _last_written[server_id] = now_mono
             _sample_write_failed = False
         return True
@@ -550,12 +581,19 @@ def get_gpu_usage(server_id, hours=24, limit=60000):
     return get_gpu_usage_page(server_id, hours=hours, limit=limit)['items']
 
 
-def get_gpu_usage_page(server_id, hours=24, limit=60000, raise_on_error=False):
-    """聚合完整时间窗口；raise_on_error 供调用方区分读取失败与正常空页。"""
+def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_error=False):
+    """聚合完整时间窗口；raise_on_error 供调用方区分读取失败与正常空页。
+
+    sort='time' 按最近结束时间倒序，sort='duration' 按持续时长倒序。
+    """
     empty = {'items': [], 'total': 0, 'truncated': False}
     if not _initialized:
         return empty
     try:
+        # 白名单映射，避免把外部输入拼进 SQL。
+        order_by = {
+            'duration': '(g.last_seen - g.first_seen) DESC, g.last_seen DESC, r.id DESC',
+        }.get(sort, 'g.last_seen DESC, r.id DESC')
         since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
         # Fixed-width timestamp/id keys select latest rows during the aggregate.
         # The leading sign bit preserves signed timestamp order; the final 20
@@ -578,14 +616,17 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, raise_on_error=False):
                                             ts_ms & 9223372036854775807, id) END) AS cwd_key,
                        MAX(CASE WHEN type IS NOT NULL AND type NOT IN ('', 'compute')
                                 THEN printf('%d%019d%020d', ts_ms >= 0,
-                                            ts_ms & 9223372036854775807, id) END) AS type_key
+                                            ts_ms & 9223372036854775807, id) END) AS type_key,
+                       MAX(CASE WHEN cmd IS NOT NULL AND cmd NOT IN ('', 'unknown')
+                                THEN printf('%d%019d%020d', ts_ms >= 0,
+                                            ts_ms & 9223372036854775807, id) END) AS cmd_key
                 FROM gpu_procs
                 WHERE server_id = ? AND ts_ms >= ?
-                GROUP BY gpu_index, pid, cmd
+                GROUP BY gpu_index, pid
             ), totals AS (
                 SELECT COUNT(*) AS total FROM grouped
             )
-            SELECT g.gpu_index, g.pid, COALESCE(g.cmd, '') AS command,
+            SELECT g.gpu_index, g.pid, COALESCE(cm.cmd, '') AS command,
                    COALESCE(u.user, 'unknown') AS user,
                    COALESCE(c.cwd, '') AS cwd,
                    COALESCE(t.type, 'compute') AS type,
@@ -594,11 +635,12 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, raise_on_error=False):
                    g.peak_cpu, g.peak_mem, totals.total
             FROM grouped g CROSS JOIN totals
             JOIN gpu_procs r ON r.id = CAST(SUBSTR(g.latest_key, 21) AS INTEGER)
+            LEFT JOIN gpu_procs cm ON cm.id = CAST(SUBSTR(g.cmd_key, 21) AS INTEGER)
             LEFT JOIN gpu_procs u ON u.id = CAST(SUBSTR(g.user_key, 21) AS INTEGER)
             LEFT JOIN gpu_procs c ON c.id = CAST(SUBSTR(g.cwd_key, 21) AS INTEGER)
             LEFT JOIN gpu_procs t ON t.id = CAST(SUBSTR(g.type_key, 21) AS INTEGER)
-            ORDER BY g.last_seen DESC, r.id DESC LIMIT ?
-            """,
+            ORDER BY ${order_by} LIMIT ?
+            """.replace('${order_by}', order_by),
             (server_id, since, max(1, int(limit))), fetch=True,
         )
         total = rows[0]['total'] if rows else 0

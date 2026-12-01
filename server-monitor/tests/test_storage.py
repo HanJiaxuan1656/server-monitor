@@ -20,6 +20,7 @@ import monitor_storage as storage
 def fresh_storage(tmp_path, monkeypatch):
     """每个用例使用独立数据库，避免模块级状态串扰。"""
     monkeypatch.setattr(storage, '_last_written', {})
+    monkeypatch.setattr(storage, '_proc_candidates', {}, raising=False)
     monkeypatch.setattr(storage, '_event_seen', {})
     monkeypatch.setattr(storage, '_latched', set())
     monkeypatch.setattr(storage, '_initialized', False)
@@ -295,6 +296,22 @@ def test_failed_recovery_preserves_latch_and_retries_next_safe_tick(fresh_storag
     assert storage._execute('SELECT resolved FROM events', fetch=True) == [{'resolved': 1}]
 
 
+def test_events_retention_uses_configured_15_days(fresh_storage, monkeypatch):
+    """告警事件按 15 天保留期清理：14 天前保留，16 天前删除。"""
+    now = int(time.time() * 1000)
+    keep_ts = now - 14 * 86400 * 1000
+    drop_ts = now - 16 * 86400 * 1000
+    for ts in (keep_ts, drop_ts):
+        storage._execute(
+            'INSERT INTO events (ts_ms, server_id, level, kind, message) VALUES (?, ?, ?, ?, ?)',
+            (ts, 'n1', 'warning', 'gpu_temp_0', 'test'),
+        )
+    # 生产配置为 15 天；显式设定以锁定该保留期语义。
+    monkeypatch.setattr(storage, '_RETENTION_DAYS', 15)
+    storage.cleanup()
+    assert storage._execute('SELECT ts_ms FROM events', fetch=True) == [{'ts_ms': keep_ts}]
+
+
 def test_cleanup_failure_rolls_back_all_retention_deletes(fresh_storage):
     old_ts = int((time.time() - 10 * 86400) * 1000)
     storage._execute(
@@ -399,9 +416,9 @@ def test_blocked_cleanup_does_not_block_collector_tick(fresh_storage, monkeypatc
             tick_thread.join(timeout=1)
 
 
-def _gpu_sample(command='python train.py --x 1', gpu_mem=8000):
+def _gpu_sample(command='python train.py --x 1', gpu_mem=8000, ts=None):
     return {
-        'timestamp_ms': int(time.time() * 1000),
+        'timestamp_ms': int(time.time() * 1000) if ts is None else ts,
         'cpu': {'usage': 12.5},
         'memory': {'percent': 40.0},
         'network': {'rx_bps': 1024.0, 'tx_bps': 512.0},
@@ -418,8 +435,15 @@ def _gpu_sample(command='python train.py --x 1', gpu_mem=8000):
 
 
 def test_gpu_process_history_recorded_and_aggregated(fresh_storage):
-    assert storage.record_sample('182', _gpu_sample(), now_mono=100.0) is True
-    assert storage.record_sample('182', _gpu_sample(gpu_mem=16000), now_mono=102.0) is True
+    # 短进程需存活到第七帧（一分钟阈值）才落库；前六帧不应出现在数据库或聚合结果中。
+    base = int(time.time() * 1000)
+    for i in range(6):
+        assert storage.record_sample(
+            '182', _gpu_sample(ts=base + i * 1000, gpu_mem=8000 + i * 1000),
+            now_mono=100.0 + i * 2) is True
+    assert storage.get_gpu_usage('182', hours=1) == []
+    assert storage.record_sample(
+        '182', _gpu_sample(ts=base + 6000, gpu_mem=16000), now_mono=112.0) is True
     items = storage.get_gpu_usage('182', hours=1)
     assert len(items) == 1
     item = items[0]
@@ -427,15 +451,41 @@ def test_gpu_process_history_recorded_and_aggregated(fresh_storage):
     assert item['pid'] == 1234
     assert item['command'] == 'python train.py --x 1'
     assert item['cwd'] == '/home/alice/exp'
-    assert item['samples'] == 2
+    assert item['samples'] == 7
     assert item['peak_gpu_mem'] == 16000
     assert item['last_gpu_mem'] == 16000
-    assert item['duration_ms'] >= 1000
+    assert item['duration_ms'] >= 6000
+
+
+def test_short_lived_gpu_process_is_never_persisted(fresh_storage):
+    """不足一分钟阈值的进程被丢弃；其后续 PID 复用也算新进程。"""
+    base = int(time.time() * 1000)
+    for i in range(6):
+        assert storage.record_sample(
+            '182', _gpu_sample(ts=base + i * 5000), now_mono=100.0 + i) is True
+    # 第七帧进程消失，缓存的六帧应被丢弃，数据库里没有任何进程行。
+    idle = _gpu_sample(ts=base + 30000)
+    idle['gpus'][0]['processes'] = []
+    assert storage.record_sample('182', idle, now_mono=106.0) is True
+    assert storage._execute('SELECT COUNT(*) AS n FROM gpu_procs', fetch=True)[0]['n'] == 0
+    assert storage.get_gpu_usage('182', hours=1) == []
+
+    # PID 复用：新进程同样需要重新累计 7 帧才落库，仅 6 帧仍不写入。
+    for i in range(6):
+        assert storage.record_sample(
+            '182', _gpu_sample(ts=base + 35000 + i * 5000), now_mono=107.0 + i) is True
+    assert storage._execute('SELECT COUNT(*) AS n FROM gpu_procs', fetch=True)[0]['n'] == 0
 
 
 def test_gpu_usage_api_returns_grouped_items(client, fresh_storage):
-    storage.record_sample('182', _gpu_sample(command='python a.py'), now_mono=100.0)
-    storage.record_sample('182', _gpu_sample(command='python b.py'), now_mono=102.0)
+    base = int(time.time() * 1000)
+    frame = 0
+    for command, pid in (('python a.py', 1234), ('python b.py', 5678)):
+        for _ in range(7):
+            data = _gpu_sample(command=command, ts=base + frame * 1000)
+            data['gpus'][0]['processes'][0]['pid'] = pid
+            storage.record_sample('182', data, now_mono=100.0 + frame)
+            frame += 1
     r = client.get('/api/gpu-usage/182?hours=2')
     assert r.status_code == 200
     payload = r.get_json()
@@ -527,8 +577,14 @@ def test_gpu_history_retains_latest_valid_metadata_per_field(fresh_storage):
 
 
 def test_gpu_usage_api_exposes_group_total_and_truncation(client, fresh_storage):
-    storage.record_sample('182', _gpu_sample(command='python a.py'), now_mono=100.0)
-    storage.record_sample('182', _gpu_sample(command='python b.py'), now_mono=102.0)
+    base = int(time.time() * 1000)
+    frame = 0
+    for command, pid in (('python a.py', 1234), ('python b.py', 5678)):
+        for _ in range(7):
+            data = _gpu_sample(command=command, ts=base + frame * 1000)
+            data['gpus'][0]['processes'][0]['pid'] = pid
+            storage.record_sample('182', data, now_mono=100.0 + frame)
+            frame += 1
     payload = client.get('/api/gpu-usage/182?hours=2&limit=1').get_json()
     assert len(payload['items']) == 1
     assert payload['total'] == 2

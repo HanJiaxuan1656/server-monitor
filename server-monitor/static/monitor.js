@@ -202,6 +202,7 @@ const historyResponseCache = new Map();
 var hiddenHistorySeries = new Set();
 let lastHistoryPoints = [];
 let gpuUsageHours = 24;
+let gpuUsageSort = 'time';
 let gpuUsageLoading = '';
 let gpuUsageRangeVersion = 0;
 let lastGpuUsageKey = '';
@@ -336,6 +337,16 @@ function initDelegates() {
       gpuUsageHours = hours;
       document.querySelectorAll('[data-gpu-usage-hours]').forEach(b =>
         b.classList.toggle('active', Number(b.dataset.gpuUsageHours) === gpuUsageHours));
+      loadGpuUsage();
+      return;
+    }
+    const usageSortEl = e.target.closest('[data-gpu-usage-sort]');
+    if (usageSortEl) {
+      const sort = usageSortEl.dataset.gpuUsageSort === 'duration' ? 'duration' : 'time';
+      if (sort !== gpuUsageSort) gpuUsageRangeVersion++;
+      gpuUsageSort = sort;
+      document.querySelectorAll('[data-gpu-usage-sort]').forEach(b =>
+        b.classList.toggle('active', b.dataset.gpuUsageSort === gpuUsageSort));
       loadGpuUsage();
       return;
     }
@@ -848,7 +859,7 @@ const OVERVIEW_HOT_TEMP = 80;
 function fmtEventClock(ts) {
   if (!ts) return '';
   const d = new Date(Number(ts));
-  return isNaN(d.getTime()) ? '' : d.toLocaleTimeString('zh-CN', { hour12: false });
+  return isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false });
 }
 
 function fleetAggregates(entries) {
@@ -2344,9 +2355,19 @@ function gpuUsageSectionHTML(d) {
         <button class="hist-range ${gpuUsageHours === 1 ? 'active' : ''}" data-gpu-usage-hours="1">1 小时</button>
         <button class="hist-range ${gpuUsageHours === 6 ? 'active' : ''}" data-gpu-usage-hours="6">6 小时</button>
         <button class="hist-range ${gpuUsageHours === 24 ? 'active' : ''}" data-gpu-usage-hours="24">24 小时</button>
+        <button class="hist-range ${gpuUsageHours === 72 ? 'active' : ''}" data-gpu-usage-hours="72">近 3 天</button>
+        <button class="hist-range ${gpuUsageHours === 168 ? 'active' : ''}" data-gpu-usage-hours="168">近 7 天</button>
+        <button class="hist-range ${gpuUsageHours === 360 ? 'active' : ''}" data-gpu-usage-hours="360">近 15 天</button>
       </div>
       <span class="count-pill num" id="gpu-usage-count">--</span>
       <span class="section-line"></span>
+    </div>
+    <div class="gpu-usage-toolbar">
+      <span class="hist-label">排序</span>
+      <div class="hist-range-group" id="gpu-usage-sort-group">
+        <button class="hist-range ${gpuUsageSort === 'time' ? 'active' : ''}" data-gpu-usage-sort="time">时间倒序</button>
+        <button class="hist-range ${gpuUsageSort === 'duration' ? 'active' : ''}" data-gpu-usage-sort="duration">时长倒序</button>
+      </div>
     </div>
     <div class="card">
       <div class="gpu-usage-summary" id="gpu-usage-summary"></div>
@@ -2362,6 +2383,28 @@ function fmtDuration(ms) {
   return Math.floor(s / 3600) + ' 小时 ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + ' 分';
 }
 
+function fmtUsageTimeFull(ts) {
+  const d = new Date(Number(ts));
+  if (isNaN(d.getTime())) return '';
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+    `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function fmtUsageRange(firstSeen, lastSeen) {
+  const a = new Date(Number(firstSeen));
+  const b = new Date(Number(lastSeen));
+  if (isNaN(a.getTime()) || isNaN(b.getTime())) return '';
+  const p = n => String(n).padStart(2, '0');
+  const day = d => `${p(d.getMonth() + 1)}/${p(d.getDate())}`;
+  const clock = d => `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  const sameDay = a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  return sameDay
+    ? `${day(a)} ${clock(a)} ~ ${clock(b)}`
+    : `${day(a)} ${clock(a)} ~ ${day(b)} ${clock(b)}`;
+}
+
 function gpuUsageTableHTML(items, total, truncated) {
   if (!items.length) {
     return emptyStateHTML(
@@ -2369,12 +2412,13 @@ function gpuUsageTableHTML(items, total, truncated) {
       '有任务运行后会自动按用户、命令与显存聚合'
     );
   }
-  const rows = items.slice(0, 200).map(x => {
-    const timeRange = esc(fmtEventClock(x.first_seen)) + ' ~ ' + esc(fmtEventClock(x.last_seen));
+  const rows = items.map(x => {
+    const timeRange = esc(fmtUsageRange(x.first_seen, x.last_seen));
+    const timeTitle = esc(fmtUsageTimeFull(x.first_seen)) + ' ~ ' + esc(fmtUsageTimeFull(x.last_seen));
     const command = esc(x.command || '');
     const cwd = esc(x.cwd || '');
     return `<tr>
-      <td class="mono" title="${timeRange}">${timeRange}</td>
+      <td class="mono" title="${timeTitle}">${timeRange}</td>
       <td class="num">${x.gpu_index}</td>
       <td>${esc(x.user || 'unknown')}</td>
       <td class="mono">${x.pid}</td>
@@ -2388,9 +2432,8 @@ function gpuUsageTableHTML(items, total, truncated) {
     </tr>`;
   }).join('');
   const totalCount = Number.isFinite(total) ? Math.max(items.length, total) : items.length;
-  const displayed = Math.min(200, items.length);
-  const more = truncated || totalCount > displayed
-    ? `<div class="gpu-usage-more">仅显示最近 ${displayed} 条，共 ${totalCount} 条${truncated && !Number.isFinite(total) ? '（服务端结果已截断）' : ''}</div>` : '';
+  const more = truncated && totalCount > items.length
+    ? `<div class="gpu-usage-more">服务端仅返回 ${items.length} 条，共 ${totalCount} 条（可提高上限以显示全部）</div>` : '';
   return `<div class="hist-table-scroll"><table class="hist-table gpu-usage-table"><thead><tr>
     <th>时间段</th><th class="num">GPU</th><th>用户</th><th class="num">PID</th>
     <th>命令 / 工作目录</th><th class="num">显存峰值 / 末次</th><th class="num">持续</th><th>类型 / 采样</th>
@@ -2420,9 +2463,10 @@ async function loadGpuUsage(force, options = {}) {
   if (current === OVERVIEW_ID) return;
   const box = document.getElementById('gpu-usage-table');
   if (!box) return;
-  const node = current, hours = gpuUsageHours, epoch = switchEpoch, version = gpuUsageRangeVersion;
-  const key = node + '|' + hours + '|' + epoch + '|' + version;
-  const cacheKey = node + '|' + hours;
+  const node = current, hours = gpuUsageHours, sort = gpuUsageSort,
+    epoch = switchEpoch, version = gpuUsageRangeVersion;
+  const key = node + '|' + hours + '|' + sort + '|' + epoch + '|' + version;
+  const cacheKey = node + '|' + hours + '|' + sort;
   if (gpuUsageRequest && gpuUsageRequest.key !== key) abortRangeRequest('gpuUsage');
   if ((gpuUsageRequest && gpuUsageRequest.key === key) || gpuUsageLoading === key) {
     if (box.dataset.rangeKey !== key) showRangeLoading('gpuUsage');
@@ -2437,7 +2481,7 @@ async function loadGpuUsage(force, options = {}) {
   if (!force && box.dataset.rangeKey === key && key === lastGpuUsageKey && Date.now() - lastGpuUsageAt < 25000) return;
   if (box.dataset.rangeKey !== key) showRangeLoading('gpuUsage');
   const isCurrent = () => current === node && gpuUsageHours === hours
-    && switchEpoch === epoch && gpuUsageRangeVersion === version;
+    && gpuUsageSort === sort && switchEpoch === epoch && gpuUsageRangeVersion === version;
   gpuUsageLoading = key;
   lastGpuUsageKey = key;
   lastGpuUsageAt = Date.now();
@@ -2450,9 +2494,10 @@ async function loadGpuUsage(force, options = {}) {
   const activeRequest = { key, controller };
   gpuUsageRequest = activeRequest;
   try {
-    const payload = await apiFetchJson('/api/gpu-usage/' + encodeURIComponent(node) + '?hours=' + hours, {
-      signal: controller.signal, timeoutMs: RANGE_REQUEST_TIMEOUT_MS, timeoutToast: false,
-    });
+    const payload = await apiFetchJson(
+      '/api/gpu-usage/' + encodeURIComponent(node) + '?hours=' + hours
+        + '&sort=' + sort + '&limit=100000',
+      { signal: controller.signal, timeoutMs: RANGE_REQUEST_TIMEOUT_MS, timeoutToast: false });
     if (!payload || !Array.isArray(payload.items)) throw apiError('返回数据格式异常', 'INVALID_JSON');
     if (!controller.signal.aborted) rememberRangeResponse(gpuUsageResponseCache, cacheKey, payload);
     if (!controller.signal.aborted && isCurrent()) renderGpuUsage(payload.items || [], payload.total, payload.truncated, key);

@@ -12,6 +12,7 @@ def fresh_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, '_initialized', False)
     monkeypatch.setattr(storage, '_DB_PATH', '')
     monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 1.0)
+    monkeypatch.setattr(storage, '_proc_candidates', {}, raising=False)
     assert storage.init_storage({'storage_path': str(tmp_path / 'monitor.db'),
                                  'storage_interval': 1}, str(tmp_path))
 
@@ -24,27 +25,24 @@ def _insert_gpu_rows(rows):
     )
 
 
-def test_gpu_history_keeps_null_and_empty_commands_as_separate_groups(fresh_storage):
+def test_gpu_history_merges_pid_rows_even_when_command_changes(fresh_storage):
+    """同一 PID 即使被采集成 unknown/端口变化，也只出一行且取最新有效命令。"""
     now = int(time.time() * 1000)
     _insert_gpu_rows([
-        ('n1', now - 2000, 0, 11, 'alice', 9000, 'graphics', 80, 12, '/null', None),
-        ('n1', now - 1000, 0, 11, 'bob', 500, 'compute', 1, 1, '/empty', ''),
-        ('n1', now, 0, 11, 'unknown', None, 'compute', None, None, '', None),
+        ('n1', now - 2000, 0, 11, 'alice', 9000, 'graphics', 80, 12, '/job',
+         'ollama runner --port 1111'),
+        ('n1', now - 1000, 0, 11, 'unknown', 500, 'compute', 1, 1, '', 'unknown'),
+        ('n1', now, 0, 11, 'unknown', None, 'compute', None, None, '', 'ollama runner --port 2222'),
     ])
 
     page = storage.get_gpu_usage_page('n1', hours=1, limit=10)
 
-    assert page['total'] == 2
+    assert page['total'] == 1
     assert page['truncated'] is False
-    assert [
-        (item['samples'], item['last_seen'], item['user'], item['cwd'],
-         item['type'], item['last_gpu_mem'], item['peak_gpu_mem'])
-        for item in page['items']
-    ] == [
-        (2, now, 'alice', '/null', 'graphics', 0, 9000),
-        (1, now - 1000, 'bob', '/empty', 'compute', 500, 500),
-    ]
-    assert [item['command'] for item in page['items']] == ['', '']
+    item = page['items'][0]
+    assert (item['samples'], item['last_seen'], item['user'], item['cwd']) == (3, now, 'alice', '/job')
+    assert (item['type'], item['last_gpu_mem'], item['peak_gpu_mem']) == ('graphics', 0, 9000)
+    assert item['command'] == 'ollama runner --port 2222'
 
 
 def test_gpu_history_aggregation_avoids_window_functions(fresh_storage, monkeypatch):
@@ -139,3 +137,26 @@ def test_gpu_history_selects_valid_metadata_independently(fresh_storage):
     assert (item['user'], item['cwd'], item['type']) == ('bob', '/new', 'video')
     assert (item['samples'], item['duration_ms'], item['last_gpu_mem']) == (5, 4000, 0)
     assert (item['peak_gpu_mem'], item['peak_cpu'], item['peak_mem']) == (9000, 80, 12)
+
+
+def test_gpu_history_sort_by_duration_descending(fresh_storage):
+    """sort=duration 时按持续时长倒序，与默认按结束时间倒序不同。"""
+    now = int(time.time() * 1000)
+    _insert_gpu_rows([
+        # PID 11：最新结束，但只持续 2 秒
+        ('n1', now - 2000, 0, 11, 'alice', 1000, 'compute', 10, 5, '/a', 'short'),
+        ('n1', now, 0, 11, 'alice', 1000, 'compute', 10, 5, '/a', 'short'),
+        # PID 22：结束较早，但持续 10 秒
+        ('n1', now - 10000, 0, 22, 'bob', 2000, 'compute', 20, 5, '/b', 'long'),
+        ('n1', now, 0, 22, 'bob', 2000, 'compute', 20, 5, '/b', 'long'),
+    ])
+
+    by_time = storage.get_gpu_usage_page('n1', sort='time')['items']
+    by_duration = storage.get_gpu_usage_page('n1', sort='duration')['items']
+
+    assert {x['pid'] for x in by_time} == {11, 22}
+    assert {x['pid'] for x in by_duration} == {11, 22}
+    assert [x['pid'] for x in by_duration] == [22, 11]
+    assert by_duration[0]['duration_ms'] > by_duration[1]['duration_ms']
+    # 非法 sort 回退为时间倒序
+    assert {x['pid'] for x in storage.get_gpu_usage_page('n1', sort='bogus')['items']} == {11, 22}

@@ -179,8 +179,8 @@ def test_gpu_usage_cache_keys_queries_and_expires_after_about_15_seconds(monkeyp
     monkeypatch.setattr(monitor_app.time, 'monotonic', lambda: 100.0, raising=False)
     calls = []
 
-    def get_page(server_id, hours=24, limit=60000, raise_on_error=False):
-        calls.append((server_id, hours, limit))
+    def get_page(server_id, hours=24, limit=60000, sort='time', raise_on_error=False):
+        calls.append((server_id, hours, limit, sort))
         return {'items': [{'command': str(len(calls))}], 'total': 1, 'truncated': False}
 
     monkeypatch.setattr(monitor_app.storage, 'get_gpu_usage_page', get_page)
@@ -188,16 +188,18 @@ def test_gpu_usage_cache_keys_queries_and_expires_after_about_15_seconds(monkeyp
         first = client.get('/api/gpu-usage/n1?hours=1&limit=10').get_json()
         client.get('/api/gpu-usage/n1?hours=2&limit=10')
         client.get('/api/gpu-usage/n1?hours=1&limit=11')
+        client.get('/api/gpu-usage/n1?hours=1&limit=10&sort=duration')
         again = client.get('/api/gpu-usage/n1?hours=1&limit=10').get_json()
 
-    assert calls == [('n1', 1.0, 10), ('n1', 2.0, 10), ('n1', 1.0, 11)]
+    assert calls == [('n1', 1.0, 10, 'time'), ('n1', 2.0, 10, 'time'),
+                     ('n1', 1.0, 11, 'time'), ('n1', 1.0, 10, 'duration')]
     assert again == first
 
     monkeypatch.setattr(monitor_app.time, 'monotonic', lambda: 116.0)
     with monitor_app.app.test_client() as client:
         client.get('/api/gpu-usage/n1?hours=1&limit=10')
-    assert calls[-1] == ('n1', 1.0, 10)
-    assert len(calls) == 4
+    assert calls[-1] == ('n1', 1.0, 10, 'time')
+    assert len(calls) == 5
 
 
 def test_gpu_usage_cache_does_not_cache_errors(monkeypatch):
@@ -205,7 +207,7 @@ def test_gpu_usage_cache_does_not_cache_errors(monkeypatch):
     monkeypatch.setattr(monitor_app, '_gpu_usage_cache', {}, raising=False)
     calls = []
 
-    def fail_once(server_id, hours=24, limit=60000, raise_on_error=False):
+    def fail_once(server_id, hours=24, limit=60000, sort='time', raise_on_error=False):
         calls.append(server_id)
         if len(calls) == 1:
             raise RuntimeError('temporary storage error')
@@ -227,7 +229,7 @@ def test_gpu_query_requests_error_propagation_to_avoid_caching_a_failed_empty_pa
     _install_server(monkeypatch)
     calls = []
 
-    def fail_once(server_id, hours=24, limit=60000, raise_on_error=False):
+    def fail_once(server_id, hours=24, limit=60000, sort='time', raise_on_error=False):
         calls.append(server_id)
         if len(calls) == 1:
             if raise_on_error:
@@ -269,9 +271,9 @@ def test_simultaneous_gpu_usage_requests_share_one_cache_fill(monkeypatch):
     lock = threading.Lock()
     calls = []
 
-    def get_page(server_id, hours=24, limit=60000, raise_on_error=False):
+    def get_page(server_id, hours=24, limit=60000, sort='time', raise_on_error=False):
         with lock:
-            calls.append((server_id, hours, limit))
+            calls.append((server_id, hours, limit, sort))
         time.sleep(0.08)
         return {'items': [{'command': 'python job.py'}], 'total': 1, 'truncated': False}
 
@@ -284,7 +286,7 @@ def test_simultaneous_gpu_usage_requests_share_one_cache_fill(monkeypatch):
     with ThreadPoolExecutor(max_workers=8) as pool:
         results = list(pool.map(request_page, range(8)))
 
-    assert calls == [('n1', 3.0, 25)]
+    assert calls == [('n1', 3.0, 25, 'time')]
     assert all(result['items'] == results[0]['items'] for result in results)
 
 
