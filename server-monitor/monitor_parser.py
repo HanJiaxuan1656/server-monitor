@@ -22,13 +22,15 @@ NA_STRINGS = {'', 'none', 'n/a', '[n/a]', '[not supported]', 'not supported', 'e
 
 GPU_FREE_UTIL_THRESHOLD = 10
 GPU_FREE_MEM_RATIO = 0.05
+GPU_NEGLIGIBLE_PROC_MIB = 256
 
 
-def set_gpu_free_thresholds(util_threshold=10, mem_ratio=0.05):
+def set_gpu_free_thresholds(util_threshold=10, mem_ratio=0.05, negligible_proc_mib=256):
     """由主程序在启动时注入可配置的 GPU 空闲判定阈值。"""
-    global GPU_FREE_UTIL_THRESHOLD, GPU_FREE_MEM_RATIO
+    global GPU_FREE_UTIL_THRESHOLD, GPU_FREE_MEM_RATIO, GPU_NEGLIGIBLE_PROC_MIB
     GPU_FREE_UTIL_THRESHOLD = util_threshold
     GPU_FREE_MEM_RATIO = mem_ratio
+    GPU_NEGLIGIBLE_PROC_MIB = negligible_proc_mib
 
 
 # ============ 通用解析辅助函数 ============
@@ -583,13 +585,29 @@ def is_gpu_free(gpu):
     return gpu_allocation_state(gpu) == 'free'
 
 
+def _has_blocking_gpu_process(gpu):
+    """Small graphics processes (desktop sessions) do not block allocation."""
+    for proc in gpu.get('processes') or []:
+        proc_type = str(proc.get('type') or 'compute').lower()
+        kinds = set(proc_type.split('+'))
+        if kinds and kinds <= {'graphics', 'mps'}:
+            try:
+                proc_mem = float(proc.get('gpu_memory', 0))
+            except (TypeError, ValueError):
+                return True
+            if math.isfinite(proc_mem) and 0 <= proc_mem < GPU_NEGLIGIBLE_PROC_MIB:
+                continue
+        return True
+    return False
+
+
 def gpu_allocation_state(gpu):
     """Unknown readings cannot establish that a GPU is safe to allocate."""
     util = metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100)
     used, total = gpu_memory_values(gpu)
     if util is None or total is None:
         return 'unknown'
-    if (gpu.get('processes') or util > GPU_FREE_UTIL_THRESHOLD
+    if (_has_blocking_gpu_process(gpu) or util > GPU_FREE_UTIL_THRESHOLD
             or used / total >= GPU_FREE_MEM_RATIO):
         return 'busy'
     if gpu.get('processes_valid', True) is not True:

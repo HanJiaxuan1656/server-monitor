@@ -15,6 +15,7 @@ DEFAULT_CONFIG = {
     'poll_interval': 1, 'offline_retry_interval': 30, 'history_size': 60,
     'storage_path': '', 'history_retention_days': 15, 'storage_interval': 10,
     'gpu_free_util_threshold': 10, 'gpu_free_mem_ratio': 0.05,
+    'gpu_negligible_proc_mib': 256,
     'gpu_temp_threshold': 80, 'disk_warn_percent': 90,
     'cpu_warn_percent': 90, 'memory_warn_percent': 90,
     'gpu_util_warn_percent': 95, 'gpu_memory_warn_percent': 90,

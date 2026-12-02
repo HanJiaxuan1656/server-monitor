@@ -1369,6 +1369,7 @@ if __name__ == '__main__':
     set_gpu_free_thresholds(
         CONFIG.get('gpu_free_util_threshold', 10),
         CONFIG.get('gpu_free_mem_ratio', 0.05),
+        CONFIG.get('gpu_negligible_proc_mib', 256),
     )
     _start_persistence()
     atexit.register(shutdown_resources)

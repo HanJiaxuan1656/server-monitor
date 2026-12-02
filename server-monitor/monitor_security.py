@@ -138,6 +138,7 @@ def validate_config(cfg, auth_enabled, log=None):
         ('history_retention_days', 15, 1, 3650),
         ('storage_interval', 10, 1, 3600),
         ('gpu_free_util_threshold', 10, 0, 100),
+        ('gpu_negligible_proc_mib', 256, 0, 65536),
         ('gpu_temp_threshold', 80, 1, 120),
         ('disk_warn_percent', 90, 1, 100),
         ('offline_recovery_minutes', 10, 1, 1440),

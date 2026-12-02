@@ -30,15 +30,43 @@ def _gpu_xml(processes):
             '<processes>%s</processes></gpu></nvidia_smi_log>') % processes
 
 
-def test_graphics_xml_identifies_occupied_gpu_and_owner():
+def test_small_graphics_xml_stays_allocatable_and_keeps_owner():
     xml = _gpu_xml('<process_info><pid>1002</pid><type>G</type>'
                    '<process_name>Xorg</process_name><used_memory>50 MiB</used_memory>'
                    '</process_info>')
     gpu = parser.parse_server_data(_gpu_output(xml), 'n1')[0]['gpus'][0]
-    assert gpu['allocation_state'] == 'busy'
+    assert gpu['allocation_state'] == 'free'
     assert gpu['processes'][0]['type'] == 'graphics'
     assert gpu['processes'][0]['user'] == 'alice'
     assert gpu['processes'][0]['gpu_memory'] == 50
+
+
+def test_large_graphics_process_keeps_gpu_busy():
+    xml = _gpu_xml('<process_info><pid>1002</pid><type>G</type>'
+                   '<process_name>Xorg</process_name><used_memory>512 MiB</used_memory>'
+                   '</process_info>')
+    gpu = parser.parse_server_data(_gpu_output(xml), 'n1')[0]['gpus'][0]
+    assert gpu['allocation_state'] == 'busy'
+
+
+def test_small_compute_process_keeps_gpu_busy():
+    xml = _gpu_xml('<process_info><pid>1002</pid><type>C</type>'
+                   '<process_name>python</process_name><used_memory>50 MiB</used_memory>'
+                   '</process_info>')
+    gpu = parser.parse_server_data(_gpu_output(xml), 'n1')[0]['gpus'][0]
+    assert gpu['allocation_state'] == 'busy'
+
+
+def test_negligible_process_threshold_is_configurable():
+    xml = _gpu_xml('<process_info><pid>1002</pid><type>G</type>'
+                   '<process_name>Xorg</process_name><used_memory>50 MiB</used_memory>'
+                   '</process_info>')
+    gpu = parser.parse_server_data(_gpu_output(xml), 'n1')[0]['gpus'][0]
+    parser.set_gpu_free_thresholds(10, 0.05, 0)
+    try:
+        assert parser.gpu_allocation_state(gpu) == 'busy'
+    finally:
+        parser.set_gpu_free_thresholds(10, 0.05)
 
 
 def test_valid_empty_xml_confirms_gpu_is_free():
@@ -68,7 +96,7 @@ def test_legacy_process_csv_still_supported():
     gpu = parser.parse_server_data(
         _gpu_output('1002, 00000000:01:00.0, 50, graphics', 'gpu_procs'), 'n1')[0]['gpus'][0]
     assert gpu['processes'][0]['user'] == 'alice'
-    assert gpu['allocation_state'] == 'busy'
+    assert gpu['allocation_state'] == 'free'
 
 
 def test_process_collection_command_uses_supported_xml_and_extracts_pids():
