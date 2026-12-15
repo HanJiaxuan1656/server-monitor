@@ -408,7 +408,7 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
 
     loadavg_line = _first(sec.get('loadavg', []), '').strip()
     la = loadavg_line.split()[:3]
-    load_avg = [safe_float(x) for x in la] if len(la) >= 3 else [0.0, 0.0, 0.0]
+    load_avg = [_finite_optional_float(x) for x in la] if len(la) >= 3 else [0.0, 0.0, 0.0]
 
     data['cpu'] = {
         'model': static_info.get('cpu_model', ''),
@@ -498,8 +498,8 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 'name': p[2],
                 'temperature': parse_optional_int(p[3]),
                 'fan_speed': parse_optional_int(p[4]),
-                'power_draw': parse_optional_float(p[5]),
-                'power_limit': parse_optional_float(p[6]),
+                'power_draw': _finite_optional_float(p[5]),
+                'power_limit': _finite_optional_float(p[6]),
                 'memory_used': memory_used if memory_used is not None else 0,
                 'memory_total': memory_total if memory_total is not None else 0,
                 'utilization': max(0, min(100, utilization)) if utilization is not None else 0,
@@ -518,8 +518,8 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
             continue
         proc_details[parts[0].strip()] = {
             'user': parts[1].strip() or 'unknown',
-            'cpu_percent': safe_float(parts[2]),
-            'mem_percent': safe_float(parts[3]),
+            'cpu_percent': _finite_optional_float(parts[2]),
+            'mem_percent': _finite_optional_float(parts[3]),
             'started_at': parts[4].strip() if has_start else '',
             'cwd': parts[-2].strip(),
             'command': parts[-1].strip(),

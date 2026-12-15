@@ -313,6 +313,59 @@ def test_failed_recovery_preserves_latch_and_retries_next_safe_tick(fresh_storag
     assert storage._execute('SELECT resolved FROM events', fetch=True) == [{'resolved': 1}]
 
 
+@pytest.mark.parametrize('kind', ['offline', 'gpu_temp_0'])
+def test_unresolved_warning_survives_cleanup_and_restart_until_recovery(fresh_storage, kind):
+    assert storage.add_event('n1', 'warning', kind, 'still active', latch=True)
+    assert storage.ack_events() == 1
+    old = int((time.time() - 16 * 86400) * 1000)
+    storage._execute('UPDATE events SET ts_ms = ?', (old,))
+    storage.cleanup()
+    rows, unread = storage.get_events()
+    assert len(rows) == 1 and unread == 0 and rows[0]['ts_ms'] == old
+    storage._latched.clear()  # simulate a new process opening the existing file
+    assert storage.init_storage({'storage_path': str(fresh_storage), 'history_retention_days': 15},
+                                str(fresh_storage.parent))
+    assert not storage.add_event('n1', 'warning', kind, 'same fault', latch=True)
+    assert storage.resolve_event('n1', kind) == 1
+    storage.cleanup()
+    assert storage.get_events() == ([], 0)
+    assert storage.add_event('n1', 'warning', kind, 'new fault', latch=True)
+
+
+def test_online_event_insert_failure_retries_entire_recovery(fresh_storage, monkeypatch, alert_clock):
+    for name in ('server_cache', 'static_cache', 'prev_samples', 'history_cache', 'server_locks'):
+        monkeypatch.setattr(monitor_app, name, {})
+    monkeypatch.setattr(monitor_app, 'SERVERS', {'n1': {'name': 'Node 1', 'host': 'example.invalid'}})
+    monkeypatch.setitem(monitor_app.CONFIG, 'offline_recovery_minutes', 1)
+    monkeypatch.setattr(monitor_app, 'build_collect_cmd', lambda **kw: ('sample', 'test'))
+
+    class FakeClient:
+        def exec_command(self, command, timeout):
+            output = b'##S:test:meminfo##\nMemTotal: 1000 kB\nMemAvailable: 500 kB\n##S:test:end##\n'
+            return None, io.BytesIO(output), None
+
+    monkeypatch.setattr(monitor_app, 'get_ssh_client', lambda sid: FakeClient())
+    assert storage.add_event('n1', 'warning', 'offline', 'offline', latch=True)
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    storage._execute("CREATE TRIGGER fail_online BEFORE INSERT ON events WHEN NEW.kind = 'online' "
+                     "BEGIN SELECT RAISE(ABORT, 'temporarily unavailable'); END")
+    alert_clock[0] += 60
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    assert storage._execute('SELECT resolved FROM events', fetch=True) == [{'resolved': 0}]
+    assert not storage.add_event('n1', 'warning', 'offline', 'duplicate', latch=True)
+    storage._execute('DROP TRIGGER fail_online')
+    alert_clock[0] += 1
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    rows, unread = storage.get_events()
+    assert unread == 2 and sorted(row['kind'] for row in rows) == ['offline', 'online']
+    assert next(row for row in rows if row['kind'] == 'online')['message'] == 'Node 1 已恢复在线'
+    assert storage._execute("SELECT resolved FROM events WHERE kind = 'offline'", fetch=True) == [{'resolved': 1}]
+    for _ in range(3):
+        alert_clock[0] += 61
+        assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    assert len(storage.get_events()[0]) == 2
+
+
 def test_events_retention_uses_configured_15_days(fresh_storage, monkeypatch):
     """告警事件按 15 天保留期清理：14 天前保留，16 天前删除。"""
     now = int(time.time() * 1000)
@@ -454,7 +507,7 @@ def _gpu_sample(command='python train.py --x 1', gpu_mem=8000, ts=None):
 def test_gpu_process_history_recorded_and_aggregated(fresh_storage, monkeypatch):
     monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
     # 短进程需存活到第七帧（一分钟阈值）才落库；前六帧不应出现在数据库或聚合结果中。
-    base = int(time.time() * 1000)
+    base = int(time.time() * 1000) - 60_000
     for i in range(6):
         assert storage.record_sample(
             '182', _gpu_sample(ts=base + i * 10000, gpu_mem=8000 + i * 1000),
@@ -477,7 +530,7 @@ def test_gpu_process_history_recorded_and_aggregated(fresh_storage, monkeypatch)
 
 def test_short_lived_gpu_process_is_never_persisted(fresh_storage):
     """不足一分钟阈值的进程被丢弃；其后续 PID 复用也算新进程。"""
-    base = int(time.time() * 1000)
+    base = int(time.time() * 1000) - 60_000
     for i in range(6):
         assert storage.record_sample(
             '182', _gpu_sample(ts=base + i * 5000), now_mono=100.0 + i) is True
@@ -497,7 +550,7 @@ def test_short_lived_gpu_process_is_never_persisted(fresh_storage):
 
 def test_gpu_usage_api_returns_grouped_items(client, fresh_storage, monkeypatch):
     monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
-    base = int(time.time() * 1000)
+    base = int(time.time() * 1000) - 130_000
     frame = 0
     for command, pid in (('python a.py', 1234), ('python b.py', 5678)):
         for _ in range(7):
@@ -520,6 +573,34 @@ def _insert_gpu_rows(rows):
         'type, cpu_percent, mem_percent, cwd, cmd) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         rows,
     )
+
+
+def test_gpu_api_drops_future_cache_after_clock_rollback(client, monkeypatch):
+    clock = [2_000_000_000.0]
+    monkeypatch.setattr(storage.time, 'time', lambda: clock[0])
+    end = int(clock[0] * 1000)
+    _insert_gpu_rows([
+        ('182', end - 1_800_000, 0, 11, 'alice', 512, 'compute', 3, 1, '', 'earlier'),
+        ('182', end, 0, 11, 'alice', 8000, 'compute', 50, 7, '', 'later'),
+    ])
+    url = '/api/gpu-usage/182?hours=1'
+    assert client.get(url).get_json()['items'][0]['peak_gpu_mem'] == 8000
+    assert 'cache;desc="hit"' in client.get(url).headers['Server-Timing']
+    clock[0] -= 900
+    after = client.get(url)
+    assert 'cache;desc="miss"' in after.headers['Server-Timing']
+    item, = after.get_json()['items']
+    assert (item['samples'], item['command'], item['peak_gpu_mem']) == (1, 'earlier', 512)
+    assert 'cache;desc="hit"' in client.get(url).headers['Server-Timing']
+
+
+def test_history_readers_exclude_future_samples_before_limit(monkeypatch):
+    end = 2_000_000_000_000
+    monkeypatch.setattr(storage.time, 'time', lambda: end / 1000)
+    storage._execute('INSERT INTO samples (server_id,ts_ms,cpu) VALUES (?,?,?)',
+                     [('n1', end, 10), ('n1', end + 1, 95)])
+    assert [point['cpu'] for point in storage.get_history('n1', limit=1)] == [10]
+    assert [point['cpu'] for point in storage.get_history_page('n1', limit=1)['points']] == [10]
 
 
 def test_gpu_history_limit_applies_after_complete_window_aggregation(fresh_storage):
@@ -597,7 +678,7 @@ def test_gpu_history_retains_latest_valid_metadata_per_field(fresh_storage):
 
 def test_gpu_usage_api_exposes_group_total_and_truncation(client, fresh_storage, monkeypatch):
     monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
-    base = int(time.time() * 1000)
+    base = int(time.time() * 1000) - 130_000
     frame = 0
     for command, pid in (('python a.py', 1234), ('python b.py', 5678)):
         for _ in range(7):

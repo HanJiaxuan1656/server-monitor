@@ -45,6 +45,27 @@ def test_gpu_history_merges_pid_rows_even_when_command_changes(fresh_storage):
     assert item['command'] == 'ollama runner --port 2222'
 
 
+@pytest.mark.parametrize('sort', ['time', 'duration'])
+def test_gpu_window_filters_before_grouping_and_includes_both_endpoints(fresh_storage, monkeypatch, sort):
+    end = 2_000_000_000_000
+    start = end - 3_600_000
+    monkeypatch.setattr(storage.time, 'time', lambda: end / 1000)
+    _insert_gpu_rows([
+        ('n1', start - 1, 0, 11, 'old', 9000, 'graphics', 90, 90, '/old', 'old'),
+        ('n1', start, 0, 11, 'alice', 512, 'compute', 5, 2, '/job', 'start'),
+        ('n1', end, 0, 11, 'alice', 0, 'compute', 3, 1, '/job', 'end'),
+        ('n1', end + 1, 0, 11, 'future', 8000, 'graphics', 88, 80, '/future', 'future'),
+        ('n1', end + 1_800_000, 0, 22, 'future', 6000, 'compute', 50, 50, '', 'future-only'),
+    ])
+    page = storage.get_gpu_usage_page('n1', hours=1, limit=1, sort=sort, raise_on_error=True)
+    assert page['total'] == 1 and not page['truncated']
+    item, = page['items']
+    assert (item['pid'], item['first_seen'], item['last_seen']) == (11, start, end)
+    assert (item['samples'], item['duration_ms'], item['command']) == (2, 3_600_000, 'end')
+    assert (item['peak_gpu_mem'], item['last_gpu_mem'], item['peak_cpu']) == (512, 0, 5)
+    assert (item['user'], item['type'], item['cwd']) == ('alice', 'compute', '/job')
+
+
 def test_gpu_history_aggregation_avoids_window_functions(fresh_storage, monkeypatch):
     now = int(time.time() * 1000)
     _insert_gpu_rows([

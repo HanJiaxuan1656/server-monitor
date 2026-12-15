@@ -3,7 +3,7 @@ const OFFLINE_RETRY_SEC = Number((document.querySelector('meta[name="offline-ret
 const GPU_TEMP_THRESHOLD = Number((document.querySelector('meta[name="gpu-temp-threshold"]') || {}).content) || 80;
 let eventsOpen = false;
 let eventsPromise = null;
-let lastEventsSnapshot = false;
+let lastEventsSnapshot = null;
 
 // Keep missing/invalid readings distinct from a measured zero.
 function metricValue(value, valid = true) {
@@ -125,14 +125,17 @@ function renderEvents(payload) {
   const list = document.getElementById('alertList');
   const countEl = document.getElementById('alertCount');
   const btn = document.getElementById('alertBtn');
-  const events = (payload && payload.events) || [];
-  const unread = payload && Number.isSafeInteger(payload.unread) && payload.unread >= 0
+  const all = payload.events;
+  const unreadList = all.filter(e => !Number(e.acknowledged));
+  const events = unreadList.length ? unreadList : all.slice(0, 5);
+  const unread = Number.isSafeInteger(payload.unread) && payload.unread >= 0
     ? payload.unread : 0;
   const availability = document.getElementById('alertAvailability');
   const ack = document.getElementById('alertAckBtn');
   if (availability) availability.textContent = '';
   if (ack) ack.disabled = false;
-  lastEventsSnapshot = true;
+  // Preserve the full response, not just the panel's filtered unread list.
+  lastEventsSnapshot = payload;
   if (countEl) {
     countEl.textContent = String(unread);
     countEl.classList.toggle('zero', unread === 0);
@@ -172,14 +175,7 @@ async function refreshEvents(options = {}) {
         || payload.events.some(event => !event || typeof event !== 'object')) {
       throw apiError('告警数据格式异常', 'INVALID_JSON');
     }
-    const all = payload.events;
-    // 右上角面板：有未读就全部展示未读；全读后只展示最近 5 条
-    const unreadList = all.filter(e => !Number(e.acknowledged));
-    renderEvents({
-      events: unreadList.length ? unreadList : all.slice(0, 5),
-      unread: payload.unread,
-    });
-    // 集群总览：警告区域显示全部事件（含已读）
+    renderEvents(payload);
     renderOverviewEvents(payload);
     return true;
   } catch (error) {
@@ -602,6 +598,21 @@ function clientDataIsStale(data, now = Date.now()) {
     + Math.max(0, now - data._clientReceivedAt) / 1000 > threshold;
 }
 
+// Cached details may predate a confirmed outage or a change in GPU ownership.
+// Invalidate the old view without changing either sample's freshness clock.
+function cachedDetailForView(id) {
+  const detail = cache[id];
+  const summary = servers[id];
+  if (!summary) return detail;
+  if (summary.status === 'offline') return { ...summary, server_id: id };
+  if (!detail || detail.status !== 'online' || detail.stale) return detail;
+  const allowed = new Set(freeGpuIds(summary.gpus_brief));
+  if (summary.stale || summary.status !== 'online' || freeGpuIds(detail.gpus).some(idx => !allowed.has(idx))) {
+    return { ...detail, stale: true };
+  }
+  return detail;
+}
+
 function refreshClientFreshness() {
   if (document.hidden) return;
   const now = Date.now();
@@ -619,7 +630,7 @@ function refreshClientFreshness() {
   if (!changed) return;
   renderTabs();
   if (current === OVERVIEW_ID) renderFleetOverview();
-  else if (cache[current]) renderDashboard(cache[current], { loadResources: false });
+  else if (cache[current]) renderDashboard(cachedDetailForView(current), { loadResources: false });
 }
 
 // A restarted collector issues task numbers from 1 again. Ignore delayed
@@ -653,6 +664,11 @@ async function refreshServerSummary(options = {}) {
   Object.values(payload).forEach(server => { if (server) server._clientReceivedAt = receivedAt; });
   servers = payload;
   summaryAppliedVersion = version;
+  // Revoke conflicting allocations now, even if the next detail read fails.
+  if (current !== OVERVIEW_ID && cache[current]?.status === 'online') {
+    const view = cachedDetailForView(current);
+    if (view !== cache[current]) renderDashboard(view, { loadResources: false });
+  }
   return true;
 }
 
@@ -797,7 +813,11 @@ async function performNodeRefresh(targetId) {
   } finally {
     probing.delete(targetId);
     const button = document.getElementById('probeBtn-' + targetId);
-    if (button) { button.disabled = false; button.textContent = cache[targetId] && cache[targetId].status === 'offline' ? '↻ 重新探测连接' : '↻ 立即探测'; }
+    if (button) {
+      button.disabled = false;
+      // A successful probe can update the visible detail before the next summary.
+      button.textContent = lastViewSig.startsWith('offline|') ? '↻ 重新探测连接' : '↻ 立即探测';
+    }
   }
 }
 
@@ -854,8 +874,8 @@ function switchServer(id) {
     if (reqEpoch !== switchEpoch || current !== id) return;
     if (id === OVERVIEW_ID) {
       renderFleetOverview();
-    } else if (cache[id]) {
-      renderDashboard(cache[id]);
+    } else if (cache[id] || servers[id]?.status === 'offline') {
+      renderDashboard(cachedDetailForView(id));
     } else {
       dash.innerHTML = loadingHTML();
     }
@@ -1248,6 +1268,7 @@ function renderFleetOverview() {
         <div class="card fleet-events"><div id="fl-events-wrap"><div class="state-desc">正在加载最近事件...</div></div></div>
       </div>
     `;
+    if (lastEventsSnapshot) renderOverviewEvents(lastEventsSnapshot);
     refreshEvents();
   } else {
     setText('fl-gpu-free', gpuFreeText);
@@ -1642,7 +1663,7 @@ function patchDashboard(d, disks) {
       if (tbody) tbody.innerHTML = gpuProcRowsHTML(g.processes, idx, g.stale, g.processes_valid);
     } else {
       g.processes.forEach((p, rowIdx) => {
-        setText(`gpu-proc-cpu-${idx}-${p.pid}-${rowIdx}`, `CPU ${Number(p.cpu_percent || 0).toFixed(0)}%`);
+        setText(`gpu-proc-cpu-${idx}-${p.pid}-${rowIdx}`, processCpuText(p.cpu_percent));
       });
     }
   });
@@ -1981,6 +2002,11 @@ function procTypeBadgeHTML(type) {
   return `<span class="proc-type-pill gfx">${text}</span>`;
 }
 
+function processCpuText(value) {
+  const cpu = metricValue(value);
+  return cpu === null ? 'CPU 未知' : `CPU ${cpu.toFixed(0)}%`;
+}
+
 function gpuProcessCount(gpu) {
   return gpu.stale || gpu.processes_valid === false ? '未知' : gpu.processes.length;
 }
@@ -2004,7 +2030,7 @@ function gpuProcRowsHTML(procs, gpuIdx, stale = false, valid = true) {
     return `<tr>
       <td><span class="user-badge ${userColorClass(p.user)}">${esc(p.user)}</span></td>
       <td class="mono"><span class="copyable" title="点击复制 PID" data-copy="${p.pid}" data-copy-label="PID ${p.pid}">${p.pid}</span></td>
-      <td class="mono" style="font-weight:600;color:var(--text);white-space:nowrap">${metricValue(p.gpu_memory) === null ? '未知' : esc(p.gpu_memory) + ' MiB'}<div id="gpu-proc-cpu-${gpuIdx}-${p.pid}-${rowIdx}" style="font-size:.67rem;color:var(--text3);font-weight:500">CPU ${Number(p.cpu_percent || 0).toFixed(0)}%</div></td>
+      <td class="mono" style="font-weight:600;color:var(--text);white-space:nowrap">${metricValue(p.gpu_memory) === null ? '未知' : esc(p.gpu_memory) + ' MiB'}<div id="gpu-proc-cpu-${gpuIdx}-${p.pid}-${rowIdx}" style="font-size:.67rem;color:var(--text3);font-weight:500">${processCpuText(p.cpu_percent)}</div></td>
       <td><div class="cmd-wrap">${metaRow}<div class="cmd-cell mono${expCls}" data-cmd-key="${esc(cmdKey)}" title="${esc(p.command)}">${esc(shortCmd(p.command))}</div></div></td>
     </tr>`;
   }).join('');
@@ -2692,12 +2718,31 @@ function renderGpuUsage(items, total, truncated, rangeKey) {
     setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML([]));
     return;
   }
-  const users = new Set(lastGpuUsageItems.map(x => x.user));
-  const peak = lastGpuUsageItems.reduce((a, x) => Math.max(a, x.peak_gpu_mem || 0), 0);
+  const users = new Set();
+  let peak = null;
+  for (const item of lastGpuUsageItems) {
+    users.add(item.user);
+    const value = metricValue(item.peak_gpu_mem);
+    if (value !== null && (peak === null || value > peak)) peak = value;
+  }
   const scope = truncated || totalCount > lastGpuUsageItems.length ? '个已载入任务' : '个任务';
   setText('gpu-usage-summary',
-    `${lastGpuUsageItems.length} ${scope} · ${users.size} 位用户 · 峰值显存 ${fmtMiB(peak)}`);
+    `${lastGpuUsageItems.length} ${scope} · ${users.size} 位用户 · 峰值显存 ${peak === null ? '未知' : fmtMiB(peak)}`);
   setHTMLIfChanged('gpu-usage-table', gpuUsageTableHTML(lastGpuUsageItems, total, truncated));
+}
+
+function rangeCacheState(cache, cacheKey, lastRequestAt) {
+  const now = Date.now();
+  const cached = cache.get(cacheKey);
+  // After a clock rollback, neither the response nor its refresh timer is current.
+  const rolledBack = now < lastRequestAt || (cached !== undefined && now < cached.at);
+  if (rolledBack) cache.clear();
+  const ttl = 25000;
+  return {
+    now, rolledBack,
+    payload: !rolledBack && cached && now - cached.at < ttl ? cached.payload : null,
+    recentRequest: !rolledBack && now - lastRequestAt < ttl,
+  };
 }
 
 async function loadGpuUsage(force, options = {}) {
@@ -2713,19 +2758,19 @@ async function loadGpuUsage(force, options = {}) {
     if (box.dataset.rangeKey !== key) showRangeLoading('gpuUsage');
     return;
   }
-  const cached = gpuUsageResponseCache.get(cacheKey);
-  const cacheFresh = cached && Date.now() - cached.at < 25000;
-  if (cacheFresh) {
-    renderGpuUsage(cached.payload.items || [], cached.payload.total, cached.payload.truncated, key);
+  const state = rangeCacheState(gpuUsageResponseCache, cacheKey, lastGpuUsageAt);
+  if (state.payload) {
+    const { items, total, truncated } = state.payload;
+    renderGpuUsage(items, total, truncated, key);
     if (!force) return;
   }
-  if (!force && box.dataset.rangeKey === key && key === lastGpuUsageKey && Date.now() - lastGpuUsageAt < 25000) return;
-  if (box.dataset.rangeKey !== key) showRangeLoading('gpuUsage');
+  if (!force && box.dataset.rangeKey === key && key === lastGpuUsageKey && state.recentRequest) return;
+  if (state.rolledBack || box.dataset.rangeKey !== key) showRangeLoading('gpuUsage');
   const isCurrent = () => current === node && gpuUsageHours === hours
     && gpuUsageSort === sort && switchEpoch === epoch && gpuUsageRangeVersion === version;
   gpuUsageLoading = key;
   lastGpuUsageKey = key;
-  lastGpuUsageAt = Date.now();
+  lastGpuUsageAt = state.now;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (options.signal) {
@@ -2766,19 +2811,18 @@ async function loadHistory(force, options = {}) {
     if (chart.dataset.rangeKey !== key) showRangeLoading('history');
     return;
   }
-  const cached = historyResponseCache.get(cacheKey);
-  const cacheFresh = cached && Date.now() - cached.at < 25000;
-  if (cacheFresh) {
-    renderHistorySection(cached.payload.points || [], cached.payload.total, key, cached.payload);
+  const state = rangeCacheState(historyResponseCache, cacheKey, lastHistoryAt);
+  if (state.payload) {
+    renderHistorySection(state.payload.points, state.payload.total, key, state.payload);
     if (!force) return;
   }
-  if (!force && chart.dataset.rangeKey === key && key === lastHistoryKey && Date.now() - lastHistoryAt < 25000) return;
-  if (chart.dataset.rangeKey !== key) showRangeLoading('history');
+  if (!force && chart.dataset.rangeKey === key && key === lastHistoryKey && state.recentRequest) return;
+  if (state.rolledBack || chart.dataset.rangeKey !== key) showRangeLoading('history');
   const isCurrent = () => current === node && historyHours === hours
     && switchEpoch === epoch && historyRangeVersion === version;
   historyLoading = key;
   lastHistoryKey = key;
-  lastHistoryAt = Date.now();
+  lastHistoryAt = state.now;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (options.signal) {

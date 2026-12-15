@@ -21,7 +21,7 @@ class GpuRun:
 @dataclass(frozen=True)
 class RunState:
     active: dict = field(default_factory=dict)
-    # First and confirmation snapshots can fall between two database writes.
+    # Confirmed rows survive throttling, failed writes and the end of a task.
     ready: tuple = ()
 
 
@@ -30,8 +30,8 @@ def _changed(previous, current):
 
 
 def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist):
-    """Build a candidate state without modifying the last successful transaction."""
-    runs, inserts = {}, list(previous.ready)
+    """Keep newly confirmed visits until commit. Ordinary snapshots are best effort."""
+    runs, confirmations, snapshots = {}, [], []
     for gpu in gpus:
         index = int(gpu.get('index') or 0)
         for proc in gpu.get('processes') or []:
@@ -56,15 +56,17 @@ def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist):
                        float(proc.get('mem_percent') or 0), str(proc.get('cwd') or ''),
                        str(proc.get('command') or ''), run.run_id)
                 if run.pending is None:
-                    inserts.append(row)
+                    # Retrying the confirmation frame must insert its queued row only once.
+                    if row not in previous.ready:
+                        snapshots.append(row)
                 elif confirming:
-                    inserts.extend(run.pending)
-                    inserts.append(row)
+                    confirmations.extend(run.pending)
+                    confirmations.append(row)
                     run = replace(run, pending=None)
                 else:
                     run = replace(run, pending=run.pending + (row,))
             runs[key] = run
-    return RunState(runs, () if persist else tuple(inserts)), inserts
+    return RunState(runs, previous.ready + tuple(confirmations)), snapshots
 
 
 def migrate_legacy_runs(conn, gap_seconds):

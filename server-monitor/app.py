@@ -428,8 +428,6 @@ def collect_server_data(server_id):
             offline_cleared = _note_recovery(server_id, 'offline')
             if offline_cleared and not _collection_cancelled():
                 logger.info('节点 %s (%s) 已恢复在线', server_id, data.get('host', ''))
-                storage.add_event(server_id, 'info', 'online',
-                                  '%s 已恢复在线' % data.get('name', server_id))
             return data
         except Exception as exc:
             if _collection_cancelled():
@@ -512,7 +510,11 @@ def _note_recovery(server_id, kind):
             return 0
         if now - since < _alert_recovery_seconds(kind):
             return 0
-    resolved = storage.resolve_event(server_id, kind)
+    if kind == 'offline':
+        name = SERVERS.get(server_id, {}).get('name') or server_id
+        resolved = storage.resolve_event(server_id, kind, online_message=f'{name} 已恢复在线')
+    else:
+        resolved = storage.resolve_event(server_id, kind)
     if resolved is not None:
         with _recovery_lock:
             if _collection_cancelled():
@@ -1262,9 +1264,14 @@ def api_gpu_usage(server_id):
         with _gpu_usage_cache_lock:
             cached = _gpu_usage_cache.get(key)
             generation = _gpu_usage_cache_generation
-            if cached and now < cached[0]:
-                page = copy.deepcopy(cached[1])
-        if not cached or now >= cached[0]:
+            # TTL uses monotonic time, but the query window follows the system clock.
+            if cached:
+                expires_at, snapshot, saved_at = cached
+                if now >= expires_at or time.time() < saved_at:
+                    cached = None
+                else:
+                    page = copy.deepcopy(snapshot)
+        if cached is None:
             cache_status = 'miss'
             started = time.perf_counter()
             try:
@@ -1281,7 +1288,7 @@ def api_gpu_usage(server_id):
                         oldest_key = min(_gpu_usage_cache, key=lambda item: _gpu_usage_cache[item][0])
                         _gpu_usage_cache.pop(oldest_key, None)
                     _gpu_usage_cache[key] = (
-                        time.monotonic() + _GPU_USAGE_CACHE_TTL_SECONDS, snapshot)
+                        time.monotonic() + _GPU_USAGE_CACHE_TTL_SECONDS, snapshot, time.time())
     response = jsonify({
         'server_id': server_id,
         'hours': hours,

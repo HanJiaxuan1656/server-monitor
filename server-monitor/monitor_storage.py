@@ -33,7 +33,7 @@ _writes_idle = threading.Condition(_lock)
 _event_lock = threading.Lock()
 _initialized = False
 _migration_pending = False
-_sample_write_failed = False
+_failed_sample_nodes = set()
 _MIGRATION_BATCH_SIZE = 5000
 
 _INSERT_GPU_PROCS = (
@@ -115,10 +115,9 @@ def _execute(query, params=(), fetch=False):
 def init_storage(cfg, base_dir):
     """初始化数据库；失败时降级为不持久化，返回数据库路径或 None。"""
     global _DB_PATH, _RETENTION_DAYS, _SAMPLE_INTERVAL, _POLL_INTERVAL, _initialized
-    global _migration_pending, _sample_write_failed
+    global _migration_pending
     cfg = cfg or {}
     _initialized = False
-    _sample_write_failed = False
     try:
         db_path = os.path.abspath(os.path.expanduser(
             str(cfg.get('storage_path') or os.path.join(base_dir, 'monitor.db'))
@@ -128,6 +127,10 @@ def init_storage(cfg, base_dir):
         with _lock:
             _proc_candidates.clear()
             _last_written.clear()
+            _failed_sample_nodes.clear()
+        with _event_lock:
+            _latched.clear()
+            _event_seen.clear()
         _DB_PATH = db_path
         _POLL_INTERVAL = max(1.0, float(cfg.get('poll_interval', 1)))
         _RETENTION_DAYS = max(1, int(cfg.get('history_retention_days', 7)))
@@ -266,7 +269,18 @@ def cleanup():
         try:
             with conn:
                 conn.execute('DELETE FROM samples WHERE ts_ms < ?', (cutoff,))
-                conn.execute('DELETE FROM events WHERE ts_ms < ?', (cutoff,))
+                # The latest unresolved warning is also the durable latch. Keep it
+                # across restarts, even if older duplicates exist in a legacy DB.
+                conn.execute("""
+                    DELETE FROM events WHERE ts_ms < ? AND (
+                        level != 'warning' OR resolved != 0 OR EXISTS (
+                            SELECT 1 FROM events AS newer
+                            WHERE newer.server_id = events.server_id AND newer.kind = events.kind
+                              AND newer.level = 'warning' AND newer.resolved = 0
+                              AND (newer.ts_ms, newer.id) > (events.ts_ms, events.id)
+                        )
+                    )
+                """, (cutoff,))
                 conn.execute('DELETE FROM gpu_procs WHERE ts_ms < ?', (cutoff,))
         finally:
             conn.close()
@@ -321,7 +335,6 @@ def flush_gpu_runs():
 
 def record_sample(server_id, data, now_mono=None):
     """Observe every poll for PID boundaries, throttling only the database writes."""
-    global _sample_write_failed
     if not _initialized:
         return False
     now_mono = time.monotonic() if now_mono is None else now_mono
@@ -334,12 +347,17 @@ def record_sample(server_id, data, now_mono=None):
         _pending_writes.add(server_id)
     try:
         ts_ms = int(data.get('timestamp_ms') or time.time() * 1000)
-        updated, procs = observe_runs(previous, server_id, data.get('gpus', []),
-                                      now_mono, ts_ms, _gpu_gap_seconds(), persist)
+        observed, snapshots = observe_runs(previous, server_id, data.get('gpus', []),
+                                          now_mono, ts_ms, _gpu_gap_seconds(), persist)
+        # Publish confirmed visits before I/O. Rollback must not erase the only
+        # observation that proved a task lasted 60s, even if it has since exited.
+        with _lock:
+            if _proc_candidates.get(server_id) is previous:
+                _proc_candidates[server_id] = observed
+            elif observed.ready:
+                # A concurrent offline transition invalidated only the active visits.
+                _proc_candidates[server_id] = RunState(ready=observed.ready)
         if not persist:
-            with _lock:
-                if _proc_candidates.get(server_id) is previous:
-                    _proc_candidates[server_id] = updated
             return False
         readings = history_values(data)
         conn = _connect()
@@ -352,22 +370,20 @@ def record_sample(server_id, data, now_mono=None):
                      readings['tx_bps'], json.dumps(readings['gpus'], ensure_ascii=False, allow_nan=False),
                      readings['gpu_util_avg']),
                 )
-                if procs:
-                    conn.executemany(_INSERT_GPU_PROCS, procs)
+                if observed.ready:
+                    conn.executemany(_INSERT_GPU_PROCS, observed.ready)
+                if snapshots:
+                    conn.executemany(_INSERT_GPU_PROCS, snapshots)
         finally:
             conn.close()
         with _lock:
-            # An offline transition can invalidate this state while SQLite is busy.
-            if _proc_candidates.get(server_id) is previous:
-                _proc_candidates[server_id] = updated
-            else:
-                _discard_committed_batch(server_id, previous.ready)
+            _discard_committed_batch(server_id, observed.ready)
             _last_written[server_id] = now_mono
-            _sample_write_failed = False
+            _failed_sample_nodes.discard(server_id)
         return True
     except Exception as exc:
         with _lock:
-            _sample_write_failed = True
+            _failed_sample_nodes.add(server_id)
         logger.warning('写入节点 %s 采样失败: %s', server_id, exc)
         return False
     finally:
@@ -434,22 +450,28 @@ def add_event(server_id, level, kind, message, dedup_seconds=300,
         return None
 
 
-def resolve_event(server_id, kind):
-    """提交恢复状态后解除闩锁；失败返回 None，保留闩锁供下次重试。"""
+def resolve_event(server_id, kind, *, online_message=None):
+    """原子提交恢复状态和上线事件。失败返回 None，保留闩锁供下次重试。"""
     if not _initialized:
         return None
     try:
         with _event_lock:
             conn = _connect()
             try:
-                cur = conn.execute(
-                    'UPDATE events SET resolved = 1 '
-                    'WHERE server_id = ? AND kind = ? AND resolved = 0',
-                    (server_id, kind),
-                )
-                conn.commit()
+                with conn:
+                    resolved = conn.execute(
+                        'UPDATE events SET resolved = 1 '
+                        'WHERE server_id = ? AND kind = ? AND resolved = 0',
+                        (server_id, kind),
+                    ).rowcount
+                    if resolved and kind == 'offline' and online_message is not None:
+                        conn.execute(
+                            "INSERT INTO events (ts_ms, server_id, level, kind, message) "
+                            "VALUES (?, ?, 'info', 'online', ?)",
+                            (int(time.time() * 1000), server_id, online_message),
+                        )
                 _latched.discard((server_id, kind))
-                return cur.rowcount
+                return resolved
             finally:
                 conn.close()
     except Exception as exc:
@@ -457,16 +479,23 @@ def resolve_event(server_id, kind):
         return None
 
 
+def _history_window_ms(hours):
+    """Use a single clock reading for both inclusive history boundaries."""
+    end_ms = int(time.time() * 1000)
+    start_ms = int(end_ms - max(0.1, float(hours)) * 3600 * 1000)
+    return start_ms, end_ms
+
+
 def get_history(server_id, hours=24, limit=2000):
     """返回指定节点近 N 小时的采样，按时间升序。"""
     if not _initialized:
         return []
     try:
-        since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
+        start_ms, end_ms = _history_window_ms(hours)
         rows = _execute(
             'SELECT ts_ms, cpu, mem, rx_bps, tx_bps, gpu_json FROM samples '
-            'WHERE server_id = ? AND ts_ms >= ? ORDER BY ts_ms DESC LIMIT ?',
-            (server_id, since, int(limit)),
+            'WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ? ORDER BY ts_ms DESC LIMIT ?',
+            (server_id, start_ms, end_ms, int(limit)),
             fetch=True,
         )
         for row in rows:
@@ -561,8 +590,7 @@ def _history_segments(rows, gap_ms):
 def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False,
                      poll_interval=1):
     """Read narrow quality rows first; decode only the selected extrema's JSON."""
-    end_ms = int(time.time() * 1000)
-    start_ms = int(end_ms - max(0.1, float(hours)) * 3600 * 1000)
+    start_ms, end_ms = _history_window_ms(hours)
     interval_ms = int(max(_SAMPLE_INTERVAL, float(poll_interval), 1) * 1000)
     empty = {'points': [], 'total': 0, 'start_ms': start_ms, 'end_ms': end_ms,
              'sample_interval_ms': interval_ms}
@@ -643,7 +671,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
         order_by = {
             'duration': '(g.last_seen - g.first_seen) DESC, g.last_seen DESC, r.id DESC',
         }.get(sort, 'g.last_seen DESC, r.id DESC')
-        since = int((time.time() - max(0.1, float(hours)) * 3600) * 1000)
+        start_ms, end_ms = _history_window_ms(hours)
         # Fixed-width timestamp/id keys select latest rows during the aggregate.
         # The leading sign bit preserves signed timestamp order; the final 20
         # digits contain the AUTOINCREMENT id for direct primary-key lookups.
@@ -670,7 +698,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
                                 THEN printf('%d%019d%020d', ts_ms >= 0,
                                             ts_ms & 9223372036854775807, id) END) AS cmd_key
                 FROM gpu_procs
-                WHERE server_id = ? AND ts_ms >= ?
+                WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ?
                 GROUP BY gpu_index, pid, run_id
             ), totals AS (
                 SELECT COUNT(*) AS total FROM grouped
@@ -690,7 +718,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
             LEFT JOIN gpu_procs t ON t.id = CAST(SUBSTR(g.type_key, 21) AS INTEGER)
             ORDER BY ${order_by} LIMIT ?
             """.replace('${order_by}', order_by),
-            (server_id, since, max(1, int(limit))), fetch=True,
+            (server_id, start_ms, end_ms, max(1, int(limit))), fetch=True,
         )
         total = rows[0]['total'] if rows else 0
         for item in rows:
@@ -802,7 +830,9 @@ def stats():
     try:
         s = _execute('SELECT COUNT(*) AS n FROM samples', (), fetch=True)[0]['n']
         e = _execute('SELECT COUNT(*) AS n FROM events', (), fetch=True)[0]['n']
-        return {**status, 'available': not _sample_write_failed,
+        with _lock:
+            available = not _failed_sample_nodes
+        return {**status, 'available': available,
                 'path': _DB_PATH, 'samples': s, 'events': e,
                 'retention_days': _RETENTION_DAYS}
     except Exception:

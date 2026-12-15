@@ -104,6 +104,27 @@ def test_stale_resource_is_not_available_and_recovers(page, live_server):
     expect(page.locator('.cuda-copy-btn')).to_be_visible()
 
 
+def test_gpu_usage_peak_follows_selected_window_and_excludes_future_rows(page, live_server):
+    now = int(time.time() * 1000)
+    rows = [('node-a', now + offset * 60_000 + delta, 0, pid, 'alice', command, memory)
+            for offset, pid, command, memory in [
+                (-10, 10, 'unknown.py', None), (-120, 20, 'zero.py', 0),
+                (-600, 30, 'measured.py', 1024), (30, 40, 'future.py', 8192),
+            ] for delta in (0, 60_000)]
+    live_server.monitor.storage._execute(
+        'INSERT INTO gpu_procs(server_id,ts_ms,gpu_index,pid,user,cmd,gpu_mem) VALUES(?,?,?,?,?,?,?)', rows)
+    open_node(page, live_server)
+    open_history(page)
+    table = page.locator('#gpu-usage-table')
+    summary = page.locator('#gpu-usage-summary')
+    for hours, count, peak in [(1, 1, '未知'), (6, 2, '0 MiB'), (24, 3, '1.0 GB')]:
+        page.locator(f'[data-gpu-usage-hours="{hours}"]').click()
+        expect(table.locator('tbody tr')).to_have_count(count)
+        expect(table).not_to_contain_text('future.py')
+        expect(summary).to_contain_text('峰值显存 ' + peak)
+        expect(table.locator('tbody tr').first).to_contain_text('未知')
+
+
 def test_history_peak_real_coordinates_and_gap_hover(page, live_server):
     open_node(page, live_server)
     open_history(page)
@@ -263,6 +284,67 @@ def test_paused_detail_expires_without_network_and_probe_recovers(page, live_ser
     expect(page.locator('.cuda-copy-btn')).to_be_visible()
     expect(page.locator('#sample-freshness')).to_have_text('')
     expect(page.locator('#refreshStatusLabel')).to_have_text('已暂停')
+
+
+def test_offline_summary_hides_cached_free_gpu_during_probe(page, live_server):
+    open_node(page, live_server)
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    page.locator('#tabs [data-sid="node-b"]').click()
+    expect(page.locator('#probeBtn-node-b')).to_be_visible()
+    page.locator('#toggleRefreshBtn').click()
+    live_server.release.clear()
+    monitor = live_server.monitor
+    with monitor.cache_lock:
+        monitor.server_cache['node-a'] = {'status': 'offline', 'server_id': 'node-a',
+            'name': 'node-a', 'host': 'example.invalid', 'error': 'connection lost'}
+    try:
+        page.evaluate('fetchAll()')
+        expect(page.locator('#tab-badge-node-a')).to_have_text('离线')
+        with page.expect_response(lambda r: r.url.endswith('/node-a/refresh')):
+            page.locator('#tabs [data-sid="node-a"]').click()
+        expect(page.locator('#probeBtn-node-a')).to_be_disabled()
+        assert page.locator('.cuda-copy-btn').count() == 0
+        expect(page.locator('#dashboard')).to_contain_text('离线')
+        expect(page.locator('#dashboard')).not_to_contain_text('空闲待命')
+    finally:
+        live_server.release.set()
+    expect(page.locator('#gpu-status-0')).to_have_text('空闲待命')
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    page.wait_for_function('() => !manualRefreshRequests.size')
+    assert '立即探测' in page.locator('#probeBtn-node-a').inner_text()
+
+
+def test_busy_summary_revokes_free_gpu_when_detail_fails(page, live_server):
+    open_node(page, live_server)
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !isFetching')
+    live_server.monitor.server_cache['node-a']['gpus'][0].update(utilization=97, memory_used=16000)
+    page.route('**/api/server/node-a', lambda route: route.fulfill(status=503, json={'error': 'retry'}))
+    page.evaluate('fetchAll()')
+    expect(page.locator('#tab-badge-node-a')).to_contain_text('满载')
+    assert page.locator('.cuda-copy-btn').count() == 0
+    expect(page.locator('#dashboard')).not_to_contain_text('空闲待命')
+    page.unroute('**/api/server/node-a')
+    page.evaluate('fetchAll()')
+    expect(page.locator('#gpu-gauge-pct-0')).to_have_text('97%')
+
+
+def test_nonfinite_power_does_not_freeze_free_gpu(page, live_server):
+    open_node(page, live_server)
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    page.locator('#toggleRefreshBtn').click()
+    monitor = live_server.monitor
+    output = ('##S:meminfo##\nMemTotal: 1024 kB\nMemAvailable: 512 kB\n'
+              '##S:gpu_info##\n0, 0000:01:00.0, Test GPU, 45, 20, NaN, inf, 16000, 24000, 97\n'
+              '##S:gpu_procs##\nNONE\n##S:end##\n')
+    data, _, _ = monitor.parse_server_data(output, 'node-a', server_meta=monitor.SERVERS['node-a'])
+    with monitor.cache_lock:
+        monitor.server_cache['node-a'] = data
+    page.evaluate('fetchAll()')
+    assert page.locator('#gpu-gauge-pct-0').text_content() == '97%'
+    expect(page.locator('#gpu-power-0')).to_have_text('N/A')
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
 
 
 def test_restart_replaces_cached_free_gpu_without_reloading_the_page(page, live_server, monkeypatch):
@@ -486,3 +568,34 @@ def test_alert_read_failure_retains_both_views_and_recovers(page, live_server):
     expect(page.locator('#alertPanel')).not_to_contain_text('暂不可用')
     expect(page.locator('#alertAckBtn')).to_be_enabled()
     expect(page.locator('#alertCount')).to_have_text('1')
+
+
+
+def test_rebuilt_overview_retains_all_events_during_read_failure(page, live_server):
+    storage = live_server.monitor.storage
+    assert storage.add_event('node-a', 'info', 'online', 'earlier event')
+    assert storage.ack_events() == 1
+    assert storage.add_event('node-a', 'warning', 'cpu_usage', 'current event')
+    page.goto(live_server.url)
+    expect(page.locator('#fl-events-wrap')).to_contain_text('current event')
+    page.locator('#toggleRefreshBtn').click()
+    page.locator('#tabs [data-sid="node-a"]').click()
+    expect(page.locator('#gpu-status-0')).to_be_visible()
+    storage._initialized = False
+    try:
+        with page.expect_response(lambda r: '/api/events?' in r.url) as response:
+            page.locator('#tabs .server-tab').first.click()
+        assert response.value.status == 503
+        page.wait_for_function('() => !eventsRequest && !isFetching')
+        content = page.locator('#fl-events-wrap').inner_text()
+        assert 'earlier event' in content and 'current event' in content
+        assert '正在加载' not in content
+        expect(page.locator('#alertList')).not_to_contain_text('earlier event')
+        expect(page.locator('#alertList')).to_contain_text('current event')
+        expect(page.locator('#alertAckBtn')).to_be_disabled()
+    finally:
+        storage._initialized = True
+    assert storage.add_event('node-b', 'info', 'online', 'after recovery')
+    page.locator('#alertBtn').click()
+    expect(page.locator('#fl-events-wrap')).to_contain_text('after recovery')
+    expect(page.locator('#alertAckBtn')).to_be_enabled()

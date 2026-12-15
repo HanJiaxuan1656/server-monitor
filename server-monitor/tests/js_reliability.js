@@ -693,6 +693,78 @@ function testInitiallyStaleDetailDoesNotExposeCachedUsers() {
   assert(html.includes('在线用户状态未知'), 'expired user list must explain its unknown state');
 }
 
+function testGpuUsagePeakDistinguishesMissingReadingsFromZero() {
+  const h = harness();
+  for (const [values, expected] of [
+    [[null, undefined], '未知'],
+    [[-1, NaN, Infinity, 'bad'], '未知'],
+    [[null, 0], '0 MiB'],
+    [[null, 256, 1024, 0, -1, NaN], '1.0 GB'],
+  ]) {
+    const items = values.map((peak_gpu_mem, pid) => ({pid, gpu_index:0, user:'alice',
+      first_seen:1000, last_seen:61000, samples:7, duration_ms:60000, peak_gpu_mem}));
+    h.context.renderGpuUsage(items, items.length + 1, true);
+    const summary = h.el('gpu-usage-summary').textContent;
+    assert(summary.includes('已载入任务') && summary.endsWith('峰值显存 ' + expected), summary);
+  }
+  h.context.renderGpuUsage([]);
+  assert(!h.el('gpu-usage-summary').textContent.includes('峰值显存'));
+}
+
+async function testHistoryRefreshesWhenClockMovesBeforeCachedResult() {
+  const h = harness();
+  h.run("current = 'node-a'; Date.now = () => 2000000");
+  const first = h.context.loadHistory(false);
+  h.requests[0].resolve(response({points:[{ts_ms:2000000, cpu:80}], total:1}));
+  await first;
+  assert.strictEqual(h.el('hist-count').textContent, '1 点');
+  h.run('Date.now = () => 1500000');
+  const refresh = h.context.loadHistory(false);
+  assert.strictEqual(h.requests.length, 2, 'trend and GPU usage must both refresh after rollback');
+  assert.strictEqual(h.el('hist-count').textContent, '--');
+  h.requests[1].resolve(response({points:[], total:0}));
+  await refresh;
+  assert.strictEqual(h.el('hist-count').textContent, '0 点');
+  await h.context.loadHistory(false);
+  assert.strictEqual(h.requests.length, 2);
+}
+
+async function testGpuUsageRefreshesWhenClockMovesBeforeCachedResult() {
+  const h = harness();
+  h.run("current = 'node-a'; Date.now = () => 2000000");
+  const first = h.context.loadGpuUsage(false);
+  h.requests[0].resolve(response({items:[{pid:12, gpu_index:0, user:'alice', command:'later',
+    first_seen:1900000, last_seen:2000000, peak_gpu_mem:2048}], total:1}));
+  await first;
+  assert(h.el('gpu-usage-table').innerHTML.includes('later'));
+  h.run('Date.now = () => 1500000');
+  const refresh = h.context.loadGpuUsage(false);
+  assert.strictEqual(h.requests.length, 2, 'negative cache age must not suppress a new query');
+  assert(!h.el('gpu-usage-table').innerHTML.includes('later'));
+  h.requests[1].resolve(response(usage));
+  await refresh;
+  assert.strictEqual(h.el('gpu-usage-count').textContent, '0 条');
+  await h.context.loadGpuUsage(false);
+  assert.strictEqual(h.requests.length, 2, 'new results should still be cached');
+}
+
+function testUnknownProcessCpuAndMeasuredZeroStayDistinct() {
+  const h = harness();
+  const proc = {pid:12, user:'alice', command:'train', cpu_percent:null, gpu_memory:64};
+  const gpu = {...unknownGpu, processes:[proc]};
+  const data = {status:'online', server_id:'alpha', name:'Alpha', host:'example.invalid',
+    cpu:{cores:8, model:'CPU', load_avg:[0,0,0]}, memory:{}, swap:{}, network:{},
+    gpus:[gpu], users:[], disks:[], history:[]};
+  h.context.renderDashboard(data, {loadResources:false});
+  assert(h.el('dashboard').innerHTML.includes('CPU 未知'));
+  proc.cpu_percent = 0;
+  h.context.renderDashboard(data);
+  assert.strictEqual(h.el('gpu-proc-cpu-0-12-0').textContent, 'CPU 0%');
+  proc.cpu_percent = null;
+  h.context.renderDashboard(data);
+  assert.strictEqual(h.el('gpu-proc-cpu-0-12-0').textContent, 'CPU 未知');
+}
+
 function testSharedGpuNeverChargesWholeCardToEachOwner() {
   const h = harness();
   const gpu = { memory_used: 12288, memory_total: 24576, proc_users: ['alice','bob','carol'],
@@ -783,7 +855,9 @@ async function testReadFailureNeverErasesUnreadEvents() {
 
 async function main() {
   const failures = [];
-  for (const test of [testSharedGpuNeverChargesWholeCardToEachOwner, testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics, testPausedClientMarksCachedGpuStaleWithoutIssuingRequests, testReadFailureNeverErasesUnreadEvents,
+  for (const test of [testGpuUsagePeakDistinguishesMissingReadingsFromZero,
+    testGpuUsageRefreshesWhenClockMovesBeforeCachedResult, testHistoryRefreshesWhenClockMovesBeforeCachedResult,
+    testUnknownProcessCpuAndMeasuredZeroStayDistinct, testSharedGpuNeverChargesWholeCardToEachOwner, testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics, testPausedClientMarksCachedGpuStaleWithoutIssuingRequests, testReadFailureNeverErasesUnreadEvents,
     testUnknownMetricsAndTimeCoordinates, testInitialPageRequestsSurviveSchedulerStartup,
     testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight, testAckAllEventsReportsHttp500Failure,
     testAckAllEventsReportsHttp503Failure, testAckAllEventsReportsNetworkFailure,

@@ -63,6 +63,28 @@ bob      pts/1    10.0.0.8         Thu18    1:20m  0.10s  0.02s -bash
 """
 
 
+@pytest.mark.parametrize('invalid', ['NaN', 'Infinity', '-inf', '1e999'])
+def test_nonfinite_readings_cannot_break_detail_json(monkeypatch, invalid):
+    raw = (SAMPLE_OUTPUT_FULL.replace('120.5, 250.0', f'{invalid}, {invalid}')
+           .replace('4.50 3.25 2.10', f'{invalid} 0 2.10')
+           .replace('|95.4|12.1|', f'|{invalid}|{invalid}|'))
+    data, _, _ = monitor_app.parse_server_data(raw, 'node1')
+    monkeypatch.setitem(monitor_app.AUTH_STATE, 'enabled', False)
+    monkeypatch.setattr(monitor_app, 'SERVERS', {'node1': {'name': 'Node', 'host': 'example.invalid'}})
+    monkeypatch.setattr(monitor_app, 'server_cache', {'node1': data})
+    with monitor_app.app.test_client() as client:
+        response = client.get('/api/server/node1')
+    assert response.status_code == 200
+    detail = json.loads(response.data, parse_constant=lambda v: pytest.fail(f'non-JSON value: {v}'))
+    assert detail['cpu']['load_avg'] == [None, 0, 2.1]
+    gpu = detail['gpus'][0]
+    assert gpu['power_draw'] is None and gpu['power_limit'] is None
+    assert gpu['utilization'] == 88 and not gpu['free']
+    proc, = gpu['processes']
+    assert proc['cpu_percent'] is None and proc['mem_percent'] is None
+    assert detail['gpus'][1]['power_draw'] == 38.0
+
+
 def test_parse_full_server_data():
     srv_meta = {'name': '测试节点', 'host': '10.0.0.10'}
     data, static_info, sample = monitor_app.parse_server_data(

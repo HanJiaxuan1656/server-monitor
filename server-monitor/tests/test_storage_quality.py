@@ -21,7 +21,7 @@ def quality_db(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, '_proc_candidates', {}, raising=False)
     monkeypatch.setattr(storage, '_pending_writes', set(), raising=False)
     monkeypatch.setattr(storage, '_migration_pending', False, raising=False)
-    monkeypatch.setattr(storage, '_sample_write_failed', False, raising=False)
+    monkeypatch.setattr(storage, '_failed_sample_nodes', set())
     assert storage.init_storage({'storage_path': str(tmp_path / 'quality.db'),
                                  'storage_interval': 10}, str(tmp_path))
     return tmp_path
@@ -93,6 +93,59 @@ def test_sample_and_process_insert_rollback_together_and_retry_next_frame(qualit
     assert storage.record_sample('n1', sample(), now_mono=167) is True
     assert storage._last_written['n1'] == 167
     assert storage.stats().get('available') is True
+
+
+@pytest.mark.parametrize('next_step', ['exit', 'offline', 'shutdown', 'retry', 'same-frame', 'interrupt-during-write'])
+def test_failed_confirmation_survives_process_exit_and_retries_once(quality_db, monkeypatch, next_step):
+    base = int(time.time() * 1000) - 90000
+    for second in range(0, 60, 10):
+        assert storage.record_sample('n1', sample(timestamp_ms=base + second * 1000), 100 + second)
+    storage._execute("CREATE TRIGGER reject_confirmation BEFORE INSERT ON gpu_procs "
+                     "WHEN NEW.ts_ms = %d BEGIN SELECT RAISE(ABORT, 'transient failure'); END" % (base + 60000))
+    confirmation = sample(timestamp_ms=base + 60000)
+    confirmation['gpus'][0]['processes'][0]['gpu_memory'] = 91
+    with monkeypatch.context() as during_write:
+        if next_step == 'interrupt-during-write':
+            connect = storage._connect
+            def interrupt():
+                storage.interrupt_gpu_runs('n1')
+                return connect()
+            during_write.setattr(storage, '_connect', interrupt)
+        assert not storage.record_sample('n1', confirmation, 160)
+    assert storage.get_gpu_usage('n1') == []
+    assert storage.stats()['samples'] == 6
+    if next_step == 'offline':
+        storage.interrupt_gpu_runs('n1')
+    if next_step == 'retry':
+        assert not storage.record_sample('n1', sample(timestamp_ms=base + 61000), 161)
+    storage._execute('DROP TRIGGER reject_confirmation')
+    if next_step == 'same-frame':
+        assert storage.record_sample('n1', confirmation, 160)
+    elif next_step != 'shutdown':
+        assert storage.record_sample('n1', sample(timestamp_ms=base + 62000, gpus=[]), 162)
+    storage.flush_gpu_runs()
+    storage.flush_gpu_runs()
+    item, = storage.get_gpu_usage('n1')
+    assert (item['samples'], item['duration_ms'], item['peak_gpu_mem']) == (7, 60000, 91)
+    assert storage.stats()['samples'] == (6 if next_step == 'shutdown' else 7)
+
+
+def test_health_recovers_only_after_failed_node_writes_again(quality_db, monkeypatch):
+    monkeypatch.setattr(monitor, '_collector_thread', threading.current_thread())
+    monkeypatch.setattr(monitor, '_collector_tick_mono', time.monotonic())
+    monkeypatch.setattr(monitor, 'SERVERS', {'a': {}, 'b': {}})
+    monkeypatch.setattr(monitor, 'server_cache', {})
+    storage._execute("CREATE TRIGGER fail_a BEFORE INSERT ON samples WHEN NEW.server_id = 'a' "
+                     "BEGIN SELECT RAISE(ABORT, 'one node fails'); END")
+    with monitor.app.test_client() as client:
+        assert not storage.record_sample('a', sample(), 100)
+        assert client.get('/api/health').status_code == 503
+        assert storage.record_sample('b', sample(), 100)
+        response = client.get('/api/health')
+        assert response.status_code == 503 and not response.get_json()['storage']['available']
+        storage._execute('DROP TRIGGER fail_a')
+        assert storage.record_sample('a', sample(), 101)
+        assert client.get('/api/health').status_code == 200
 
 
 def test_invalid_values_are_null_but_real_zero_survives(quality_db):
@@ -315,11 +368,11 @@ def test_ordinary_storage_failure_is_not_pending_migration(quality_db, monkeypat
 
     monkeypatch.setattr(storage, '_connect', unavailable)
     storage._migration_pending = old_pending
-    storage._sample_write_failed = True
+    storage._failed_sample_nodes.add('n1')
 
     assert storage.init_storage({'storage_path': str(quality_db / new_filename)}, str(quality_db)) is None
     assert storage.stats() == {'enabled': False, 'available': False, 'migration_pending': False}
-    assert storage._sample_write_failed is False
+    assert not storage._failed_sample_nodes
 
 
 def test_stats_reports_actual_read_failure_without_disabling_initialized_storage(quality_db, monkeypatch):
