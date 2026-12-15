@@ -434,16 +434,17 @@ def _gpu_sample(command='python train.py --x 1', gpu_mem=8000, ts=None):
     }
 
 
-def test_gpu_process_history_recorded_and_aggregated(fresh_storage):
+def test_gpu_process_history_recorded_and_aggregated(fresh_storage, monkeypatch):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
     # 短进程需存活到第七帧（一分钟阈值）才落库；前六帧不应出现在数据库或聚合结果中。
     base = int(time.time() * 1000)
     for i in range(6):
         assert storage.record_sample(
-            '182', _gpu_sample(ts=base + i * 1000, gpu_mem=8000 + i * 1000),
-            now_mono=100.0 + i * 2) is True
+            '182', _gpu_sample(ts=base + i * 10000, gpu_mem=8000 + i * 1000),
+            now_mono=100.0 + i * 10) is True
     assert storage.get_gpu_usage('182', hours=1) == []
     assert storage.record_sample(
-        '182', _gpu_sample(ts=base + 6000, gpu_mem=16000), now_mono=112.0) is True
+        '182', _gpu_sample(ts=base + 60000, gpu_mem=16000), now_mono=160.0) is True
     items = storage.get_gpu_usage('182', hours=1)
     assert len(items) == 1
     item = items[0]
@@ -454,7 +455,7 @@ def test_gpu_process_history_recorded_and_aggregated(fresh_storage):
     assert item['samples'] == 7
     assert item['peak_gpu_mem'] == 16000
     assert item['last_gpu_mem'] == 16000
-    assert item['duration_ms'] >= 6000
+    assert item['duration_ms'] == 60000
 
 
 def test_short_lived_gpu_process_is_never_persisted(fresh_storage):
@@ -470,21 +471,22 @@ def test_short_lived_gpu_process_is_never_persisted(fresh_storage):
     assert storage._execute('SELECT COUNT(*) AS n FROM gpu_procs', fetch=True)[0]['n'] == 0
     assert storage.get_gpu_usage('182', hours=1) == []
 
-    # PID 复用：新进程同样需要重新累计 7 帧才落库，仅 6 帧仍不写入。
+    # PID 复用后重新计时，新任务持续时间仍不足一分钟。
     for i in range(6):
         assert storage.record_sample(
             '182', _gpu_sample(ts=base + 35000 + i * 5000), now_mono=107.0 + i) is True
     assert storage._execute('SELECT COUNT(*) AS n FROM gpu_procs', fetch=True)[0]['n'] == 0
 
 
-def test_gpu_usage_api_returns_grouped_items(client, fresh_storage):
+def test_gpu_usage_api_returns_grouped_items(client, fresh_storage, monkeypatch):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
     base = int(time.time() * 1000)
     frame = 0
     for command, pid in (('python a.py', 1234), ('python b.py', 5678)):
         for _ in range(7):
-            data = _gpu_sample(command=command, ts=base + frame * 1000)
+            data = _gpu_sample(command=command, ts=base + frame * 10000)
             data['gpus'][0]['processes'][0]['pid'] = pid
-            storage.record_sample('182', data, now_mono=100.0 + frame)
+            storage.record_sample('182', data, now_mono=100.0 + frame * 10)
             frame += 1
     r = client.get('/api/gpu-usage/182?hours=2')
     assert r.status_code == 200
@@ -576,14 +578,15 @@ def test_gpu_history_retains_latest_valid_metadata_per_field(fresh_storage):
     assert (item['last_seen'], item['last_gpu_mem'], item['samples']) == (now, 1000, 2)
 
 
-def test_gpu_usage_api_exposes_group_total_and_truncation(client, fresh_storage):
+def test_gpu_usage_api_exposes_group_total_and_truncation(client, fresh_storage, monkeypatch):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
     base = int(time.time() * 1000)
     frame = 0
     for command, pid in (('python a.py', 1234), ('python b.py', 5678)):
         for _ in range(7):
-            data = _gpu_sample(command=command, ts=base + frame * 1000)
+            data = _gpu_sample(command=command, ts=base + frame * 10000)
             data['gpus'][0]['processes'][0]['pid'] = pid
-            storage.record_sample('182', data, now_mono=100.0 + frame)
+            storage.record_sample('182', data, now_mono=100.0 + frame * 10)
             frame += 1
     payload = client.get('/api/gpu-usage/182?hours=2&limit=1').get_json()
     assert len(payload['items']) == 1
@@ -846,3 +849,74 @@ def test_frontend_has_alert_panel_and_retry_meta():
         assert key in combined
     assert 'OFFLINE_RETRY_SEC}s' in js
     assert '每 30s 自动重试' not in js
+
+
+@pytest.mark.parametrize('interval', [1, 10, 30, 60])
+def test_minimum_gpu_duration_uses_elapsed_time_not_frame_count(fresh_storage, monkeypatch, interval):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', interval)
+    base = int(time.time() * 1000) - 60000
+    for offset in range(0, 60, interval):
+        assert storage.record_sample('182', _gpu_sample(ts=base + 1000 * offset), now_mono=100 + offset)
+    assert storage.get_gpu_usage('182') == []
+    assert storage.record_sample('182', _gpu_sample(ts=base + 60000), now_mono=160)
+    item, = storage.get_gpu_usage('182')
+    assert (item['samples'], item['duration_ms']) == (60 // interval + 1, 60000)
+
+
+@pytest.mark.parametrize('boundary', ['absent', 'owner', 'start', 'gap', 'throttled-absence'])
+def test_gpu_history_splits_reused_pid_and_keeps_each_peak(client, fresh_storage, monkeypatch, boundary):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
+    base = int(time.time() * 1000) - 7300000
+    def frame(offset, second=False, idle=False):
+        data = _gpu_sample(command='task --port ' + str(offset), ts=base + offset * 1000,
+                           gpu_mem=1000 if second else 6000)
+        proc = data['gpus'][0]['processes'][0]
+        if boundary == 'start':
+            proc['started_at'] = 'Dec 15 10:00:00 2026' if second else 'Dec 15 09:00:00 2026'
+        if boundary == 'owner' and second:
+            proc['user'] = 'bob'
+        if idle:
+            data['gpus'][0]['processes'] = []
+        return storage.record_sample('182', data, now_mono=100 + offset)
+    for t in range(0, 61, 10):
+        assert frame(t)
+    start = 70
+    if boundary == 'absent':
+        assert frame(70, idle=True)
+        start = 80
+    if boundary == 'throttled-absence':
+        assert not frame(65, idle=True)
+    if boundary == 'gap':
+        start = 7200
+    for t in range(start, start + 61, 10):
+        assert frame(t, second=True)
+    result = client.get('/api/gpu-usage/182?hours=4&sort=duration').get_json()
+    assert result['total'] == 2
+    assert [(item['peak_gpu_mem'], item['duration_ms'], item['samples'])
+            for item in result['items']] == [(1000, 60000, 7), (6000, 60000, 7)]
+    assert result['items'][0]['command'] == 'task --port ' + str(start + 60)
+    assert result['items'][0]['user'] == ('bob' if boundary == 'owner' else 'alice')
+    top = client.get('/api/gpu-usage/182?hours=4&limit=1').get_json()
+    assert top['total'] == 2 and top['truncated'] and len(top['items']) == 1
+
+
+def test_gpu_run_upgrade_preserves_original_database_and_splits_legacy_gap(tmp_path, monkeypatch):
+    path = tmp_path / 'previous.db'
+    base = int(time.time() * 1000) - 7300000
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE gpu_procs(id INTEGER PRIMARY KEY AUTOINCREMENT,server_id TEXT,ts_ms INTEGER,'
+                     'gpu_index INTEGER,pid INTEGER,user TEXT,gpu_mem INTEGER,type TEXT,cpu_percent REAL,'
+                     'mem_percent REAL,cwd TEXT,cmd TEXT)')
+        conn.executemany('INSERT INTO gpu_procs(server_id,ts_ms,gpu_index,pid,user,gpu_mem) VALUES (?,?,?,?,?,?)',
+                         [('182', base + offset * 1000, 0, 42, owner, mem)
+                          for start, owner, mem in [(0, 'alice', 6000), (7200, 'bob', 1000)]
+                          for offset in range(start, start + 61, 10)])
+    cfg = {'storage_path': str(path), 'storage_interval': 10}
+    for _ in range(2):
+        assert storage.init_storage(cfg, str(tmp_path))
+        items = storage.get_gpu_usage('182')
+        assert [(row['user'], row['duration_ms']) for row in items] == [('bob', 60000), ('alice', 60000)]
+    backup, = tmp_path.glob('previous.db.bak-*')
+    with sqlite3.connect(backup) as conn:
+        assert 'run_id' not in {col[1] for col in conn.execute('PRAGMA table_info(gpu_procs)')}
+        assert conn.execute('SELECT COUNT(*) FROM gpu_procs').fetchone()[0] == 14

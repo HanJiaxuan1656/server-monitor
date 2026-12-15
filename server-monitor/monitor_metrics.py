@@ -54,3 +54,18 @@ def history_values(data):
             'mem_pct': gpu_memory_percent(gpu),
         } for gpu in gpus],
     }
+
+
+def gpu_user_memory(gpu, total_used):
+    """一个用户在同一卡只计一次。任一进程显存缺失则不虚报该用户的合计。"""
+    by_user = {}
+    for proc in gpu.get('processes') or []:
+        user = str(proc.get('user') or '').strip()
+        if not user or user == 'unknown':
+            continue
+        previous = by_user.get(user, 0)
+        memory = metric_value(proc.get('gpu_memory'))
+        by_user[user] = previous + memory if previous is not None and memory is not None else None
+    known = sum(value for value in by_user.values() if value is not None)
+    remaining = max(0, total_used - known) if total_used is not None else None
+    return by_user, remaining

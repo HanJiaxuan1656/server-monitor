@@ -21,6 +21,17 @@ def open_history(page):
     expect(page.locator('#hist-chart svg')).to_be_visible()
 
 
+def open_overview_for_state_test(page, live_server):
+    console_errors = []
+    page.on('console', lambda message: console_errors.append(message.text) if message.type == 'error' else None)
+    page.goto(live_server.url)
+    expect(page).to_have_title('服务器监控中心 · Lab Telemetry')
+    expect(page.locator('#dashboard')).to_be_visible()
+    expect(page.locator('.fleet-card')).to_have_count(2)
+    assert page.locator('vite-error-overlay, nextjs-portal').count() == 0
+    return console_errors
+
+
 def test_unknown_gpu_and_real_zero_remain_distinct(page, live_server):
     open_node(page, live_server, 'node-b')
     expect(page.locator('#gpu-status-0')).to_contain_text('未知')
@@ -71,10 +82,23 @@ def test_pause_stops_every_periodic_resource_but_manual_actions_work(page, live_
 
 
 def test_stale_resource_is_not_available_and_recovers(page, live_server):
-    live_server.monitor._last_success_mono['node-a'] = time.monotonic() - 60
     open_node(page, live_server)
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !historyRequest && !gpuUsageRequest && !eventsRequest && !isFetching')
+    page.evaluate('''() => {
+      cache['node-a']._clientReceivedAt = Date.now() - 61000;
+      servers['node-a']._clientReceivedAt = Date.now() - 61000;
+      refreshClientFreshness();
+    }''')
     expect(page.locator('#sample-freshness')).to_contain_text('数据已过期')
     expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+    expect(page.locator('#sys-cpu-detail')).to_have_text('未知')
+    expect(page.locator('#sys-mem-detail')).to_have_text('未知')
+    expect(page.locator('#sys-swap-detail')).to_contain_text('数据已过期')
+    expect(page.locator('#sys-load-1')).to_have_text('未知')
+    expect(page.locator('#gpu-temp-0')).to_have_text('数据已过期')
+    expect(page.locator('#gpu-proc-count-0')).to_have_text('未知')
+    expect(page.locator('#gpu-proc-tbody-0')).to_contain_text('数据已过期')
     page.locator('#probeBtn-node-a').click()
     expect(page.locator('#sample-freshness')).to_have_text('')
     expect(page.locator('.cuda-copy-btn')).to_be_visible()
@@ -192,3 +216,166 @@ def test_overview_has_no_manual_refresh_button(page, live_server):
     page.wait_for_function('() => Object.keys(servers).length === 2')
     expect(page.locator('#refreshBtn')).to_have_count(0)
     expect(page.locator('#toggleRefreshBtn')).to_be_visible()
+
+
+def test_shared_card_attribution_hot_threshold_and_unknown_label(page, live_server):
+    monitor = live_server.monitor
+    monitor.CONFIG['gpu_temp_threshold'] = 75
+    gpu = monitor.server_cache['node-a']['gpus'][0]
+    gpu.update(memory_used=12288, temperature=76, utilization=80,
+               processes=[{'pid': 1, 'user': 'alice', 'gpu_memory': 4096},
+                          {'pid': 2, 'user': 'bob', 'gpu_memory': 8192}])
+    page.goto(live_server.url)
+    expect(page.locator('#fl-hot-val')).to_have_text('1')
+    expect(page.locator('#fl-hot-sub')).to_contain_text('>75°C')
+    expect(page.locator('#fl-gpu-meta-node-b-0')).not_to_contain_text('低载占用')
+    rows = page.locator('#fl-user-rank .fleet-insight-row')
+    expect(rows.nth(0)).to_contain_text('bob')
+    expect(rows.nth(0)).to_contain_text('8.0 GB')
+    expect(rows.nth(1)).to_contain_text('4.0 GB')
+    page.locator('#tabs [data-sid="node-a"]').click()
+    expect(page.locator('#gpu-status-0')).to_contain_text('高温')
+    gpu['temperature'] = 75
+    expect(page.locator('#gpu-status-0')).not_to_contain_text('高温')
+    page.locator('#tabs [data-sid="__overview__"]').click()
+    expect(page.locator('#fl-hot-val')).to_have_text('0')
+
+
+def test_paused_detail_expires_without_network_and_probe_recovers(page, live_server):
+    open_node(page, live_server)
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !historyRequest && !gpuUsageRequest && !eventsRequest && !isFetching')
+    page.clock.install()
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    requests = []
+    page.on('request', lambda r: requests.append(r.url) if '/api/' in r.url else None)
+    page.clock.fast_forward(61000)
+    expect(page.locator('#sample-freshness')).to_contain_text('过期')
+    expect(page.locator('#gpu-status-0')).to_contain_text('过期')
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+    expect(page.locator('#tab-badge-node-a')).to_contain_text('过期')
+    assert requests == []
+    output = os.environ.get('TELEMETRY_E2E_SCREENSHOTS')
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / 'paused-detail-stale.png'), full_page=True, animations='disabled')
+    page.locator('#probeBtn-node-a').click()
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    expect(page.locator('#sample-freshness')).to_have_text('')
+    expect(page.locator('#refreshStatusLabel')).to_have_text('已暂停')
+
+
+def test_paused_fleet_expires_without_fetching_or_claiming_all_cards_busy(page, live_server):
+    page.goto(live_server.url)
+    expect(page.locator('.fleet-pool-copy')).to_be_visible()
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !isFetching && !eventsRequest')
+    page.clock.install()
+    requests = []
+    page.on('request', lambda r: requests.append(r.url) if '/api/' in r.url else None)
+    page.clock.fast_forward(61000)
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+    expect(page.locator('#fl-ts-node-a')).to_contain_text('过期')
+    for metric in ('#fl-gpu-free', '#fl-gpu-total', '#fl-online-cnt', '#fl-users-cnt', '#fl-hot-val', '#fl-vram-val'):
+        expect(page.locator(metric)).to_have_text('未知')
+    expect(page.locator('#fl-vram-sub')).to_contain_text('未知 / 未知')
+    expect(page.locator('#fl-free-count')).to_contain_text('未知')
+    expect(page.locator('#fl-user-rank')).to_contain_text('GPU 占用未知')
+    expect(page.locator('#fl-card-node-a .status-dot.stale')).to_be_visible()
+    expect(page.locator('#tab-dot-node-a')).to_have_class('status-dot stale')
+    expect(page.locator('#fl-free-pool')).not_to_contain_text('所有在线显卡当前都有')
+    assert requests == []
+    output = os.environ.get('TELEMETRY_E2E_SCREENSHOTS')
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / 'paused-fleet-stale.png'), full_page=True, animations='disabled')
+
+
+def test_all_expired_fleet_metrics_render_unknown(page, live_server):
+    console_errors = open_overview_for_state_test(page, live_server)
+    page.evaluate('''() => {
+      for (const node of Object.values(servers)) if (node.status === 'online') node.stale = true;
+      current = OVERVIEW_ID;
+      renderTabs();
+      renderFleetOverview();
+    }''')
+    for metric in ('#fl-gpu-free', '#fl-gpu-total', '#fl-online-cnt', '#fl-users-cnt', '#fl-hot-val', '#fl-vram-val'):
+        expect(page.locator(metric)).to_have_text('未知')
+    expect(page.locator('#fl-vram-sub')).to_contain_text('未知 / 未知')
+    expect(page.locator('#fl-free-count')).to_contain_text('未知')
+    expect(page.locator('#fl-user-rank')).to_contain_text('GPU 占用未知')
+    expect(page.locator('#fl-card-node-a .status-dot.stale')).to_be_visible()
+    expect(page.locator('#fl-card-node-a')).to_contain_text('数据已过期')
+    assert console_errors == []
+    output = os.environ.get('TELEMETRY_E2E_SCREENSHOTS')
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / 'fleet-all-stale.png'), full_page=True, animations='disabled')
+
+
+def test_partial_expiry_preserves_fresh_zero_metrics(page, live_server):
+    console_errors = open_overview_for_state_test(page, live_server)
+    page.evaluate('''() => {
+      const fresh = servers['node-a'];
+      Object.assign(fresh, {stale:false, gpu_total:1, gpu_free:1, users_count:0, cpu_usage:0,
+        cpu_usage_valid:true, mem_percent:0, mem_percent_valid:true, mem_used:0, mem_total:1000,
+        net_rx_bps:0, net_tx_bps:0});
+      fresh.gpus_brief = [{index:0, name:'NVIDIA Test', utilization:0, utilization_valid:true,
+        temperature:40, temperature_valid:true, memory_used:0, memory_total:1000, memory_valid:true,
+        allocation_state:'free', free:true, proc_users:[], user_memory_mib:{}}];
+      servers['node-b'].stale = true;
+      current = OVERVIEW_ID;
+      renderTabs();
+      renderFleetOverview();
+    }''')
+    for metric, value in (('#fl-gpu-free', '1'), ('#fl-gpu-total', '1'), ('#fl-online-cnt', '1'),
+                          ('#fl-users-cnt', '0'), ('#fl-hot-val', '0'), ('#fl-vram-val', '0%')):
+        expect(page.locator(metric)).to_have_text(value)
+    expect(page.locator('#fl-gpu-summary-sub')).to_contain_text('1 台')
+    expect(page.locator('#fl-users-sub')).to_contain_text('过期')
+    expect(page.locator('#fl-card-node-b .status-dot.stale')).to_be_visible()
+    assert console_errors == []
+    output = os.environ.get('TELEMETRY_E2E_SCREENSHOTS')
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / 'fleet-partial-stale.png'), full_page=True, animations='disabled')
+
+
+def test_initial_expired_detail_hides_cached_user_rows(page, live_server):
+    console_errors = open_overview_for_state_test(page, live_server)
+    page.evaluate('''() => {
+      const stale = {...cache['node-a'], stale:true,
+        users:[{name:'cached-user', tty:'pts/9', from:'cached', login:'yesterday', idle:'1h', what:'old task'}]};
+      cache['node-a'] = stale;
+      servers['node-a'].stale = true;
+      renderDashboard(stale, {loadResources:false});
+    }''')
+    expect(page.locator('#detail-count-users')).to_have_text('数据已过期')
+    expect(page.locator('#users-wrap')).to_contain_text('在线用户状态未知')
+    expect(page.locator('#users-wrap')).not_to_contain_text('cached-user')
+    assert console_errors == []
+
+def test_alert_read_failure_retains_both_views_and_recovers(page, live_server):
+    monitor = live_server.monitor
+    assert monitor.storage.add_event('node-a', 'warning', 'offline', '测试告警')
+    page.goto(live_server.url)
+    expect(page.locator('#fl-events-wrap')).to_contain_text('测试告警')
+    page.locator('#toggleRefreshBtn').click()
+    monitor.storage._initialized = False
+    try:
+        page.locator('#alertBtn').click()
+        expect(page.locator('#alertPanel')).to_contain_text('暂不可用')
+        # A failed reread must not replace the already-visible last good overview.
+        expect(page.locator('.fleet-events')).to_contain_text('测试告警')
+        expect(page.locator('.fleet-events')).not_to_contain_text('暂不可用')
+        expect(page.locator('#alertList')).to_contain_text('测试告警')
+        expect(page.locator('#alertCount')).to_have_text('1')
+        expect(page.locator('#fl-events-wrap')).to_contain_text('测试告警')
+        expect(page.locator('#alertAckBtn')).to_be_disabled()
+    finally:
+        monitor.storage._initialized = True
+    page.locator('#alertBtn').click()
+    page.locator('#alertBtn').click()
+    expect(page.locator('#alertPanel')).not_to_contain_text('暂不可用')
+    expect(page.locator('#alertAckBtn')).to_be_enabled()
+    expect(page.locator('#alertCount')).to_have_text('1')

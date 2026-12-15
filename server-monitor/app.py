@@ -25,7 +25,7 @@ from flask import Flask, jsonify, redirect, render_template, request, session, u
 import paramiko
 
 import monitor_storage as storage
-from monitor_metrics import metric_value, gpu_average, gpu_memory_values, history_values
+from monitor_metrics import gpu_user_memory, metric_value, gpu_average, gpu_memory_values, history_values
 from monitor_config import (
     DEFAULT_CONFIG as _DEFAULT_CONFIG,
     load_config as _load_config, load_dotenv as _load_dotenv,
@@ -522,6 +522,7 @@ def _note_recovery(server_id, kind):
 
 def _resolve_active_health(server_id):
     """节点不可用时清空健康状态与恢复计时，但保留已活动的告警闩锁。"""
+    storage.interrupt_gpu_runs(server_id)
     with _health_lock:
         _active_health[server_id] = set()
         for key in [key for key in _alert_pending if key[0] == server_id]:
@@ -887,6 +888,7 @@ def _freshness(server_id, cached, now=None):
     return {
         'last_success_ms': _last_success_ms.get(server_id),
         'sample_age_seconds': round(age, 3) if age is not None else None,
+        'stale_after_seconds': threshold,
         'stale': stale,
     }
 
@@ -916,6 +918,7 @@ def _gpu_brief(gpu, stale):
     temperature = metric_value(gpu.get('temperature'), gpu.get('temperature_valid', True))
     used, total = gpu_memory_values(gpu)
     allocation = 'unknown' if stale else gpu_allocation_state(gpu)
+    by_user, remaining = gpu_user_memory(gpu, used)
     return {
         'index': gpu['index'], 'name': gpu['name'],
         'utilization': utilization, 'temperature': temperature,
@@ -924,7 +927,8 @@ def _gpu_brief(gpu, stale):
         'temperature_valid': temperature is not None,
         'memory_valid': used is not None and total is not None,
         'free': allocation == 'free', 'allocation_state': allocation,
-        'proc_users': list(dict.fromkeys(p['user'] for p in gpu.get('processes', []))),
+        'proc_users': list(dict.fromkeys(p.get('user') or 'unknown' for p in gpu.get('processes', []))),
+        'user_memory_mib': by_user, 'unattributed_mib': remaining,
     }
 
 
@@ -1140,6 +1144,7 @@ def index():
         csrf_token=session.get('csrf_token', ''),
         auth_enabled=bool(AUTH_STATE['enabled']),
         offline_retry_interval=max(5, safe_int(CONFIG.get('offline_retry_interval', 30), 30)),
+        gpu_temp_threshold=_cfg_float(CONFIG.get('gpu_temp_threshold', 80), 80),
         asset_version=ASSET_VERSION,
     )
 
@@ -1282,7 +1287,10 @@ def api_gpu_usage(server_id):
 def api_events():
     limit = max(1, min(2000, safe_int(request.args.get('limit', 30), 30)))
     unread = str(request.args.get('unread', '')).lower() in ('1', 'true', 'yes')
-    rows, count = storage.get_events(limit=limit, unread_only=unread)
+    try:
+        rows, count = storage.get_events(limit=limit, unread_only=unread, raise_on_error=True)
+    except Exception:
+        return jsonify({'error': '告警数据暂不可用，请稍后重试'}), 503
     return jsonify({'events': rows, 'unread': count})
 
 

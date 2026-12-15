@@ -1,6 +1,9 @@
 const nativeFetch = window.fetch.bind(window);
 const OFFLINE_RETRY_SEC = Number((document.querySelector('meta[name="offline-retry"]') || {}).content) || 30;
+const GPU_TEMP_THRESHOLD = Number((document.querySelector('meta[name="gpu-temp-threshold"]') || {}).content) || 80;
 let eventsOpen = false;
+let eventsPromise = null;
+let lastEventsSnapshot = false;
 
 // Keep missing/invalid readings distinct from a measured zero.
 function metricValue(value, valid = true) {
@@ -123,7 +126,13 @@ function renderEvents(payload) {
   const countEl = document.getElementById('alertCount');
   const btn = document.getElementById('alertBtn');
   const events = (payload && payload.events) || [];
-  const unread = (payload && payload.unread) || 0;
+  const unread = payload && Number.isSafeInteger(payload.unread) && payload.unread >= 0
+    ? payload.unread : 0;
+  const availability = document.getElementById('alertAvailability');
+  const ack = document.getElementById('alertAckBtn');
+  if (availability) availability.textContent = '';
+  if (ack) ack.disabled = false;
+  lastEventsSnapshot = true;
   if (countEl) {
     countEl.textContent = String(unread);
     countEl.classList.toggle('zero', unread === 0);
@@ -142,7 +151,7 @@ function renderEvents(payload) {
 }
 
 async function refreshEvents(options = {}) {
-  if (eventsRequest) return;
+  if (eventsRequest) return eventsPromise || false;
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (options.signal) {
@@ -150,10 +159,16 @@ async function refreshEvents(options = {}) {
     else options.signal.addEventListener('abort', cancel, { once: true });
   }
   eventsRequest = controller;
+  const operation = (async () => {
   try {
     const payload = await apiFetchJson('/api/events?limit=2000', { signal: controller.signal });
-    if (controller.signal.aborted) return;
-    const all = payload.events || [];
+    if (controller.signal.aborted) return false;
+    if (!payload || !Array.isArray(payload.events)
+        || !Number.isSafeInteger(payload.unread) || payload.unread < 0
+        || payload.events.some(event => !event || typeof event !== 'object')) {
+      throw apiError('告警数据格式异常', 'INVALID_JSON');
+    }
+    const all = payload.events;
     // 右上角面板：有未读就全部展示未读；全读后只展示最近 5 条
     const unreadList = all.filter(e => !Number(e.acknowledged));
     renderEvents({
@@ -162,9 +177,31 @@ async function refreshEvents(options = {}) {
     });
     // 集群总览：警告区域显示全部事件（含已读）
     renderOverviewEvents(payload);
-  } catch (_) {} finally {
+    return true;
+  } catch (error) {
+    if (!controller.signal.aborted && !(error && error.name === 'AbortError')) {
+      showEventsUnavailable();
+    }
+    return false;
+  } finally {
     if (options.signal) options.signal.removeEventListener('abort', cancel);
-    if (eventsRequest === controller) eventsRequest = null;
+    if (eventsRequest === controller) { eventsRequest = null; eventsPromise = null; }
+  }
+  })();
+  eventsPromise = operation;
+  return operation;
+}
+
+function showEventsUnavailable() {
+  const message = '告警数据暂不可用，正在保留最近一次成功结果';
+  const availability = document.getElementById('alertAvailability');
+  const ack = document.getElementById('alertAckBtn');
+  if (availability) availability.textContent = message;
+  if (ack) ack.disabled = true;
+  if (!lastEventsSnapshot) {
+    const list = document.getElementById('alertList');
+    if (list) list.innerHTML = emptyStateHTML('告警数据暂不可用', '恢复连接后将自动重试');
+    setHTMLIfChanged('fl-events-wrap', emptyStateHTML('告警数据暂不可用', '恢复连接后将自动重试'));
   }
 }
 
@@ -177,12 +214,17 @@ function toggleAlertPanel(force) {
 }
 
 async function ackAllEvents() {
+  if (!lastEventsSnapshot) {
+    showEventsUnavailable();
+    showToast('告警数据暂不可用，未能确认已读状态');
+    return;
+  }
   try {
     const payload = await apiFetchJson('/api/events/ack', { method: 'POST', timeoutToast: false });
     if (!payload || !Number.isInteger(payload.acknowledged) || payload.acknowledged < 0) {
       throw apiError('返回数据格式异常', 'INVALID_JSON');
     }
-    await refreshEvents();
+    if (!await refreshEvents()) throw apiError('告警数据暂不可用，未能确认已读状态', 'STORAGE_UNAVAILABLE');
     showToast('已全部标记为已读');
   } catch (error) {
     showToast('标记已读失败：' + (error.message || '请稍后重试'));
@@ -273,6 +315,8 @@ function bandFlowHTML(rx, tx, compact = false) {
 document.addEventListener('DOMContentLoaded', () => {
   initDelegates();
   startAutoRefresh();
+  refreshClientFreshness();
+  setInterval(refreshClientFreshness, 1000);
   refreshPageResources();
   window.addEventListener('resize', updateTabIndicator);
   document.addEventListener('visibilitychange', () => {
@@ -282,6 +326,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       pageVisibleWaiters.forEach(resolve => resolve());
       pageVisibleWaiters.clear();
+      refreshClientFreshness();
       if (autoRefresh) {
         startAutoRefresh();
         refreshPageResources();
@@ -540,10 +585,47 @@ function pickInitialServer() {
   return OVERVIEW_ID;
 }
 
+function clientDataIsStale(data, now = Date.now()) {
+  if (!data || data.status !== 'online') return Boolean(data && data.stale);
+  const threshold = Number(data.stale_after_seconds);
+  if (!Number.isFinite(threshold) || threshold <= 0 || !Number.isFinite(data._clientReceivedAt)) {
+    return Boolean(data.stale);
+  }
+  const baseAge = Number(data.sample_age_seconds);
+  return (Number.isFinite(baseAge) && baseAge >= 0 ? baseAge : 0)
+    + Math.max(0, now - data._clientReceivedAt) / 1000 > threshold;
+}
+
+function refreshClientFreshness() {
+  if (document.hidden) return;
+  const now = Date.now();
+  let changed = false;
+  Object.values(servers).forEach(server => {
+    if (!server || server.status !== 'online') return;
+    const stale = clientDataIsStale(server, now);
+    if (Boolean(server.stale) !== stale) { server.stale = stale; changed = true; }
+  });
+  Object.entries(cache).forEach(([id, detail]) => {
+    if (!detail || detail.status !== 'online') return;
+    const stale = clientDataIsStale(detail, now);
+    if (Boolean(detail.stale) !== stale) { detail.stale = stale; changed = true; }
+    if (servers[id] && Boolean(servers[id].stale) !== stale) {
+      servers[id].stale = stale;
+      changed = true;
+    }
+  });
+  if (!changed) return;
+  renderTabs();
+  if (current === OVERVIEW_ID) renderFleetOverview();
+  else if (cache[current]) renderDashboard(cache[current], { loadResources: false });
+}
+
 async function refreshServerSummary(options = {}) {
   const version = ++summaryRequestVersion;
   const payload = await apiFetchJson('/api/servers', options);
   if ((options.signal && options.signal.aborted) || version < summaryAppliedVersion) return false;
+  const receivedAt = Date.now();
+  Object.values(payload).forEach(server => { if (server) server._clientReceivedAt = receivedAt; });
   servers = payload;
   summaryAppliedVersion = version;
   return true;
@@ -611,6 +693,7 @@ function storeServerDetail(targetId, data, expectedVersion) {
   if (Number.isInteger(watermark) && Number.isInteger(previousWatermark) && watermark < previousWatermark) return false;
   const version = detailResponseVersions.get(targetId) || 0;
   if (expectedVersion !== undefined && expectedVersion !== version) return false;
+  data._clientReceivedAt = Date.now();
   cache[targetId] = data;
   detailResponseVersions.set(targetId, version + 1);
   return true;
@@ -683,7 +766,7 @@ async function performNodeRefresh(targetId) {
   } finally {
     probing.delete(targetId);
     const button = document.getElementById('probeBtn-' + targetId);
-    if (button) { button.disabled = false; button.textContent = '↻ 重新探测连接'; }
+    if (button) { button.disabled = false; button.textContent = cache[targetId] && cache[targetId].status === 'offline' ? '↻ 重新探测连接' : '↻ 立即探测'; }
   }
 }
 
@@ -754,7 +837,7 @@ function switchServer(id) {
 function tabBadgeInfo(s) {
   if (s.status === 'offline') return { cls: 'off', text: '离线' };
   if (s.status !== 'online') return { cls: '', text: '...' };
-  if (s.stale) return { cls: '', text: '数据过期' };
+  if (s.stale) return { cls: 'stale', text: '数据过期' };
   if (!s.gpu_total) return { cls: '', text: '无GPU' };
   const gpus = s.gpus_brief || [];
   if (gpus.length < s.gpu_total || gpus.some(g => gpuStatusInfo(g).cls === 'unknown')) {
@@ -780,7 +863,7 @@ function renderTabs() {
         </button>`
       : '';
     const buttonsHTML = entries.map(([id, s]) => {
-      const st = s.status === 'online' ? 'online' : s.status === 'loading' ? 'loading' : 'offline';
+      const st = s.status === 'online' ? (s.stale ? 'stale' : 'online') : s.status === 'loading' ? 'loading' : 'offline';
       const bi = tabBadgeInfo(s);
       return `<button class="server-tab ripple-btn ${id === current ? 'active' : ''}" data-sid="${esc(id)}" data-switch-server="${esc(id)}">
         <span class="status-dot ${st}" id="tab-dot-${esc(id)}"></span>
@@ -795,10 +878,13 @@ function renderTabs() {
       if (ovBtn) ovBtn.classList.toggle('active', current === OVERVIEW_ID);
       const ovBadge = document.getElementById('tab-badge-overview');
       if (ovBadge) {
-        const totalFree = entries.reduce((acc, [, s]) => acc + (s.status === 'online' ? (s.gpu_free || 0) : 0), 0);
-        const totalGpus = entries.reduce((acc, [, s]) => acc + (s.status === 'online' ? (s.gpu_total || 0) : 0), 0);
-        ovBadge.className = `tab-gpu-badge ${totalFree > 0 ? 'has-free' : totalGpus > 0 ? 'full' : ''}`;
-        ovBadge.textContent = totalGpus > 0 ? `${totalFree}/${totalGpus} 卡闲` : `${entries.length} 节点`;
+        const currentEntries = entries.filter(([, server]) => server.status === 'online' && !server.stale);
+        const staleCount = entries.filter(([, server]) => server.status === 'online' && server.stale).length;
+        const totalFree = currentEntries.reduce((acc, [, server]) => acc + (server.gpu_free || 0), 0);
+        const totalGpus = currentEntries.reduce((acc, [, server]) => acc + (server.gpu_total || 0), 0);
+        ovBadge.className = `tab-gpu-badge ${staleCount ? 'stale' : totalFree > 0 ? 'has-free' : totalGpus > 0 ? 'full' : ''}`;
+        ovBadge.textContent = totalGpus > 0 ? `${totalFree}/${totalGpus} 卡闲${staleCount ? ' · 过期' : ''}`
+          : staleCount ? '数据过期' : `${entries.length} 节点`;
       }
     }
     entries.forEach(([id, s]) => {
@@ -807,7 +893,7 @@ function renderTabs() {
       const badge = document.getElementById(`tab-badge-${id}`);
       if (btn) btn.classList.toggle('active', id === current);
       if (dot) {
-        const st = s.status === 'online' ? 'online' : s.status === 'loading' ? 'loading' : 'offline';
+        const st = s.status === 'online' ? (s.stale ? 'stale' : 'online') : s.status === 'loading' ? 'loading' : 'offline';
         dot.className = `status-dot ${st}`;
       }
       if (badge) {
@@ -839,6 +925,13 @@ function freeBarColor(freePct) {
   return freePct > 40 ? 'var(--grad-s)' : freePct > 0 ? 'var(--grad-w)' : 'var(--grad-d)';
 }
 
+function gpuOccupancyText(gpu) {
+  if (gpu.stale || gpu.allocation_state === 'unknown') return '状态未知';
+  if (gpu.proc_users && gpu.proc_users.length) return gpu.proc_users.join(', ');
+  if (gpu.free || gpu.allocation_state === 'free') return '空闲可抢占';
+  return gpu.allocation_state === 'busy' ? '有任务占用' : '占用情况未知';
+}
+
 function freeGpuIds(gpus) {
   return (gpus || []).filter(g => g.free && !g.stale && g.allocation_state !== 'unknown'
     && g.utilization_valid !== false && g.memory_valid !== false).map(g => g.index);
@@ -854,7 +947,7 @@ function freeGpuButtonHTML(gpus, compact = false) {
 }
 
 
-const OVERVIEW_HOT_TEMP = 80;
+const OVERVIEW_HOT_TEMP = GPU_TEMP_THRESHOLD;
 
 function fmtEventClock(ts) {
   if (!ts) return '';
@@ -869,8 +962,9 @@ function fleetAggregates(entries) {
     memValid: 0, rxValid: 0, txValid: 0, gpuMemValid: 0, tempValid: 0, gpuTotal: 0,
   };
   entries.forEach(([id, s]) => {
-    result.gpuTotal += (s.gpus_brief || []).length;
-    if (!s || s.status !== 'online' || s.stale) return;
+    if (!s) return;
+    if (s.status === 'online') result.gpuTotal += (s.gpus_brief || []).length;
+    if (s.status !== 'online' || s.stale) return;
     if (s.mem_percent_valid !== false && metricValue(s.mem_total) > 0
         && metricValue(s.mem_used) !== null && Number(s.mem_used) <= Number(s.mem_total)) {
       result.memUsed += Number(s.mem_used); result.memTotal += Number(s.mem_total); result.memValid++;
@@ -883,7 +977,7 @@ function fleetAggregates(entries) {
         result.gpuMemUsed += Number(g.memory_used); result.gpuMemTotal += Number(g.memory_total); result.gpuMemValid++;
       }
       if (metricValue(g.temperature) !== null) result.tempValid++;
-      if (g.temperature !== null && g.temperature !== undefined
+      if (metricValue(g.temperature, g.temperature_valid) !== null
           && Number(g.temperature) > OVERVIEW_HOT_TEMP) {
         result.hot += 1;
         result.hotNames.push(`${id} GPU${g.index}`);
@@ -894,12 +988,14 @@ function fleetAggregates(entries) {
           mem: Number(g.memory_used) || 0, total: Number(g.memory_total) || 0,
         });
       }
-      (g.proc_users || []).forEach(raw => {
-        const u = String(raw || '').trim();
-        if (!u) return;
+      const owners = Object.entries(g.user_memory_mib || {});
+      owners.forEach(([u, raw]) => {
+        if (!u || u === 'unknown') return;
         if (!result.users[u]) result.users[u] = { name: u, cards: 0, mem: 0 };
         result.users[u].cards += 1;
-        if (gpuMemoryPercent(g) !== null) result.users[u].mem += Number(g.memory_used);
+        const memory = metricValue(raw);
+        if (memory === null || result.users[u].mem === null) result.users[u].mem = null;
+        else result.users[u].mem += memory;
       });
     });
   });
@@ -907,15 +1003,21 @@ function fleetAggregates(entries) {
   result.gpuMemPct = result.gpuMemValid ? Math.round(result.gpuMemUsed / result.gpuMemTotal * 100) : null;
   if (!result.rxValid) result.rx = null;
   if (!result.txValid) result.tx = null;
-  result.rank = Object.values(result.users).sort(
-    (a, b) => b.mem - a.mem || b.cards - a.cards || a.name.localeCompare(b.name)
-  );
+  result.rank = Object.values(result.users).sort((a, b) => {
+    if (a.mem === null || b.mem === null) {
+      if (a.mem === null && b.mem !== null) return 1;
+      if (b.mem === null && a.mem !== null) return -1;
+    }
+    return (b.mem || 0) - (a.mem || 0) || b.cards - a.cards || a.name.localeCompare(b.name);
+  });
   return result;
 }
 
-function freeGpuPoolHTML(cards) {
+function freeGpuPoolHTML(cards, stateUnknown = false) {
   if (!cards.length) {
-    return emptyStateHTML('暂无空闲 GPU', '所有在线显卡当前都有计算任务或显存占用');
+    return stateUnknown
+      ? emptyStateHTML('空闲 GPU 状态未知', '没有有效的在线节点采样，暂时无法确认空闲卡')
+      : emptyStateHTML('暂无可确认空闲 GPU', '在线节点的显卡已占用，或节点数据已过期，暂时无法安全分配');
   }
   const byNode = new Map();
   cards.forEach(c => {
@@ -939,16 +1041,18 @@ function freeGpuPoolHTML(cards) {
   return `<div class="fleet-insight-list">${rows}</div>`;
 }
 
-function userOccupancyHTML(rank) {
+function userOccupancyHTML(rank, hasFreshOnline = true, staleOnlineCount = 0) {
   if (!rank.length) {
+    if (!hasFreshOnline) return emptyStateHTML('GPU 占用未知', '没有有效的在线节点采样，无法确认任务状态');
+    if (staleOnlineCount) return emptyStateHTML('有效节点暂无 GPU 占用', `${staleOnlineCount} 台节点数据已过期，任务状态未知`);
     return emptyStateHTML('暂无 GPU 占用', '在线节点当前没有 GPU 计算进程');
   }
-  const max = rank[0].mem || 1;
+  const max = Math.max(1, ...rank.map(user => Number.isFinite(user.mem) ? user.mem : 0));
   return `<div class="fleet-insight-list">${rank.slice(0, 6).map(u => {
-    const pct = max > 0 ? Math.max(4, Math.round(u.mem / max * 100)) : 4;
+    const pct = Number.isFinite(u.mem) ? Math.max(4, Math.round(u.mem / max * 100)) : 4;
     return `<div class="fleet-insight-row">
       <span>${esc(u.name)} <span class="fleet-user-cards">${u.cards} 卡</span></span>
-      <span class="mono">${fmtMiB(u.mem)}</span>
+      <span class="mono">${Number.isFinite(u.mem) ? fmtMiB(u.mem) : '未知'}</span>
       <div class="fleet-user-bar"><i style="width:${pct}%;background:var(--grad-gpu)"></i></div>
     </div>`;
   }).join('')}</div>`;
@@ -981,23 +1085,52 @@ function renderFleetOverview() {
   }
 
   const sig = 'fleet|' + entries.map(([id, s]) =>
-    `${id}:${s.status}:${Boolean(s.stale)}:${(s.gpus_brief || []).map(g => g.index).join(',')}:${s.error || ''}:${probing.has(id) ? 1 : 0}`
+    `${id}:${s.status}:${(s.gpus_brief || []).map(g => g.index).join(',')}:${s.error || ''}:${probing.has(id) ? 1 : 0}`
   ).join('|');
   const onlineEntries = entries.filter(([, s]) => s.status === 'online' && !s.stale);
+  const staleOnlineCount = entries.filter(([, s]) => s.status === 'online' && s.stale).length;
+  const loadingCount = entries.filter(([, s]) => s.status === 'loading').length;
+  const hasFreshOnline = onlineEntries.length > 0;
+  const unknownNodeCount = staleOnlineCount + loadingCount;
+  const unresolvedOnly = !hasFreshOnline && unknownNodeCount > 0;
+  const coverageNote = [
+    staleOnlineCount ? `${staleOnlineCount} \u53f0\u8fc7\u671f` : '',
+    loadingCount ? `${loadingCount} \u53f0\u8fde\u63a5\u4e2d` : '',
+  ].filter(Boolean).join('，');
+  const coverageSuffix = coverageNote ? ` · ${coverageNote}` : '';
   const totalFree = onlineEntries.reduce((a, [, s]) => a + (s.gpu_free || 0), 0);
   const totalGpus = onlineEntries.reduce((a, [, s]) => a + (s.gpu_total || 0), 0);
   const totalUsers = onlineEntries.reduce((a, [, s]) => a + (s.users_count || 0), 0);
+  const gpuFreeText = unresolvedOnly ? '未知' : totalFree;
+  const gpuTotalText = unresolvedOnly || !hasFreshOnline ? '未知' : totalGpus;
+  const onlineCountUnknown = !onlineEntries.length && unknownNodeCount > 0;
+  const onlineCountText = onlineCountUnknown ? '未知' : onlineEntries.length;
+  const usersUnknown = !hasFreshOnline;
+  const usersCountText = usersUnknown ? '未知' : totalUsers;
+  const hotCountText = value => value.tempValid ? value.hot : '未知';
   const cpuValues = onlineEntries.map(([, s]) => metricValue(s.cpu_usage, s.cpu_usage_valid));
   const cpuMean = meanMetric(cpuValues);
   const avgCpu = cpuMean === null ? null : Number(cpuMean.toFixed(1));
-  const freePct = totalGpus ? Math.round(totalFree / totalGpus * 100) : 0;
+  const freePct = totalGpus ? Math.round(totalFree / totalGpus * 100) : null;
   const agg = fleetAggregates(entries);
   const temperatureCoverage = agg.tempValid + '/' + agg.gpuTotal + ' 张温度有效 · '
-    + (agg.hot ? agg.hotNames.join(' · ') + ' · ≥' + OVERVIEW_HOT_TEMP + '°C'
-      : agg.tempValid ? '已测显卡未超温' : '温度状态未知');
-  const memoryCoverage = '内存 ' + percentText(agg.memPct) + '（' + agg.memValid + '/' + entries.length + ' 台有效）';
+    + (agg.hot ? agg.hotNames.join(' · ') + ' · >' + OVERVIEW_HOT_TEMP + '°C'
+      : agg.tempValid ? '已测显卡未超温' : '温度状态未知') + coverageSuffix;
+  const gpuMemoryTotals = agg.gpuMemValid ? `${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)}` : '未知 / 未知';
+  const memoryCoverage = '内存 ' + percentText(agg.memPct) + '（' + agg.memValid + '/' + entries.length + ' 台有效）' + coverageSuffix;
   const networkCoverage = '有效在线节点合计 · 下行 ' + agg.rxValid + '/' + entries.length
-    + ' 台有效 / 上行 ' + agg.txValid + '/' + entries.length + ' 台有效';
+    + ' 台有效 / 上行 ' + agg.txValid + '/' + entries.length + ' 台有效' + coverageSuffix;
+  const cpuValidCount = cpuValues.filter(v => v !== null).length;
+  const cpuCoverage = `CPU 有效 ${cpuValidCount}/${entries.length}${coverageSuffix}`;
+  const onlineSummary = onlineCountUnknown ? `${coverageNote}，在线状态未知`
+    : `已确认在线 ${onlineEntries.length} 台${coverageSuffix}`;
+  const gpuSummary = unresolvedOnly ? `${coverageNote}，空闲卡数未知`
+    : totalGpus ? `有效节点空闲 ${totalFree}/${totalGpus} 张${coverageSuffix}`
+      : hasFreshOnline ? `有效节点 ${onlineEntries.length} 台未检测到 GPU${coverageSuffix}` : '当前没有可确认的在线 GPU';
+  const usersSummary = usersUnknown
+    ? coverageNote ? `${coverageNote}，会话数未知` : '\u65e0\u6709\u6548\u5728\u7ebf\u8282\u70b9\uff0c\u4f1a\u8bdd\u6570\u672a\u77e5'
+    : `有效节点会话 ${totalUsers}${coverageSuffix}`;
+  const rankCoverage = coverageNote || (usersUnknown ? '数据未知' : `${onlineEntries.length} 台有效`);
 
   if (lastViewSig !== sig) {
     lastViewSig = sig;
@@ -1005,27 +1138,27 @@ function renderFleetOverview() {
       <div class="metrics-grid">
         <div class="card metric-card theme-gpu anim-enter" style="--stagger:0">
           <div class="metric-top"><span class="metric-label">集群空闲 GPU</span><span class="metric-icon-box ic-amber">${ICONS.gpu}</span></div>
-          <div class="metric-value num"><span id="fl-gpu-free">${totalFree}</span> <span style="font-size:.95rem;font-weight:600;color:var(--text2)">/ <span id="fl-gpu-total">${totalGpus}</span> 张可用</span></div>
-          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-gpu-bar" style="width:${freePct}%;background:${freeBarColor(freePct)}"></div></div>
-          <div class="metric-sub">全网实时可分配计算卡 (${freePct}% 空闲)</div>
+          <div class="metric-value num"><span id="fl-gpu-free">${gpuFreeText}</span> <span style="font-size:.95rem;font-weight:600;color:var(--text2)">/ <span id="fl-gpu-total">${gpuTotalText}</span> 张可用</span></div>
+          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-gpu-bar" style="width:${clampPct(freePct)}%;background:${freePct === null ? 'var(--text3)' : freeBarColor(freePct)}"></div></div>
+          <div class="metric-sub" id="fl-gpu-summary-sub">${esc(gpuSummary)}</div>
         </div>
         <div class="card metric-card theme-cpu anim-enter" style="--stagger:1">
           <div class="metric-top"><span class="metric-label">在线节点</span><span class="metric-icon-box ic-indigo">${ICONS.host}</span></div>
-          <div class="metric-value num"><span id="fl-online-cnt">${onlineEntries.length}</span> <span style="font-size:.95rem;font-weight:600;color:var(--text2)">/ ${entries.length} 台</span></div>
-          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-online-bar" style="width:${Math.round(onlineEntries.length / entries.length * 100)}%;background:var(--grad-cpu)"></div></div>
-          <div class="metric-sub">集群节点在线连通状态</div>
+          <div class="metric-value num"><span id="fl-online-cnt">${onlineCountText}</span> <span style="font-size:.95rem;font-weight:600;color:var(--text2)">/ ${entries.length} 台</span></div>
+          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-online-bar" style="width:${Math.round(onlineEntries.length / entries.length * 100)}%;background:${onlineCountUnknown ? 'var(--text3)' : 'var(--grad-cpu)'}"></div></div>
+          <div class="metric-sub" id="fl-online-sub">${esc(onlineSummary)}</div>
         </div>
         <div class="card metric-card theme-mem anim-enter" style="--stagger:2">
           <div class="metric-top"><span class="metric-label">节点平均 CPU</span><span class="metric-icon-box ic-emerald">${ICONS.cpu}</span></div>
           <div class="metric-value num" id="fl-avg-cpu">${percentText(avgCpu)}</div>
           <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-cpu-bar" style="width:${clampPct(avgCpu)}%;background:${avgCpu === null ? 'var(--text3)' : 'var(--grad-mem)'}"></div></div>
-          <div class="metric-sub" id="fl-cpu-coverage">${cpuValues.filter(v => v !== null).length}/${entries.length} 台节点 CPU 指标有效</div>
+          <div class="metric-sub" id="fl-cpu-coverage">${esc(cpuCoverage)}</div>
         </div>
         <div class="card metric-card theme-load anim-enter" style="--stagger:3">
           <div class="metric-top"><span class="metric-label">活跃终端会话</span><span class="metric-icon-box ic-sky">${ICONS.users}</span></div>
-          <div class="metric-value num" id="fl-users-cnt">${totalUsers}</div>
-          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-users-bar" style="width:${Math.min(100, totalUsers * 10)}%;background:var(--grad-load)"></div></div>
-          <div class="metric-sub">集群当前登录会话总数</div>
+          <div class="metric-value num" id="fl-users-cnt">${usersCountText}</div>
+          <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-users-bar" style="width:${usersUnknown ? 0 : Math.min(100, totalUsers * 10)}%;background:${usersUnknown ? 'var(--text3)' : 'var(--grad-load)'}"></div></div>
+          <div class="metric-sub" id="fl-users-sub">${esc(usersSummary)}</div>
         </div>
       </div>
       <div class="metrics-grid metrics-grid-sub anim-enter" style="--stagger:4">
@@ -1033,7 +1166,7 @@ function renderFleetOverview() {
           <div class="metric-top"><span class="metric-label">集群显存水位</span><span class="metric-icon-box ic-amber">${ICONS.mem}</span></div>
           <div class="metric-value num" id="fl-vram-val">${percentText(agg.gpuMemPct)}</div>
           <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-vram-bar" style="width:${clampPct(agg.gpuMemPct)}%;background:${agg.gpuMemPct === null ? 'var(--text3)' : grad(agg.gpuMemPct)}"></div></div>
-          <div class="metric-sub num" id="fl-vram-sub">${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}</div>
+          <div class="metric-sub num" id="fl-vram-sub">${gpuMemoryTotals} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}</div>
         </div>
         <div class="card metric-card theme-load anim-enter" style="--stagger:5">
           <div class="metric-top"><span class="metric-label">集群网络吞吐</span><span class="metric-icon-box ic-sky">${ICONS.link}</span></div>
@@ -1042,7 +1175,7 @@ function renderFleetOverview() {
         </div>
         <div class="card metric-card theme-cpu anim-enter" style="--stagger:6">
           <div class="metric-top"><span class="metric-label">高温 GPU</span><span class="metric-icon-box ic-amber">${ICONS.temp}</span></div>
-          <div class="metric-value num" id="fl-hot-val">${agg.hot}</div>
+          <div class="metric-value num" id="fl-hot-val">${hotCountText(agg)}</div>
           <div class="metric-sub" id="fl-hot-sub">${esc(temperatureCoverage)}</div>
         </div>
       </div>
@@ -1057,17 +1190,17 @@ function renderFleetOverview() {
       <div class="section anim-enter" style="--stagger:8">
         <div class="section-head">
           <h2 class="section-title"><span class="section-icon">${ICONS.gpu}</span>资源分配速览</h2>
-          <span class="count-pill num" id="fl-free-count">${agg.freeCards.length} 张空闲</span>
+          <span class="count-pill num" id="fl-free-count">${unresolvedOnly ? '空闲数未知' : `${agg.freeCards.length} 张空闲${coverageSuffix}`}</span>
           <span class="section-line"></span>
         </div>
         <div class="fleet-insight-grid">
           <div class="card fleet-insight-card">
             <div class="fleet-insight-head"><span class="fleet-insight-title">空闲卡池 · 可直接抢占</span></div>
-            <div id="fl-free-pool">${freeGpuPoolHTML(agg.freeCards)}</div>
+            <div id="fl-free-pool">${freeGpuPoolHTML(agg.freeCards, unresolvedOnly)}</div>
           </div>
           <div class="card fleet-insight-card">
-            <div class="fleet-insight-head"><span class="fleet-insight-title">用户占用排行</span><span class="count-pill">按显存估算</span></div>
-            <div id="fl-user-rank">${userOccupancyHTML(agg.rank)}</div>
+            <div class="fleet-insight-head"><span class="fleet-insight-title">用户占用排行</span><span class="count-pill" id="fl-user-rank-coverage">${esc(rankCoverage)}</span></div>
+            <div id="fl-user-rank">${userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount)}</div>
           </div>
         </div>
       </div>
@@ -1081,37 +1214,59 @@ function renderFleetOverview() {
     `;
     refreshEvents();
   } else {
-    setText('fl-gpu-free', totalFree);
-    setText('fl-gpu-total', totalGpus);
-    setBar('fl-gpu-bar', freePct, freeBarColor(freePct));
-    setText('fl-online-cnt', onlineEntries.length);
-    setBar('fl-online-bar', Math.round(onlineEntries.length / entries.length * 100), 'var(--grad-cpu)');
+    setText('fl-gpu-free', gpuFreeText);
+    setText('fl-gpu-total', gpuTotalText);
+    setBar('fl-gpu-bar', freePct, freePct === null ? 'var(--text3)' : freeBarColor(freePct));
+    setText('fl-gpu-summary-sub', gpuSummary);
+    setText('fl-online-cnt', onlineCountText);
+    setText('fl-online-sub', onlineSummary);
+    setBar('fl-online-bar', onlineCountUnknown ? null : Math.round(onlineEntries.length / entries.length * 100), onlineCountUnknown ? 'var(--text3)' : 'var(--grad-cpu)');
     setText('fl-avg-cpu', percentText(avgCpu));
-    setText('fl-cpu-coverage', `${cpuValues.filter(v => v !== null).length}/${entries.length} 台节点 CPU 指标有效`);
+    setText('fl-cpu-coverage', cpuCoverage);
     setBar('fl-cpu-bar', clampPct(avgCpu), avgCpu === null ? 'var(--text3)' : 'var(--grad-mem)');
-    setText('fl-users-cnt', totalUsers);
-    setBar('fl-users-bar', Math.min(100, totalUsers * 10), 'var(--grad-load)');
+    setText('fl-users-cnt', usersCountText);
+    setText('fl-users-sub', usersSummary);
+    setBar('fl-users-bar', usersUnknown ? null : Math.min(100, totalUsers * 10), usersUnknown ? 'var(--text3)' : 'var(--grad-load)');
     setText('fl-vram-val', percentText(agg.gpuMemPct));
     setBar('fl-vram-bar', agg.gpuMemPct, agg.gpuMemPct === null ? 'var(--text3)' : grad(agg.gpuMemPct));
-    setText('fl-vram-sub', `${fmtMiB(agg.gpuMemUsed)} / ${fmtMiB(agg.gpuMemTotal)} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}`);
+    setText('fl-vram-sub', `${gpuMemoryTotals} · ${agg.gpuMemValid}/${agg.gpuTotal} 张显存有效 · ${memoryCoverage}`);
     setHTMLIfChanged('fl-band-val', bandFlowHTML(agg.rx, agg.tx));
     setText('fl-band-sub', networkCoverage);
-    setText('fl-hot-val', agg.hot);
+    setText('fl-hot-val', hotCountText(agg));
     setText('fl-hot-sub', temperatureCoverage);
-    setText('fl-free-count', `${agg.freeCards.length} 张空闲`);
-    setHTMLIfChanged('fl-free-pool', freeGpuPoolHTML(agg.freeCards));
-    setHTMLIfChanged('fl-user-rank', userOccupancyHTML(agg.rank));
+    setText('fl-free-count', unresolvedOnly ? '空闲数未知' : `${agg.freeCards.length} 张空闲${coverageSuffix}`);
+    setHTMLIfChanged('fl-free-pool', freeGpuPoolHTML(agg.freeCards, unresolvedOnly));
+    setText('fl-user-rank-coverage', rankCoverage);
+    setHTMLIfChanged('fl-user-rank', userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount));
     patchFleetOverview(entries);
   }
 }
 
 function patchFleetOverview(entries) {
   entries.forEach(([id, s]) => {
+    const dot = document.getElementById(`fl-dot-${id}`);
+    if (dot) dot.className = `status-dot ${s.status === 'online' ? (s.stale ? 'stale' : 'online') : s.status === 'loading' ? 'loading' : 'offline'}`;
     if (s.status === 'offline') {
       setText(`fl-ts-${id}`, `最近检测 ${s.timestamp || '--:--:--'}`);
       return;
     }
     if (s.status !== 'online') return;
+    if (s.stale) {
+      setText(`fl-cpu-${id}`, '未知');
+      setText(`fl-mem-${id}`, '未知');
+      setHTMLIfChanged(`fl-net-${id}`, bandFlowHTML(null, null, true));
+      setText(`fl-foot-info-${id}`, '数据已过期 · 暂不可分配');
+      setText(`fl-ts-${id}`, `数据已过期 · 最近采集 ${s.timestamp || '--:--:--'}`);
+      setHTMLIfChanged(`fl-cuda-wrap-${id}`, '');
+      (s.gpus_brief || []).forEach(g => {
+        const pill = document.getElementById(`fl-gpu-pill-${id}-${g.index}`);
+        if (pill) { pill.className = 'gpu-status-pill unknown'; pill.textContent = '数据过期'; }
+        setText(`fl-gpu-mem-${id}-${g.index}`, '数据已过期');
+        setText(`fl-gpu-meta-${id}-${g.index}`, '状态未知 · 数据已过期');
+        setBar(`fl-gpu-bar-${id}-${g.index}`, null, 'var(--text3)');
+      });
+      return;
+    }
     setText(`fl-cpu-${id}`, percentText(metricValue(s.cpu_usage, s.cpu_usage_valid)), true);
     setText(`fl-mem-${id}`, percentText(metricValue(s.mem_percent, s.mem_percent_valid)), true);
     setHTMLIfChanged(`fl-net-${id}`, bandFlowHTML(s.net_rx_bps, s.net_tx_bps, true));
@@ -1121,7 +1276,7 @@ function patchFleetOverview(entries) {
 
     (s.gpus_brief || []).forEach(g => {
       const mp = gpuMemoryPercent(g);
-      const usersTxt = (g.proc_users || []).length ? g.proc_users.join(', ') : (g.free ? '空闲可抢占' : '低载占用');
+      const usersTxt = gpuOccupancyText({ ...g, stale: s.stale });
       const pillCls = gpuStatusInfo({...g, stale:s.stale}).cls;
       const pillTxt = pillCls === 'unknown' ? '未知' : g.free ? '空闲' : percentText(g.utilization);
       const pillEl = document.getElementById(`fl-gpu-pill-${id}-${g.index}`);
@@ -1163,11 +1318,14 @@ function fleetCardHTML(id, s, idx, animate = true) {
     </div>`;
   }
 
-  const gpus = (s.gpus_brief || []).map(g => ({...g,stale:Boolean(s.stale),free:s.stale ? false : g.free}));
+  const gpus = (s.gpus_brief || []).map(g => s.stale
+    ? ({ ...g, stale: true, free: false, allocation_state: 'unknown', utilization: null,
+        utilization_valid: false, memory_used: null, memory_total: null, memory_valid: false, temperature: null })
+    : ({ ...g, stale: false }));
   const gpusHtml = gpus.length
     ? gpus.map(g => {
         const mp = gpuMemoryPercent(g);
-        const usersTxt = (g.proc_users || []).length ? g.proc_users.join(', ') : (g.free ? '空闲可抢占' : '低载占用');
+        const usersTxt = gpuOccupancyText({ ...g, stale: s.stale });
         const pillCls = gpuStatusInfo(g).cls;
         const pillTxt = pillCls === 'unknown' ? '未知' : g.free ? '空闲' : percentText(g.utilization);
         return `<div class="fleet-gpu-row">
@@ -1181,16 +1339,17 @@ function fleetCardHTML(id, s, idx, animate = true) {
           <div class="pbar" style="height:6px"><div class="pbar-fill" id="fl-gpu-bar-${esc(id)}-${g.index}" style="width:${clampPct(mp)}%;background:${mp === null ? 'var(--text3)' : grad(mp)}"></div></div>
           <div class="fleet-gpu-top" style="font-size:.72rem;color:var(--text2)">
             <span class="mono" id="fl-gpu-mem-${esc(id)}-${g.index}">${gpuMemoryText(g)}</span>
-            <span id="fl-gpu-meta-${esc(id)}-${g.index}">${g.temperature === null ? 'N/A' : g.temperature + '°C'} · ${esc(usersTxt)}</span>
+            <span id="fl-gpu-meta-${esc(id)}-${g.index}">${s.stale ? '状态未知 · 数据已过期' : `${g.temperature === null ? 'N/A' : g.temperature + '°C'} · ${esc(usersTxt)}`}</span>
           </div>
         </div>`;
       }).join('')
-    : emptyStateHTML('未检测到 NVIDIA GPU', '该节点没有可用的 NVIDIA 显卡或驱动未就绪');
+    : s.stale ? emptyStateHTML('GPU 状态未知', '节点数据已过期，暂时无法确认显卡状态')
+      : emptyStateHTML('未检测到 NVIDIA GPU', '该节点没有可用的 NVIDIA 显卡或驱动未就绪');
 
   return `<div class="card fleet-card${animCls}" id="fl-card-${esc(id)}"${animStyle}>
     <div class="fleet-head">
       <div class="fleet-head-left">
-        <span class="status-dot online"></span>
+        <span class="status-dot ${s.stale ? 'stale' : 'online'}" id="fl-dot-${esc(id)}"></span>
         <span class="fleet-head-title">${esc(s.name)}</span>
         <span class="mono copyable" style="font-size:.73rem;color:var(--text3)" data-copy="${esc(s.host)}" data-copy-label="IP">${esc(s.host)}</span>
       </div>
@@ -1200,23 +1359,40 @@ function fleetCardHTML(id, s, idx, animate = true) {
       </div>
     </div>
     <div class="fleet-stats-row">
-      <div class="fleet-mini-stat"><div class="lbl">CPU</div><div class="val num" id="fl-cpu-${esc(id)}">${percentText(metricValue(s.cpu_usage, s.cpu_usage_valid))}</div></div>
-      <div class="fleet-mini-stat"><div class="lbl">内存</div><div class="val num" id="fl-mem-${esc(id)}">${percentText(metricValue(s.mem_percent, s.mem_percent_valid))}</div></div>
-      <div class="fleet-mini-stat"><div class="lbl">网络 I/O</div><div class="val num" id="fl-net-${esc(id)}">${bandFlowHTML(s.net_rx_bps, s.net_tx_bps, true)}</div></div>
+      <div class="fleet-mini-stat"><div class="lbl">CPU</div><div class="val num" id="fl-cpu-${esc(id)}">${s.stale ? '未知' : percentText(metricValue(s.cpu_usage, s.cpu_usage_valid))}</div></div>
+      <div class="fleet-mini-stat"><div class="lbl">内存</div><div class="val num" id="fl-mem-${esc(id)}">${s.stale ? '未知' : percentText(metricValue(s.mem_percent, s.mem_percent_valid))}</div></div>
+      <div class="fleet-mini-stat"><div class="lbl">网络 I/O</div><div class="val num" id="fl-net-${esc(id)}">${bandFlowHTML(s.stale ? null : s.net_rx_bps, s.stale ? null : s.net_tx_bps, true)}</div></div>
     </div>
     <div class="fleet-gpus">${gpusHtml}</div>
     <div class="fleet-foot">
-      <span id="fl-foot-info-${esc(id)}">空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}</span>
+      <span id="fl-foot-info-${esc(id)}">${s.stale ? '数据已过期 · 暂不可分配' : `空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}`}</span>
       <span class="mono" id="fl-ts-${esc(id)}">${s.stale ? '数据已过期 · ' : '采集于 '}${esc(s.timestamp)}</span>
     </div>
   </div>`;
 }
 
 /* === SINGLE SERVER DASHBOARD === */
-function renderDashboard(d) {
-  d = { ...d, gpus: (d.gpus || []).map(g => ({ ...g,
-    stale: Boolean(d.stale || g.stale), free: d.stale ? false : g.free,
-    allocation_state: d.stale ? 'unknown' : g.allocation_state })) };
+function renderDashboard(d, options = {}) {
+  const dataExpired = Boolean(d.stale);
+  if (dataExpired) {
+    d = { ...d,
+      cpu: { ...d.cpu, usage: null, usage_valid: false, load_avg: [null, null, null] },
+      memory: { ...d.memory, used: null, percent: null, percent_valid: false },
+      swap: { ...d.swap, used: null, percent: null },
+      disks: (d.disks || []).map(disk => ({ ...disk, used: null, free: null, percent: null })),
+      network: { ...d.network, rx_bps: null, tx_bps: null, rx_valid: false, tx_valid: false },
+      users: [],
+      gpus: (d.gpus || []).map(g => ({ ...g, stale: true, free: false,
+        allocation_state: 'unknown', utilization: null, utilization_valid: false,
+        memory_used: null, memory_total: null, memory_valid: false,
+        temperature: null, temperature_valid: false, fan_speed: null,
+        power_draw: null, power_limit: null, processes: [] }))
+    };
+  } else {
+    d = { ...d, gpus: (d.gpus || []).map(g => ({ ...g,
+      stale: Boolean(g.stale), free: g.stale ? false : g.free,
+      allocation_state: g.stale ? 'unknown' : g.allocation_state })) };
+  }
   const el = document.getElementById('dashboard');
   el.style.transition = 'opacity .18s ease';
 
@@ -1238,7 +1414,7 @@ function renderDashboard(d) {
   }
 
   const disks = getFilteredDisks(d);
-  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
+  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|probe:${probing.has(d.server_id)}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
 
   if (lastViewSig !== viewSig) {
     lastViewSig = viewSig;
@@ -1251,12 +1427,14 @@ function renderDashboard(d) {
       overviewHTML(d) +
       gpuSectionHTML(d) +
       detailGroupHTML('gpu-usage', 'GPU 历史趋势与明细', '', gpuUsageBlock) +
-      detailGroupHTML('users', '在线用户', `${(d.users || []).length} 会话`, `<div id="users-wrap">${usersHTML(d, true)}</div>`) +
+      detailGroupHTML('users', '在线用户', d.stale ? '数据已过期' : `${(d.users || []).length} 会话`, `<div id="users-wrap">${usersHTML(d, true)}</div>`) +
       detailGroupHTML('sys-disk', '系统资源与磁盘', `${disks.length} 分区`, sysAndDiskHTML(d, disks));
     lastUsersStructSig = computeUsersStructSig(d);
     (d.gpus || []).forEach(g => { lastProcSigs[g.index] = computeProcsSig(g.processes); });
-    loadHistory();
-    loadGpuUsage();
+    if (options.loadResources !== false) {
+      loadHistory();
+      loadGpuUsage();
+    }
   } else {
     patchDashboard(d, disks);
   }
@@ -1266,9 +1444,9 @@ function renderDashboard(d) {
 function applyDetailValidity(d) {
   const cpu = metricValue(d.cpu.usage, d.cpu.usage_valid);
   const mem = metricValue(d.memory.percent, d.memory.percent_valid);
-  setText('ov-cpu-val', percentText(cpu));
-  setText('ov-mem-val', percentText(mem));
-  setText('sys-cpu-detail', percentText(cpu));
+  setText('ov-cpu-val', percentText(d.stale ? null : cpu));
+  setText('ov-mem-val', percentText(d.stale ? null : mem));
+  setText('sys-cpu-detail', percentText(d.stale ? null : cpu));
   if (cpu === null) { setBar('ov-cpu-bar', 0, 'var(--text3)'); setBar('sys-cpu-bar', 0, 'var(--text3)'); }
   if (mem === null) {
     setText('ov-mem-sub', '未知'); setText('sys-mem-detail', '未知');
@@ -1276,21 +1454,22 @@ function applyDetailValidity(d) {
   }
   const gpuValues = d.gpus.map(g => metricValue(g.utilization, g.utilization_valid));
   const gpuMean = meanMetric(gpuValues);
-  setText('ov-gpu-avg', '张 · 均载 ' + percentText(gpuMean === null ? null : Math.round(gpuMean)));
-  setText('ov-gpu-sub', gpuValues.filter(v => v !== null).length + '/' + d.gpus.length + ' 张 GPU 指标有效');
+  setText('ov-gpu-avg', '张 · 均载 ' + percentText(d.stale || gpuMean === null ? null : Math.round(gpuMean)));
+  setText('ov-gpu-sub', d.stale ? '数据已过期 · 等待新的采样'
+    : gpuValues.filter(v => v !== null).length + '/' + d.gpus.length + ' 张 GPU 指标有效');
   setBar('ov-gpu-bar', gpuMean, gpuMean === null ? 'var(--text3)' : 'var(--grad-gpu)');
   d.gpus.forEach(g => {
     const util = metricValue(g.utilization, g.utilization_valid);
     const memory = gpuMemoryPercent(g);
-    setText('gpu-gauge-pct-' + g.index, percentText(util));
+    setText('gpu-gauge-pct-' + g.index, percentText(d.stale ? null : util));
     const arc = document.getElementById('gpu-gauge-arc-' + g.index);
-    if (arc && util === null) { arc.setAttribute('stroke', 'var(--text3)'); arc.setAttribute('stroke-dashoffset', 2 * Math.PI * (126 / 2 - 13)); }
-    setText('gpu-mem-text-' + g.index, gpuMemoryText(g));
-    if (memory === null) setBar('gpu-mem-bar-' + g.index, 0, 'var(--text3)');
+    if (arc && (d.stale || util === null)) { arc.setAttribute('stroke', 'var(--text3)'); arc.setAttribute('stroke-dashoffset', 2 * Math.PI * (126 / 2 - 13)); }
+    setText('gpu-mem-text-' + g.index, d.stale ? '数据已过期' : gpuMemoryText(g));
+    if (d.stale || memory === null) setBar('gpu-mem-bar-' + g.index, 0, 'var(--text3)');
   });
   const network = d.network || {};
-  setText('sys-net-rx', fmtRate(metricValue(network.rx_bps, network.rx_valid)));
-  setText('sys-net-tx', fmtRate(metricValue(network.tx_bps, network.tx_valid)));
+  setText('sys-net-rx', fmtRate(d.stale ? null : metricValue(network.rx_bps, network.rx_valid)));
+  setText('sys-net-tx', fmtRate(d.stale ? null : metricValue(network.tx_bps, network.tx_valid)));
   setText('sample-freshness', d.stale ? '数据已过期 · 等待新的采样' : '');
 }
 
@@ -1324,16 +1503,16 @@ function patchDashboard(d, disks) {
   setText('info-ts', d.timestamp || '--:--:--');
 
   // Overview
-  const cpuPct = clampPct(d.cpu.usage);
-  setTextPulse('ov-cpu-val', cpuPct + '%');
-  setBar('ov-cpu-bar', cpuPct, 'var(--grad-cpu)');
-  setText('ov-cpu-sub', `${d.cpu.cores} 核 · ${(d.cpu.model || '').split('@')[0].trim()}`);
+  const cpuPct = d.stale ? null : metricValue(d.cpu.usage, d.cpu.usage_valid);
+  setTextPulse('ov-cpu-val', percentText(cpuPct));
+  setBar('ov-cpu-bar', cpuPct, cpuPct === null ? 'var(--text3)' : 'var(--grad-cpu)');
+  setText('ov-cpu-sub', d.stale ? '数据已过期' : `${d.cpu.cores} 核 · ${(d.cpu.model || '').split('@')[0].trim()}`);
   updateSparkline('ov-cpu-spark', history.map(h => h.cpu), '#6366f1', 100);
 
-  const memPct = clampPct(d.memory.percent);
-  setTextPulse('ov-mem-val', memPct + '%');
-  setBar('ov-mem-bar', memPct, 'var(--grad-mem)');
-  setText('ov-mem-sub', `${fmtB(d.memory.used)} / ${fmtB(d.memory.total)}`);
+  const memPct = d.stale ? null : metricValue(d.memory.percent, d.memory.percent_valid);
+  setTextPulse('ov-mem-val', percentText(memPct));
+  setBar('ov-mem-bar', memPct, memPct === null ? 'var(--text3)' : 'var(--grad-mem)');
+  setText('ov-mem-sub', d.stale ? '数据已过期' : `${fmtB(d.memory.used)} / ${fmtB(d.memory.total)}`);
   updateSparkline('ov-mem-spark', history.map(h => h.mem), '#10b981', 100);
 
   const gpus = d.gpus || [];
@@ -1343,18 +1522,19 @@ function patchDashboard(d, disks) {
   setText('ov-gpu-count', gpus.length);
   setTextPulse('ov-gpu-avg', '张 · 均载 ' + percentText(avgGpu));
   setBar('ov-gpu-bar', avgGpu, avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)');
-  setText('ov-gpu-sub', gpuNames || '未检测到 GPU');
+  setText('ov-gpu-sub', d.stale ? '数据已过期 · 等待新的采样' : gpuNames || '未检测到 GPU');
 
-  const loadStr = d.cpu.load_avg.map(v => Number(v).toFixed(2)).join(' / ');
-  setTextPulse('ov-load-val', loadStr);
-  const loadPct = d.cpu.cores > 0 ? clampPct(Math.round(d.cpu.load_avg[0] / d.cpu.cores * 100)) : 0;
+  const loadStr = d.cpu.load_avg.map(formatLoadAvg).join(' / ');
+  setTextPulse('ov-load-val', d.stale ? '数据已过期' : loadStr);
+  const loadPct = !d.stale && d.cpu.cores > 0 ? clampPct(Math.round(d.cpu.load_avg[0] / d.cpu.cores * 100)) : null;
   setBar('ov-load-bar', loadPct, 'var(--grad-load)');
 
   // GPU Cards
   gpus.forEach(g => {
     const idx = g.index;
-    const util = clampPct(g.utilization);
-    const mp = g.memory_total > 0 ? clampPct(Math.round(g.memory_used / g.memory_total * 100)) : 0;
+    const utilization = metricValue(g.utilization, g.utilization_valid, 0, 100);
+    const util = clampPct(utilization);
+    const mp = gpuMemoryPercent(g);
 
     const arc = document.getElementById(`gpu-gauge-arc-${idx}`);
     if (arc) {
@@ -1376,7 +1556,7 @@ function patchDashboard(d, disks) {
       if (tempEl) { tempEl.textContent = 'N/A'; tempEl.style.color = 'var(--text3)'; }
       setBar(`gpu-temp-bar-${idx}`, 0, 'var(--text3)');
     } else {
-      const tc = g.temperature > 80 ? 'var(--danger)' : g.temperature > 65 ? 'var(--warn)' : 'var(--success)';
+      const tc = g.temperature > GPU_TEMP_THRESHOLD ? 'var(--danger)' : g.temperature > Math.min(65, GPU_TEMP_THRESHOLD) ? 'var(--warn)' : 'var(--success)';
       if (tempEl) { tempEl.textContent = `${g.temperature}°C`; tempEl.style.color = tc; }
       setBar(`gpu-temp-bar-${idx}`, clampPct(Math.round(g.temperature / 95 * 100)), tc);
     }
@@ -1415,9 +1595,9 @@ function patchDashboard(d, disks) {
     const pSig = computeProcsSig(g.processes);
     if (lastProcSigs[idx] !== pSig) {
       lastProcSigs[idx] = pSig;
-      setText(`gpu-proc-count-${idx}`, g.processes.length);
+      setText(`gpu-proc-count-${idx}`, g.stale ? '未知' : g.processes.length);
       const tbody = document.getElementById(`gpu-proc-tbody-${idx}`);
-      if (tbody) tbody.innerHTML = gpuProcRowsHTML(g.processes, idx);
+      if (tbody) tbody.innerHTML = gpuProcRowsHTML(g.processes, idx, g.stale);
     } else {
       g.processes.forEach((p, rowIdx) => {
         setText(`gpu-proc-cpu-${idx}-${p.pid}-${rowIdx}`, `CPU ${Number(p.cpu_percent || 0).toFixed(0)}%`);
@@ -1428,22 +1608,22 @@ function patchDashboard(d, disks) {
 
   // Collapsible group summary counts
   setText('detail-count-sys-disk', `${disks.length} 分区`);
-  setText('detail-count-users', `${(d.users || []).length} 会话`);
+  setText('detail-count-users', d.stale ? '数据已过期' : `${(d.users || []).length} 会话`);
 
   // System Resources & Network
-  setText('sys-cpu-detail', cpuPct.toFixed(1) + '%');
-  setBar('sys-cpu-bar', cpuPct, grad(cpuPct));
+  setText('sys-cpu-detail', d.stale ? '数据已过期' : percentText(cpuPct));
+  setBar('sys-cpu-bar', cpuPct, cpuPct === null ? 'var(--text3)' : grad(cpuPct));
 
-  setText('sys-mem-detail', fmtB(d.memory.used) + ' / ' + fmtB(d.memory.total));
-  setBar('sys-mem-bar', memPct, grad(memPct));
+  setText('sys-mem-detail', d.stale ? '数据已过期' : `${fmtB(d.memory.used)} / ${fmtB(d.memory.total)}`);
+  setBar('sys-mem-bar', memPct, memPct === null ? 'var(--text3)' : grad(memPct));
 
-  const swapPct = clampPct(d.swap.percent);
-  setText('sys-swap-detail', fmtB(d.swap.used) + ' / ' + fmtB(d.swap.total));
-  setBar('sys-swap-bar', swapPct, grad(swapPct));
+  const swapPct = d.stale ? null : metricValue(d.swap.percent);
+  setText('sys-swap-detail', d.stale ? '数据已过期' : `${fmtB(d.swap.used)} / ${fmtB(d.swap.total)}`);
+  setBar('sys-swap-bar', swapPct, swapPct === null ? 'var(--text3)' : grad(swapPct));
 
-  setText('sys-load-1', Number(d.cpu.load_avg[0]).toFixed(2));
-  setText('sys-load-5', Number(d.cpu.load_avg[1]).toFixed(2));
-  setText('sys-load-15', Number(d.cpu.load_avg[2]).toFixed(2));
+  setText('sys-load-1', formatLoadAvg(d.cpu.load_avg[0]));
+  setText('sys-load-5', formatLoadAvg(d.cpu.load_avg[1]));
+  setText('sys-load-15', formatLoadAvg(d.cpu.load_avg[2]));
 
   const net = d.network || {};
   const { series: netSeries, peak: netPeak } = networkHistoryMetrics(history, net);
@@ -1454,11 +1634,11 @@ function patchDashboard(d, disks) {
 
   // Disks
   disks.forEach((dk, i) => {
-    const dp = clampPct(dk.percent);
-    setBar(`disk-bar-${i}`, dp, grad(dp));
+    const dp = d.stale ? null : metricValue(dk.percent);
+    setBar(`disk-bar-${i}`, dp, dp === null ? 'var(--text3)' : grad(dp));
     const detail = document.getElementById(`disk-detail-${i}`);
     if (detail) {
-      detail.innerHTML = `<span>已用 ${fmtB(dk.used)} / ${fmtB(dk.total)}</span><span>可用 ${fmtB(dk.free)} (${dp}%)</span>`;
+      detail.innerHTML = d.stale ? '数据已过期' : `<span>已用 ${fmtB(dk.used)} / ${fmtB(dk.total)}</span><span>可用 ${fmtB(dk.free)} (${dp}%)</span>`;
     }
   });
 
@@ -1676,7 +1856,9 @@ function serverInfoHTML(d) {
       <span class="info-chip mobile-only-ts">🕒 <strong class="mono" id="info-ts">${esc(d.timestamp || '--:--:--')}</strong></span>
     </div>
     <span id="sample-freshness" class="sample-freshness" role="status">${d.stale ? '数据已过期 · 等待新的采样' : ''}</span>
-    <span class="info-uptime-badge">⏱ 运行时间 <span id="info-uptime">${esc(up)}</span></span>
+    <div class="server-info-actions"><span class="info-uptime-badge">⏱ 运行时间 <span id="info-uptime">${esc(up)}</span></span>
+      <button class="probe-btn ripple-btn" id="probeBtn-${esc(d.server_id)}" data-probe-server="${esc(d.server_id)}" ${probing.has(d.server_id) ? 'disabled' : ''}>${probing.has(d.server_id) ? '正在探测...' : '↻ 立即探测'}</button>
+    </div>
   </div>`;
 }
 
@@ -1686,39 +1868,39 @@ function overviewHTML(d) {
   const gpuNames = gpus.map(g => g.name.replace('NVIDIA ', '').replace('GeForce ', '')).join(' + ');
   const gpuMean = meanMetric(gpus.map(g => metricValue(g.utilization, g.utilization_valid)));
   const avgGpu = gpuMean === null ? null : clampPct(Math.round(gpuMean));
-  const loadPct = d.cpu.cores > 0 ? clampPct(Math.round(d.cpu.load_avg[0] / d.cpu.cores * 100)) : 0;
-  const cpuPct = clampPct(d.cpu.usage);
-  const memPct = clampPct(d.memory.percent);
+  const loadPct = !d.stale && d.cpu.cores > 0 ? clampPct(Math.round(d.cpu.load_avg[0] / d.cpu.cores * 100)) : null;
+  const cpuPct = clampPct(metricValue(d.cpu.usage, d.cpu.usage_valid, 0, 100));
+  const memPct = clampPct(metricValue(d.memory.percent, d.memory.percent_valid, 0, 100));
 
   return `<div class="metrics-grid">
     <div class="card metric-card theme-cpu anim-enter" style="--stagger:1">
       <div class="metric-top"><span class="metric-label">CPU 使用率</span><span class="metric-icon-box ic-indigo">${ICONS.cpu}</span></div>
       <div class="metric-val-row">
-        <div class="metric-value num" id="ov-cpu-val">${cpuPct}%</div>
+        <div class="metric-value num" id="ov-cpu-val">${percentText(d.stale ? null : cpuPct)}</div>
         <div class="sparkline-box">${sparklineSVG('ov-cpu-spark', history.map(h => h.cpu), '#6366f1', 100)}</div>
       </div>
-      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-cpu-bar" style="width:${cpuPct}%;background:var(--grad-cpu)"></div></div>
-      <div class="metric-sub" id="ov-cpu-sub">${d.cpu.cores} 核 · ${esc((d.cpu.model || '').split('@')[0].trim())}</div>
+      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-cpu-bar" style="width:${clampPct(cpuPct)}%;background:${d.stale ? 'var(--text3)' : 'var(--grad-cpu)'}"></div></div>
+      <div class="metric-sub" id="ov-cpu-sub">${d.stale ? '数据已过期' : `${d.cpu.cores} 核 · ${esc((d.cpu.model || '').split('@')[0].trim())}`}</div>
     </div>
     <div class="card metric-card theme-mem anim-enter" style="--stagger:2">
       <div class="metric-top"><span class="metric-label">内存使用</span><span class="metric-icon-box ic-emerald">${ICONS.mem}</span></div>
       <div class="metric-val-row">
-        <div class="metric-value num" id="ov-mem-val">${memPct}%</div>
+        <div class="metric-value num" id="ov-mem-val">${percentText(d.stale ? null : memPct)}</div>
         <div class="sparkline-box">${sparklineSVG('ov-mem-spark', history.map(h => h.mem), '#10b981', 100)}</div>
       </div>
-      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-mem-bar" style="width:${memPct}%;background:var(--grad-mem)"></div></div>
-      <div class="metric-sub num" id="ov-mem-sub">${fmtB(d.memory.used)} / ${fmtB(d.memory.total)}</div>
+      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-mem-bar" style="width:${d.stale ? 0 : memPct}%;background:${d.stale ? 'var(--text3)' : 'var(--grad-mem)'}"></div></div>
+      <div class="metric-sub num" id="ov-mem-sub">${d.stale ? '数据已过期' : fmtB(d.memory.used) + ' / ' + fmtB(d.memory.total)}</div>
     </div>
     <div class="card metric-card theme-gpu anim-enter" style="--stagger:3">
       <div class="metric-top"><span class="metric-label">GPU 设备</span><span class="metric-icon-box ic-amber">${ICONS.gpu}</span></div>
-      <div class="metric-value num"><span id="ov-gpu-count">${gpus.length}</span> <span id="ov-gpu-avg" style="font-size:.9rem;font-weight:600;color:var(--text2)">张 · 均载 ${percentText(avgGpu)}</span></div>
-      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-gpu-bar" style="width:${clampPct(avgGpu)}%;background:${avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)'}"></div></div>
+      <div class="metric-value num"><span id="ov-gpu-count">${gpus.length}</span> <span id="ov-gpu-avg" style="font-size:.9rem;font-weight:600;color:var(--text2)">张 · 均载 ${percentText(d.stale ? null : avgGpu)}</span></div>
+      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-gpu-bar" style="width:${d.stale ? 0 : clampPct(avgGpu)}%;background:${d.stale || avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)'}"></div></div>
       <div class="metric-sub" id="ov-gpu-sub">${esc(gpuNames || '未检测到 GPU')}</div>
     </div>
     <div class="card metric-card theme-load anim-enter" style="--stagger:4">
       <div class="metric-top"><span class="metric-label">系统负载均值</span><span class="metric-icon-box ic-sky">${ICONS.load}</span></div>
-      <div class="metric-value-sm mono" id="ov-load-val">${d.cpu.load_avg.map(v => Number(v).toFixed(2)).join(' / ')}</div>
-      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-load-bar" style="width:${loadPct}%;background:var(--grad-load)"></div></div>
+      <div class="metric-value-sm mono" id="ov-load-val">${d.stale ? '数据已过期' : d.cpu.load_avg.map(formatLoadAvg).join(' / ')}</div>
+      <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-load-bar" style="width:${d.stale ? 0 : clampPct(loadPct)}%;background:${d.stale || loadPct === null ? 'var(--text3)' : 'var(--grad-load)'}"></div></div>
       <div class="metric-sub" id="ov-load-sub">1 / 5 / 15 分钟平均负载</div>
     </div>
   </div>`;
@@ -1727,7 +1909,7 @@ function overviewHTML(d) {
 function gpuStatusInfo(g) {
   if (g.stale || g.allocation_state === 'unknown' || g.utilization_valid === false || g.memory_valid === false
       || metricValue(g.utilization) === null || gpuMemoryPercent(g) === null) return { cls: 'unknown', label: g.stale ? '数据已过期' : '状态未知' };
-  if (g.temperature !== null && g.temperature > 80) return { cls: 'hot', label: '高温警戒' };
+  if (g.temperature !== null && g.temperature > GPU_TEMP_THRESHOLD) return { cls: 'hot', label: '高温警戒' };
   return g.free || g.allocation_state === 'free'
     ? { cls: 'idle', label: '空闲待命' } : { cls: 'busy', label: '计算运行中' };
 }
@@ -1757,9 +1939,9 @@ function procTypeBadgeHTML(type) {
   return `<span class="proc-type-pill gfx">${text}</span>`;
 }
 
-function gpuProcRowsHTML(procs, gpuIdx) {
+function gpuProcRowsHTML(procs, gpuIdx, stale = false) {
   if (!procs || procs.length === 0) {
-    return `<tr><td colspan="4">${emptyStateHTML('暂无 GPU 进程', '该卡当前没有运行中的计算或图形任务')}</td></tr>`;
+    return `<tr><td colspan="4">${emptyStateHTML(stale ? '数据已过期' : '暂无 GPU 进程', stale ? 'GPU 进程状态未知，等待新的采样' : '该卡当前没有运行中的计算或图形任务')}</td></tr>`;
   }
   return procs.map((p, rowIdx) => {
     const cmdKey = `gpu-${gpuIdx}-${p.pid}`;
@@ -1772,7 +1954,7 @@ function gpuProcRowsHTML(procs, gpuIdx) {
     return `<tr>
       <td><span class="user-badge ${userColorClass(p.user)}">${esc(p.user)}</span></td>
       <td class="mono"><span class="copyable" title="点击复制 PID" data-copy="${p.pid}" data-copy-label="PID ${p.pid}">${p.pid}</span></td>
-      <td class="mono" style="font-weight:600;color:var(--text);white-space:nowrap">${p.gpu_memory} MiB<div id="gpu-proc-cpu-${gpuIdx}-${p.pid}-${rowIdx}" style="font-size:.67rem;color:var(--text3);font-weight:500">CPU ${Number(p.cpu_percent || 0).toFixed(0)}%</div></td>
+      <td class="mono" style="font-weight:600;color:var(--text);white-space:nowrap">${metricValue(p.gpu_memory) === null ? '未知' : esc(p.gpu_memory) + ' MiB'}<div id="gpu-proc-cpu-${gpuIdx}-${p.pid}-${rowIdx}" style="font-size:.67rem;color:var(--text3);font-weight:500">CPU ${Number(p.cpu_percent || 0).toFixed(0)}%</div></td>
       <td><div class="cmd-wrap">${metaRow}<div class="cmd-cell mono${expCls}" data-cmd-key="${esc(cmdKey)}" title="${esc(p.command)}">${esc(shortCmd(p.command))}</div></div></td>
     </tr>`;
   }).join('');
@@ -1784,16 +1966,16 @@ function gpuCardHTML(g, arrIdx, history = [], pollInterval = 1) {
   const st = gpuStatusInfo(g);
 
   const hasTemp = g.temperature !== null && g.temperature !== undefined;
-  const tc = !hasTemp ? 'var(--text3)' : g.temperature > 80 ? 'var(--danger)' : g.temperature > 65 ? 'var(--warn)' : 'var(--success)';
-  const tempText = hasTemp ? `${g.temperature}°C` : 'N/A';
+  const tc = !hasTemp ? 'var(--text3)' : g.temperature > GPU_TEMP_THRESHOLD ? 'var(--danger)' : g.temperature > Math.min(65, GPU_TEMP_THRESHOLD) ? 'var(--warn)' : 'var(--success)';
+  const tempText = g.stale ? '数据已过期' : hasTemp ? `${g.temperature}°C` : 'N/A';
   const tempPct = hasTemp ? clampPct(Math.round(g.temperature / 95 * 100)) : 0;
 
   const hasFan = g.fan_speed !== null && g.fan_speed !== undefined;
-  const fanText = hasFan ? `${g.fan_speed}%` : 'N/A';
+  const fanText = g.stale ? '数据已过期' : hasFan ? `${g.fan_speed}%` : 'N/A';
   const fanPct = hasFan ? clampPct(g.fan_speed) : 0;
 
   const hasPwr = g.power_draw !== null && g.power_draw !== undefined;
-  const pwrText = hasPwr ? `${Math.round(g.power_draw)}W / ${g.power_limit ? Math.round(g.power_limit) + 'W' : 'N/A'}` : 'N/A';
+  const pwrText = g.stale ? '数据已过期' : hasPwr ? `${Math.round(g.power_draw)}W / ${g.power_limit ? Math.round(g.power_limit) + 'W' : 'N/A'}` : 'N/A';
   const pwrPct = hasPwr && g.power_limit > 0 ? clampPct(Math.round(g.power_draw / g.power_limit * 100)) : 0;
 
   const gpuHist = history.map(h => {
@@ -1844,10 +2026,10 @@ function gpuCardHTML(g, arrIdx, history = [], pollInterval = 1) {
       <div class="gpu-spark-box" id="gpu-spark-box-${g.index}">${gpuTrendChartSVG(g.index, gpuHist, history.map(h => h.ts ?? h.t ?? ''), pollInterval * 1000)}</div>
     </div>
     <div class="gpu-procs">
-      <h4><span>运行中的 GPU 进程 (<span id="gpu-proc-count-${g.index}">${g.processes.length}</span>)</span><span style="font-weight:500;text-transform:none;letter-spacing:0">点击目录可复制 · 点击命令展开</span></h4>
+      <h4><span>运行中的 GPU 进程 (<span id="gpu-proc-count-${g.index}">${g.stale ? '未知' : g.processes.length}</span>)</span><span style="font-weight:500;text-transform:none;letter-spacing:0">点击目录可复制 · 点击命令展开</span></h4>
       <div class="table-scroll">
         <table class="proc-table"><thead><tr><th>用户</th><th>PID</th><th>显存 / CPU</th><th>任务命令与目录</th></tr></thead>
-        <tbody id="gpu-proc-tbody-${g.index}">${gpuProcRowsHTML(g.processes, g.index)}</tbody></table>
+        <tbody id="gpu-proc-tbody-${g.index}">${gpuProcRowsHTML(g.processes, g.index, g.stale)}</tbody></table>
       </div>
     </div>
   </div>`;
@@ -1857,9 +2039,9 @@ function sysAndDiskHTML(d, disks) {
   const history = d.history || [];
   const net = d.network || {};
   const { series: netSeries, peak: netPeak } = networkHistoryMetrics(history, net);
-  const cpuPct = clampPct(d.cpu.usage);
-  const memPct = clampPct(d.memory.percent);
-  const swapPct = clampPct(d.swap.percent);
+  const cpuPct = d.stale ? null : metricValue(d.cpu.usage, d.cpu.usage_valid);
+  const memPct = d.stale ? null : metricValue(d.memory.percent, d.memory.percent_valid);
+  const swapPct = d.stale ? null : metricValue(d.swap.percent);
 
   const diskHtml = disks.length
     ? disks.map((dk, i) => {
@@ -1869,8 +2051,8 @@ function sysAndDiskHTML(d, disks) {
             <span class="disk-device mono">${esc(dk.device.replace('/dev/', ''))}</span>
             <span class="disk-mount mono" title="${esc(dk.mount)}">${esc(dk.mount)}</span>
           </div>
-          <div class="pbar"><div class="pbar-fill" id="disk-bar-${i}" style="width:${dp}%;background:${grad(dp)}"></div></div>
-          <div class="disk-detail num" id="disk-detail-${i}"><span>已用 ${fmtB(dk.used)} / ${fmtB(dk.total)}</span><span>可用 ${fmtB(dk.free)} (${dp}%)</span></div>
+          <div class="pbar"><div class="pbar-fill" id="disk-bar-${i}" style="width:${d.stale ? 0 : dp}%;background:${d.stale ? 'var(--text3)' : grad(dp)}"></div></div>
+          <div class="disk-detail num" id="disk-detail-${i}">${d.stale ? '数据已过期' : `<span>已用 ${fmtB(dk.used)} / ${fmtB(dk.total)}</span><span>可用 ${fmtB(dk.free)} (${dp}%)</span>`}</div>
         </div>`;
       }).join('')
     : emptyStateHTML('暂无磁盘数据', '该节点未返回可用的挂载点信息');
@@ -1879,13 +2061,13 @@ function sysAndDiskHTML(d, disks) {
     <div class="section anim-enter" style="margin-bottom:0;--stagger:8">
       <div class="section-head"><h2 class="section-title"><span class="section-icon">${ICONS.cpu}</span>系统资源与网络</h2><span class="section-line"></span></div>
       <div class="card">
-        ${pbarHTML('CPU 使用率', cpuPct, cpuPct.toFixed(1) + '%', 'sys-cpu')}
-        ${pbarHTML('物理内存', memPct, fmtB(d.memory.used) + ' / ' + fmtB(d.memory.total), 'sys-mem')}
-        ${pbarHTML('Swap 交换分区', swapPct, fmtB(d.swap.used) + ' / ' + fmtB(d.swap.total), 'sys-swap')}
+        ${pbarHTML('CPU 使用率', cpuPct, d.stale ? '数据已过期' : `${Number(cpuPct).toFixed(1)}%`, 'sys-cpu')}
+        ${pbarHTML('物理内存', memPct, d.stale ? '数据已过期' : `${fmtB(d.memory.used)} / ${fmtB(d.memory.total)}`, 'sys-mem')}
+        ${pbarHTML('Swap 交换分区', swapPct, d.stale ? '数据已过期' : `${fmtB(d.swap.used)} / ${fmtB(d.swap.total)}`, 'sys-swap')}
         <div class="load-avg">
-          <div class="load-item"><div class="load-val mono" id="sys-load-1">${Number(d.cpu.load_avg[0]).toFixed(2)}</div><div class="load-label">1 分钟负载</div></div>
-          <div class="load-item"><div class="load-val mono" id="sys-load-5">${Number(d.cpu.load_avg[1]).toFixed(2)}</div><div class="load-label">5 分钟负载</div></div>
-          <div class="load-item"><div class="load-val mono" id="sys-load-15">${Number(d.cpu.load_avg[2]).toFixed(2)}</div><div class="load-label">15 分钟负载</div></div>
+          <div class="load-item"><div class="load-val mono" id="sys-load-1">${formatLoadAvg(d.cpu.load_avg[0])}</div><div class="load-label">1 分钟负载</div></div>
+          <div class="load-item"><div class="load-val mono" id="sys-load-5">${formatLoadAvg(d.cpu.load_avg[1])}</div><div class="load-label">5 分钟负载</div></div>
+          <div class="load-item"><div class="load-val mono" id="sys-load-15">${formatLoadAvg(d.cpu.load_avg[2])}</div><div class="load-label">15 分钟负载</div></div>
         </div>
         <div class="net-box">
           <div class="net-rates">
@@ -1922,12 +2104,12 @@ function userRowsHTML(list) {
 }
 
 function usersHTML(d, animate = false) {
-  const list = d.users || [];
+  const list = d.stale ? [] : (d.users || []);
   const animAttr = animate ? ' class="section anim-enter" style="--stagger:10"' : ' class="section"';
   if (list.length === 0) {
     return `<div${animAttr}>
       <div class="section-head"><h2 class="section-title"><span class="section-icon">${ICONS.users}</span>在线用户</h2><span class="section-line"></span></div>
-      <div class="card text-center text-muted" style="padding:1.6rem">当前无在线用户</div>
+      <div class="card text-center text-muted" style="padding:1.6rem">${d.stale ? "数据已过期，在线用户状态未知" : "当前无在线用户"}</div>
     </div>`;
   }
   return `<div${animAttr}>
@@ -1963,10 +2145,17 @@ function gaugeHTML(pct, size, idx) {
   </svg>`;
 }
 
+function formatLoadAvg(value) {
+  const n = metricValue(value);
+  return n === null ? '未知' : n.toFixed(2);
+}
+
 function pbarHTML(label, pct, detail, idPrefix) {
-  const cp = clampPct(pct);
+  const value = metricValue(pct);
+  const cp = value === null ? 0 : clampPct(value);
+  const color = value === null ? 'var(--text3)' : grad(cp);
   return `<div class="pbar-wrap"><div class="pbar-header"><span class="l">${label}</span><span class="r mono" id="${idPrefix}-detail">${detail}</span></div>
-    <div class="pbar"><div class="pbar-fill" id="${idPrefix}-bar" style="width:${cp}%;background:${grad(cp)}"></div></div></div>`;
+    <div class="pbar"><div class="pbar-fill" id="${idPrefix}-bar" style="width:${cp}%;background:${color}"></div></div></div>`;
 }
 
 function computeProcsSig(procs) {
@@ -2426,7 +2615,7 @@ function gpuUsageTableHTML(items, total, truncated) {
         <div class="gpu-usage-cmd mono copyable" data-copy="${command}" data-copy-label="命令" title="${command}">${command || '-'}</div>
         ${cwd ? `<div class="gpu-usage-cwd mono copyable" data-copy="${cwd}" data-copy-label="工作目录" title="${cwd}">${cwd}</div>` : ''}
       </td>
-      <td class="num">${fmtMiB(x.peak_gpu_mem)}<span class="gpu-usage-sub"> / ${fmtMiB(x.last_gpu_mem)}</span></td>
+      <td class="num">${metricValue(x.peak_gpu_mem) === null ? '未知' : fmtMiB(x.peak_gpu_mem)}<span class="gpu-usage-sub"> / ${metricValue(x.last_gpu_mem) === null ? '未知' : fmtMiB(x.last_gpu_mem)}</span></td>
       <td class="num">${fmtDuration(x.duration_ms)}</td>
       <td>${esc(x.type || 'compute')}<span class="gpu-usage-sub"> · ${x.samples} 次</span></td>
     </tr>`;

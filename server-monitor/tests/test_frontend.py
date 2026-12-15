@@ -69,6 +69,9 @@ def test_events_ui_shows_unread_first_and_all_in_overview():
     js = pathlib.Path(os.path.join(BASE_DIR, 'static', 'monitor.js')).read_text(encoding='utf-8')
     assert "'/api/events?limit=2000'" in js
     assert 'unreadList.length ? unreadList : all.slice(0, 5)' in js
+    assert 'function showEventsUnavailable()' in js
+    assert '告警数据暂不可用' in js
+    assert 'return false;\n  } finally' in js
     assert 'const rows = events.map(e =>' in js
     assert '警告</h2>' in js
 
@@ -188,7 +191,7 @@ def test_fleet_overview_insights():
     assert 'setHTMLIfChanged(\'fl-band-val\', bandFlowHTML(agg.rx, agg.tx))' in js
     assert 'function fmtMiB(' in js
     assert 'fmtMiB(agg.gpuMemUsed)' in js
-    assert 'fmtMiB(u.mem)' in js
+    assert "Number.isFinite(u.mem) ? fmtMiB(u.mem) : '未知'" in js
     assert 'CUDA_VISIBLE_DEVICES=' in js
     for token in ('.metrics-grid-sub', '.fleet-insight-grid',
                   '.fleet-user-bar', '.fleet-event-row',

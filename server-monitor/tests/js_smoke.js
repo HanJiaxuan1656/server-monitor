@@ -250,9 +250,9 @@ const agg = sandbox.fleetAggregates([
     net_rx_bps: 2048, net_tx_bps: 1024,
     gpus_brief: [
       { index: 0, name: 'NVIDIA RTX 3090', utilization: 50, temperature: 88,
-        memory_used: 1000, memory_total: 2000, free: false, proc_users: ['alice'] },
+        memory_used: 1000, memory_total: 2000, free: false, proc_users: ['alice'], user_memory_mib: {alice: 1000} },
       { index: 1, name: 'NVIDIA RTX 3090', utilization: 0, temperature: 40,
-        memory_used: 100, memory_total: 2000, free: true, proc_users: [] },
+        memory_used: 100, memory_total: 2000, free: true, proc_users: [], user_memory_mib: {} },
     ],
   }],
   ['b', { status: 'offline' }],

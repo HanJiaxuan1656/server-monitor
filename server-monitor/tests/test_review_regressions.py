@@ -128,16 +128,16 @@ nvidia-smi() {
 }
 ps() {
   [ "$1" = '-p' ] && [ "$2" = '1002,1003' ] || return 1
-  printf '%s\n' '1002 alice 1.0 0.5 /usr/bin/Xorg --display :0' \
-    '1003 bob 2.0 1.0 python train.py'
+  printf '%s\n' '1002 alice 1.0 0.5 Tue Dec  1 08:09:10 2026 /usr/bin/Xorg --display :0' \
+    '1003 bob 2.0 1.0 Tue Dec 15 08:10:11 2026 python train.py'
 }
 readlink() { printf '%s\n' '/work/test'; }
 '''
     result = subprocess.run([bash], input=fake_tools + process_section,
                             text=True, capture_output=True, timeout=5, check=True)
     assert result.stderr == ''
-    assert '1002|alice|1.0|0.5|/work/test|/usr/bin/Xorg --display :0' in result.stdout
-    assert '1003|bob|2.0|1.0|/work/test|python train.py' in result.stdout
+    assert '1002|alice|1.0|0.5|Tue Dec 1 08:09:10 2026|/work/test|/usr/bin/Xorg --display :0' in result.stdout
+    assert '1003|bob|2.0|1.0|Tue Dec 15 08:10:11 2026|/work/test|python train.py' in result.stdout
 
 
 @pytest.mark.parametrize('pause_at', ['sample', 'evaluate'])
@@ -246,3 +246,74 @@ def test_ack_disabled_storage_is_a_failure(monkeypatch):
             session['csrf_token'] = 'review'
         response = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'})
     assert response.status_code == 503
+
+
+@pytest.mark.parametrize('kind,reading,state', [
+    ('G', 'N/A', 'unknown'), ('G', '', 'unknown'), ('G', '-1 MiB', 'unknown'),
+    ('M', '8 MiB', 'busy'), ('G+M', '8 MiB', 'busy'), ('C+G', '8 MiB', 'busy'),
+    ('G', '0 MiB', 'free'), ('G', '256 MiB', 'busy'),
+])
+def test_only_measured_small_graphics_can_be_ignored(kind, reading, state):
+    xml = _gpu_xml(f'<process_info><pid>1002</pid><type>{kind}</type>'
+                   f'<used_memory>{reading}</used_memory></process_info>')
+    gpu = parser.parse_server_data(_gpu_output(xml), 'n1')[0]['gpus'][0]
+    assert gpu['allocation_state'] == state
+    if state == 'unknown':
+        assert gpu['processes'][0]['gpu_memory'] is None
+    assert monitor._gpu_brief(gpu, False)['free'] is (state == 'free')
+
+
+def test_unreadable_legacy_process_memory_is_not_zero():
+    data = _gpu_output('1002, 00000000:01:00.0, N/A, graphics', 'gpu_procs')
+    gpu = parser.parse_server_data(data, 'n1')[0]['gpus'][0]
+    assert gpu['processes'][0]['gpu_memory'] is None
+    assert not gpu['free']
+
+
+def test_shared_gpu_summary_uses_process_memory_and_preserves_partial_data():
+    gpu = {'index': 0, 'name': 'test', 'memory_used': 12300, 'memory_total': 24576,
+           'utilization': 10, 'processes': [
+               {'pid': 1, 'user': 'alice', 'gpu_memory': 1024},
+               {'pid': 2, 'user': 'bob', 'gpu_memory': 8192},
+               {'pid': 3, 'user': 'alice', 'gpu_memory': 3072},
+               {'pid': 4, 'user': 'carol', 'gpu_memory': None},
+               {'pid': 5, 'user': 'unknown', 'gpu_memory': 12},
+           ]}
+    brief = monitor._gpu_brief(gpu, False)
+    assert brief['proc_users'] == ['alice', 'bob', 'carol', 'unknown']
+    assert brief['user_memory_mib'] == {'alice': 4096, 'bob': 8192, 'carol': None}
+    assert brief['unattributed_mib'] == 12
+    assert 'processes' not in brief
+    gpu['processes'].append({'pid': 6, 'user': 'alice', 'gpu_memory': None})
+    assert monitor._gpu_brief(gpu, False)['user_memory_mib']['alice'] is None
+
+
+@pytest.mark.parametrize('failure', ['unavailable', 'read'])
+def test_events_api_distinguishes_storage_failure_from_no_events(tmp_path, monkeypatch, failure):
+    monkeypatch.setitem(monitor.AUTH_STATE, 'enabled', False)
+    monkeypatch.setattr(storage, '_initialized', False)
+    monkeypatch.setattr(storage, '_DB_PATH', '')
+    assert storage.init_storage({'storage_path': str(tmp_path / 'events.db')}, str(tmp_path))
+    with monitor.app.test_client() as client:
+        assert client.get('/api/events').get_json() == {'events': [], 'unread': 0}
+        storage.add_event('node', 'warning', 'offline', 'unread', dedup_seconds=0)
+        with monkeypatch.context() as faults:
+            if failure == 'unavailable':
+                faults.setattr(storage, '_initialized', False)
+            else:
+                def fail(*args, **kw):
+                    raise sqlite3.OperationalError('simulated read error')
+                faults.setattr(storage, '_execute', fail)
+            result = client.get('/api/events')
+            assert result.status_code == 503
+            assert 'unread' not in result.get_json()
+        assert client.get('/api/events').get_json()['unread'] == 1
+
+
+def test_parse_process_start_time_retains_pipes_in_command():
+    text = _gpu_output('1002, 00000000:01:00.0, 512, compute', 'gpu_procs')
+    text = text.replace('proc_details##', 'proc_details_v2##').replace(
+        '/usr/bin|Xorg', 'Tue Dec 1 08:09:10 2026|/work|train | tee log')
+    proc = parser.parse_server_data(text, 'node')[0]['gpus'][0]['processes'][0]
+    assert (proc['started_at'], proc['cwd'], proc['command']) == (
+        'Tue Dec 1 08:09:10 2026', '/work', 'train | tee log')

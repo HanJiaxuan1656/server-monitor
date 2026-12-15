@@ -42,14 +42,14 @@ else
   gpu_procs_xml=''
   echo "UNAVAILABLE"
 fi
-echo "##S:proc_details##"
+echo "##S:proc_details_v2##"
 if [ -n "$gpu_procs_xml" ]; then
   pids=$(printf '%s\n' "$gpu_procs_xml" | sed -n 's|^[[:space:]]*<pid>\([0-9][0-9]*\)</pid>[[:space:]]*$|\1|p' | sort -u | tr '\n' ',' | sed 's/,$//')
   if [ -n "$pids" ]; then
-    LC_ALL=C ps -p "$pids" -o pid=,user:32=,pcpu=,pmem=,args= 2>/dev/null | while read -r p u c m a; do
+    LC_ALL=C ps -p "$pids" -o pid=,user:32=,pcpu=,pmem=,lstart=,args= 2>/dev/null | while read -r p u c m dow mon day clock year a; do
       [ -z "$p" ] && continue
       cwd=$(readlink "/proc/$p/cwd" 2>/dev/null)
-      printf '%s|%s|%s|%s|%s|%s\n' "$p" "$u" "$c" "$m" "$cwd" "$a"
+      printf '%s|%s|%s|%s|%s|%s|%s\n' "$p" "$u" "$c" "$m" "$dow $mon $day $clock $year" "$cwd" "$a"
     done
   fi
 fi

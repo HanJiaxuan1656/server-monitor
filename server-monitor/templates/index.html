@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="csrf-token" content="{{ csrf_token }}">
 <meta name="offline-retry" content="{{ offline_retry_interval }}">
+<meta name="gpu-temp-threshold" content="{{ gpu_temp_threshold }}">
 <title>服务器监控中心 · Lab Telemetry</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='monitor.css', v=asset_version) }}">
 </head>
@@ -62,6 +63,7 @@
         <button class="alert-btn" id="alertBtn" data-alert title="查看告警事件">告警 <span class="alert-count zero" id="alertCount">0</span></button>
         <div class="alert-panel" id="alertPanel">
           <div class="alert-panel-head"><span>最近事件</span><button class="alert-ack" id="alertAckBtn">全部已读</button></div>
+          <div id="alertAvailability" class="alert-availability" role="status"></div>
           <div id="alertList"><div class="alert-empty">加载中...</div></div>
         </div>
       </div>

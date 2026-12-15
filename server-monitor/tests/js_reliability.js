@@ -24,7 +24,8 @@ function harness() {
       getBoundingClientRect() { return { left: 0, top: 0, width: 900, height: 280 }; } };
   }
   const document = { hidden: false, addEventListener(type, fn) { handlers[type] = fn; },
-    querySelector(selector) { return { content: selector.includes('offline-retry') ? '30' : 'csrf' }; },
+    querySelector(selector) { return { content: selector.includes('offline-retry') ? '30'
+      : selector.includes('gpu-temp-threshold') ? '80' : 'csrf' }; },
     querySelectorAll() { return []; },
     getElementById(id) { if (!elements.has(id)) elements.set(id, element(id)); return elements.get(id); },
     body: element('body'), documentElement: { dataset: {} } };
@@ -120,6 +121,7 @@ async function testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight() {
 
 async function expectAckFailure(outcome, payload, status) {
   const h = harness();
+  h.run('lastEventsSnapshot = true');
   const pending = h.context.ackAllEvents();
   const ack = h.requests[0];
   assert.strictEqual(ack.url, '/api/events/ack');
@@ -148,6 +150,7 @@ async function testAckAllEventsRejectsInvalidSuccessPayload() {
 
 async function testAckAllEventsRefreshesAfterSuccessfulAcknowledgement() {
   const h = harness();
+  h.run('lastEventsSnapshot = true');
   const pending = h.context.ackAllEvents();
   assert.strictEqual(h.requests[0].url, '/api/events/ack');
   h.requests[0].resolve(response({ acknowledged: 3 }));
@@ -553,9 +556,168 @@ function testNetworkPeakAndSparklineDoNotFabricateUnknownTotals() {
   assert.strictEqual(h.el('sys-net-peak').textContent, '峰值 未知', 'invalid current direction was converted to zero without history');
 }
 
+function testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero() {
+  const allStale = harness();
+  const staleGpu = { ...unknownGpu, stale: true, index: 0 };
+  allStale.context.fixtureServers = {
+    alpha: { status:'online', name:'Alpha', host:'example.invalid', stale:true, gpu_total:1, gpu_free:0,
+      users_count:3, gpus_brief:[staleGpu], cpu_usage:50, cpu_usage_valid:true,
+      mem_percent:75, mem_percent_valid:true, mem_used:750, mem_total:1000, net_rx_bps:10, net_tx_bps:20 },
+    beta: { status:'online', name:'Beta', host:'example.invalid', stale:true, gpu_total:1, gpu_free:0,
+      users_count:2, gpus_brief:[{ ...staleGpu, index:1 }], cpu_usage:25, cpu_usage_valid:true,
+      mem_percent:50, mem_percent_valid:true, mem_used:500, mem_total:1000, net_rx_bps:30, net_tx_bps:40 },
+  };
+  allStale.run('servers = fixtureServers');
+  allStale.context.renderTabs();
+  allStale.context.renderFleetOverview();
+  const read = (html, id) => {
+    const match = html.match(new RegExp(`id=\"${id}\"[^>]*>([^<]*)`));
+    assert(match, 'missing rendered metric ' + id);
+    return match[1];
+  };
+  const allHtml = allStale.el('dashboard').innerHTML;
+  for (const id of ['fl-gpu-free', 'fl-gpu-total', 'fl-online-cnt', 'fl-users-cnt', 'fl-hot-val', 'fl-vram-val']) {
+    assert.strictEqual(read(allHtml, id), '未知', id + ' must not turn expired data into zero');
+  }
+  assert(allHtml.includes('id=\"fl-vram-sub\">未知 / 未知'), 'expired VRAM totals must not display 0 MiB');
+  assert(read(allHtml, 'fl-free-count').includes('未知'), 'expired cards must not appear as an empty pool');
+  assert(allHtml.includes('GPU 占用未知'), 'expired GPU ownership must not claim no tasks');
+  assert(allHtml.includes('status-dot stale'), 'expired nodes must not use the green online dot');
+  assert(allHtml.includes('数据已过期'), 'expired nodes need a visible freshness label');
+
+  const partial = harness();
+  const validZeroGpu = { index:0, name:'NVIDIA Test', utilization:0, utilization_valid:true,
+    temperature:40, temperature_valid:true, memory_used:0, memory_total:1000, memory_valid:true,
+    allocation_state:'free', free:true, user_memory_mib:{}, proc_users:[] };
+  partial.context.fixtureServers = {
+    alpha: { status:'online', name:'Alpha', host:'example.invalid', stale:false, gpu_total:1, gpu_free:1,
+      users_count:0, gpus_brief:[validZeroGpu], cpu_usage:0, cpu_usage_valid:true,
+      mem_percent:0, mem_percent_valid:true, mem_used:0, mem_total:1000, net_rx_bps:0, net_tx_bps:0 },
+    beta: { status:'online', name:'Beta', host:'example.invalid', stale:true, gpu_total:1, gpu_free:0,
+      users_count:4, gpus_brief:[staleGpu], cpu_usage:90, cpu_usage_valid:true,
+      mem_percent:90, mem_percent_valid:true, mem_used:900, mem_total:1000, net_rx_bps:90, net_tx_bps:90 },
+  };
+  partial.run('servers = fixtureServers');
+  partial.context.renderTabs();
+  partial.context.renderFleetOverview();
+  const partialHtml = partial.el('dashboard').innerHTML;
+  for (const [id, expected] of [['fl-gpu-free','1'], ['fl-gpu-total','1'], ['fl-online-cnt','1'],
+    ['fl-users-cnt','0'], ['fl-hot-val','0'], ['fl-vram-val','0%']]) {
+    assert.strictEqual(read(partialHtml, id), expected, id + ' must preserve measured values from fresh nodes');
+  }
+  assert(read(partialHtml, 'fl-gpu-summary-sub').includes('1 台'), 'partial GPU totals must disclose excluded expired nodes');
+  assert(read(partialHtml, 'fl-users-sub').includes('过期'), 'partial session totals must disclose excluded expired nodes');
+  assert(partialHtml.includes('status-dot stale'), 'partially expired nodes need a neutral status dot');
+}
+
+function testInitiallyStaleDetailDoesNotExposeCachedUsers() {
+  const h = harness();
+  const gpu = { ...unknownGpu, stale:true };
+  const data = { status:'online', server_id:'alpha', name:'Alpha', host:'example.invalid', stale:true,
+    timestamp:'old', cpu:{usage:null,usage_valid:false,cores:8,model:'CPU',load_avg:[null,null,null]},
+    memory:{used:null,total:1000,percent:null,percent_valid:false}, swap:{used:null,total:100,percent:null},
+    network:{rx_bps:null,tx_bps:null,rx_valid:false,tx_valid:false},
+    users:[{name:'cached-user',tty:'pts/9',from:'cached',login:'yesterday',idle:'1h',what:'old task'}],
+    gpus:[gpu], disks:[], history:[] };
+  h.context.renderDashboard(data, { loadResources:false });
+  const html = h.el('dashboard').innerHTML;
+  assert(html.includes('id=\"detail-count-users\">数据已过期'), 'initial expired detail must not show a stale session count');
+  assert(!html.includes('cached-user'), 'expired user rows must not be shown as current');
+  assert(html.includes('在线用户状态未知'), 'expired user list must explain its unknown state');
+}
+
+function testSharedGpuNeverChargesWholeCardToEachOwner() {
+  const h = harness();
+  const gpu = { memory_used: 12288, memory_total: 24576, proc_users: ['alice','bob','carol'],
+    user_memory_mib: {alice: 4096, bob: 8192, carol: null}, unattributed_mib: 0 };
+  const agg = h.context.fleetAggregates([['a',{status:'online',gpus_brief:[gpu]}]]);
+  assert.deepStrictEqual(Array.from(agg.rank, u => [u.name,u.cards,u.mem]),
+    [['bob',1,8192],['alice',1,4096],['carol',1,null]]);
+  const html = h.context.userOccupancyHTML(agg.rank);
+  assert(html.includes('未知') && !html.includes('12.0 GB'));
+  assert(!h.context.gpuProcRowsHTML([{user:'alice',pid:1,gpu_memory:null,command:'train'}], 0).includes('null MiB'));
+}
+
+function testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics() {
+  const h = harness();
+  const gpu = {index:0,name:'NVIDIA GPU',memory_used:null,memory_total:null,memory_valid:false,
+    utilization:null,utilization_valid:false,allocation_state:'unknown',free:false,temperature:null,
+    temperature_valid:false,fan_speed:null,power_draw:null,power_limit:null,processes:[],proc_users:[],stale:true};
+  const data = {status:'online',server_id:'alpha',name:'Alpha',host:'example.invalid',stale:true,
+    timestamp:'old',cpu:{usage:null,usage_valid:false,cores:8,model:'CPU',load_avg:[null,null,null]},
+    memory:{used:null,total:1000,percent:null,percent_valid:false},swap:{used:null,total:100,percent:null},
+    network:{rx_bps:null,tx_bps:null,rx_valid:false,tx_valid:false},users:[],gpus:[gpu],disks:[
+      {device:'/dev/test',mount:'/',used:null,total:100,free:null,percent:null}],history:[]};
+  const card = h.context.fleetCardHTML('alpha', {...data,gpus_brief:[gpu],gpu_free:1,gpu_total:1,
+    users_count:2,cpu_usage:98,cpu_usage_valid:true,mem_percent:90,mem_percent_valid:true,
+    net_rx_bps:100,net_tx_bps:100},0,false);
+  assert(card.includes('fl-foot-info-alpha') && card.includes('data is expired') === false);
+  assert(card.includes('未知') && card.includes('状态未知 · 数据已过期'));
+  assert(!card.includes('CUDA_VISIBLE_DEVICES=') && !card.includes('98%') && !card.includes('90%'));
+  const overview = h.context.overviewHTML(data);
+  const system = h.context.sysAndDiskHTML(data, data.disks);
+  const gpuSection = h.context.gpuSectionHTML(data);
+  const users = h.context.usersHTML(data);
+  assert(overview.includes('数据已过期') && overview.includes('未知'));
+  assert(system.includes('数据已过期') && !system.includes('0.00'));
+  assert(gpuSection.includes('数据已过期') && !gpuSection.includes('95°C'));
+  assert(users.includes('在线用户状态未知'));
+}
+
+function testPausedClientMarksCachedGpuStaleWithoutIssuingRequests() {
+  const h = harness();
+  const gpu = {index:0,name:'GPU',memory_used:10,memory_total:100,utilization:0,
+    allocation_state:'free',free:true,temperature:35,processes:[],utilization_valid:true,
+    memory_valid:true,proc_users:[],user_memory_mib:{}};
+  h.context.fixtureServers={alpha:{status:'online',name:'Alpha',host:'example.invalid',timestamp:'fresh',
+    stale:false,stale_after_seconds:45,sample_age_seconds:0,_clientReceivedAt:1000,gpu_total:1,gpu_free:1,
+    gpus_brief:[gpu],users_count:0,cpu_usage:1,cpu_usage_valid:true,mem_percent:1,mem_percent_valid:true,
+    mem_total:100,mem_used:1,net_rx_bps:0,net_tx_bps:0}};
+  h.run('servers = fixtureServers; current = OVERVIEW_ID');
+  h.run('Date.now = () => 1000');
+  h.context.renderTabs(); h.context.renderFleetOverview();
+  h.run('Date.now = () => 47001');
+  h.context.refreshClientFreshness();
+  assert.strictEqual(h.run('servers.alpha.stale'), true);
+  assert.strictEqual(h.el('fl-foot-info-alpha').textContent, '数据已过期 · 暂不可分配');
+  assert.strictEqual(h.el('fl-cpu-alpha').textContent, '未知');
+  assert.strictEqual(h.el('fl-mem-alpha').textContent, '未知');
+  assert(h.el('fl-net-alpha').innerHTML.includes('未知'));
+  assert.strictEqual(h.el('fl-gpu-mem-alpha-0').textContent, '数据已过期');
+  assert.strictEqual(h.el('fl-gpu-meta-alpha-0').textContent, '状态未知 · 数据已过期');
+  assert.strictEqual(h.el('fl-cuda-wrap-alpha').innerHTML, '');
+  assert(!h.context.freeGpuPoolHTML(h.context.fleetAggregates(Object.entries(h.run('servers'))).freeCards).includes('CUDA_VISIBLE_DEVICES='));
+  assert.strictEqual(h.requests.length, 1, 'the stale timer must not issue a refresh request');
+}
+
+
+async function testReadFailureNeverErasesUnreadEvents() {
+  const h = harness();
+  const read = async (payload, status=200) => {
+    const pending = h.context.refreshEvents();
+    h.requests.at(-1).resolve(response(payload, status)); await pending;
+  };
+  await read({},503);
+  assert(h.el('alertAvailability').textContent.includes('暂不可用'));
+  assert(!h.el('alertList').innerHTML.includes('暂无告警'));
+  await read({events:[{message:'event-1', acknowledged:0, level:'warning'}], unread:1});
+  for (const [body,status] of [[{},503], [{},200], [{events:[],unread:-1},200]]) {
+    await read(body,status);
+    assert.strictEqual(h.el('alertCount').textContent, '1');
+    assert(h.el('alertList').innerHTML.includes('event-1'));
+    assert(h.el('fl-events-wrap').innerHTML.includes('event-1'));
+    assert(h.el('alertAckBtn').disabled);
+  }
+  await read({events:[],unread:0});
+  assert.strictEqual(h.el('alertAvailability').textContent, '');
+  assert(!h.el('alertAckBtn').disabled);
+  assert.strictEqual(h.el('alertCount').textContent, '0');
+}
+
 async function main() {
   const failures = [];
-  for (const test of [testUnknownMetricsAndTimeCoordinates, testInitialPageRequestsSurviveSchedulerStartup,
+  for (const test of [testSharedGpuNeverChargesWholeCardToEachOwner, testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics, testPausedClientMarksCachedGpuStaleWithoutIssuingRequests, testReadFailureNeverErasesUnreadEvents,
+    testUnknownMetricsAndTimeCoordinates, testInitialPageRequestsSurviveSchedulerStartup,
     testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight, testAckAllEventsReportsHttp500Failure,
     testAckAllEventsReportsHttp503Failure, testAckAllEventsReportsNetworkFailure,
     testAckAllEventsRejectsInvalidSuccessPayload,
@@ -569,7 +731,7 @@ async function main() {
     testSparklinesBreakAtUnknownInsteadOfDrawingZero,
     testAllUnknownHistoryExplainsMissingMeasurements, testFleetMemoryAndNetworkCoverageInitialAndPatched,
     testSummaryResponsesNeverRollBackNewerFleetState, testTabBadgeDoesNotCallUnknownOrStaleGpuFull,
-    testNetworkPeakAndSparklineDoNotFabricateUnknownTotals]) {
+    testNetworkPeakAndSparklineDoNotFabricateUnknownTotals, testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero, testInitiallyStaleDetailDoesNotExposeCachedUsers]) {
     try { await test(); console.log('PASS ' + test.name); }
     catch (error) { failures.push(test.name + ': ' + (error.stack || error)); }
   }

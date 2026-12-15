@@ -353,7 +353,7 @@ def _xml_gpu_processes(lines, bus_map):
             kind = '+'.join(labels.get(value, value.lower()) for value in types if value) or 'unknown'
             memory = re.fullmatch(r'([0-9]+) MiB', (process.findtext('used_memory') or '').strip())
             # An unsupported per-process memory reading still establishes occupancy.
-            rows.append((pid, bus_id, memory[1] if memory else '0', kind,
+            rows.append((pid, bus_id, memory[1] if memory else None, kind,
                          process.findtext('process_name') or 'unknown'))
         if complete:
             valid.add(index)
@@ -508,19 +508,22 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 'processes': [],
             })
 
-    # GPU 进程详情（格式: pid|user|pcpu|pmem|cwd|args，将 args 置尾防止命令含 | 截断）
+    # v2 加入启动时间；旧采集数据没有该列。最后一列仍允许命令中含 |。
     proc_details = {}
-    for line in sec.get('proc_details', []):
-        parts = line.split('|', 5)
-        if len(parts) >= 6:
-            pid = parts[0].strip()
-            proc_details[pid] = {
-                'user': parts[1].strip(),
-                'cpu_percent': safe_float(parts[2]),
-                'mem_percent': safe_float(parts[3]),
-                'cwd': parts[4].strip(),
-                'command': parts[5].strip(),
-            }
+    has_start = 'proc_details_v2' in sec
+    section = 'proc_details_v2' if has_start else 'proc_details'
+    for line in sec.get(section, []):
+        parts = line.split('|', 6 if has_start else 5)
+        if len(parts) != (7 if has_start else 6):
+            continue
+        proc_details[parts[0].strip()] = {
+            'user': parts[1].strip() or 'unknown',
+            'cpu_percent': safe_float(parts[2]),
+            'mem_percent': safe_float(parts[3]),
+            'started_at': parts[4].strip() if has_start else '',
+            'cwd': parts[-2].strip(),
+            'command': parts[-1].strip(),
+        }
 
     gpu_by_idx = {g['index']: g for g in data['gpus']}
     gpu_proc_seen = {}
@@ -530,14 +533,20 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
         # Compatibility with previously recorded CSV collection output.
         process_rows = [[x.strip() for x in line.split(',')]
                         for line in sec['gpu_procs'] if line.strip().upper() != 'NONE']
-        valid_process_gpus = set(gpu_by_idx)
+        valid_process_gpus = set(gpu_by_idx) if sec['gpu_procs'] else set()
+        if any(len(row) < 3 or safe_int(row[0]) <= 0 or _gpu_bus_key(row[1]) not in bus_map
+               for row in process_rows):
+            valid_process_gpus.clear()
     else:
         process_rows, valid_process_gpus = [], set()
     for gpu in data['gpus']:
         gpu['processes_valid'] = gpu['index'] in valid_process_gpus
     for p in process_rows:
         if len(p) >= 3:
-            pid, bus_id, gpu_mem = p[0], p[1], safe_int(p[2])
+            pid, bus_id = p[:2]
+            gpu_mem = safe_int(p[2], -1)
+            if gpu_mem < 0:
+                gpu_mem = None
             proc_type = p[3].lower() if len(p) >= 4 and p[3] else 'compute'
             gpu_idx = bus_map.get(_gpu_bus_key(bus_id), -1)
             if gpu_idx not in gpu_by_idx:
@@ -546,13 +555,16 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
             key = (gpu_idx, pid_int)
             if key in gpu_proc_seen:
                 existing = gpu_proc_seen[key]
-                existing['gpu_memory'] = max(existing['gpu_memory'], gpu_mem)
+                old_mem = existing['gpu_memory']
+                existing['gpu_memory'] = (max(old_mem, gpu_mem)
+                                          if old_mem is not None and gpu_mem is not None else None)
                 if proc_type not in existing['type']:
                     existing['type'] = f"{existing['type']}+{proc_type}"
                 continue
             info = proc_details.get(pid, {})
             proc = {
                 'pid': pid_int,
+                'started_at': info.get('started_at', ''),
                 'gpu_memory': gpu_mem,
                 'type': proc_type,
                 'user': info.get('user', 'unknown'),
@@ -585,20 +597,18 @@ def is_gpu_free(gpu):
     return gpu_allocation_state(gpu) == 'free'
 
 
-def _has_blocking_gpu_process(gpu):
-    """Small graphics processes (desktop sessions) do not block allocation."""
+def _gpu_process_state(gpu):
+    """明确的占用优先；只有已测量、低于阈值的纯图形进程可以忽略。"""
+    unknown = gpu.get('processes_valid', True) is not True
     for proc in gpu.get('processes') or []:
-        proc_type = str(proc.get('type') or 'compute').lower()
-        kinds = set(proc_type.split('+'))
-        if kinds and kinds <= {'graphics', 'mps'}:
-            try:
-                proc_mem = float(proc.get('gpu_memory', 0))
-            except (TypeError, ValueError):
-                return True
-            if math.isfinite(proc_mem) and 0 <= proc_mem < GPU_NEGLIGIBLE_PROC_MIB:
-                continue
-        return True
-    return False
+        if str(proc.get('type') or '').lower() != 'graphics' or GPU_NEGLIGIBLE_PROC_MIB <= 0:
+            return 'busy'
+        memory = metric_value(proc.get('gpu_memory'))
+        if memory is None:
+            unknown = True
+        elif memory >= GPU_NEGLIGIBLE_PROC_MIB:
+            return 'busy'
+    return 'unknown' if unknown else 'free'
 
 
 def gpu_allocation_state(gpu):
@@ -607,9 +617,6 @@ def gpu_allocation_state(gpu):
     used, total = gpu_memory_values(gpu)
     if util is None or total is None:
         return 'unknown'
-    if (_has_blocking_gpu_process(gpu) or util > GPU_FREE_UTIL_THRESHOLD
-            or used / total >= GPU_FREE_MEM_RATIO):
+    if util > GPU_FREE_UTIL_THRESHOLD or used / total >= GPU_FREE_MEM_RATIO:
         return 'busy'
-    if gpu.get('processes_valid', True) is not True:
-        return 'unknown'
-    return 'free'
+    return _gpu_process_state(gpu)

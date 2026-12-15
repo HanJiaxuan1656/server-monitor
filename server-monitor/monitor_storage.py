@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 
+from monitor_gpu_runs import RunState, migrate_legacy_runs, observe_runs
 from monitor_metrics import history_values, metric_value
 
 logger = logging.getLogger('server_monitor.storage')
@@ -23,9 +24,8 @@ _RETENTION_DAYS = 7
 _SAMPLE_INTERVAL = 10.0
 _last_written = {}
 _pending_writes = set()
-# 进程短生命周期过滤：先缓存候选快照，存活满 _PROC_MIN_SAMPLES 帧才落库（默认阈值一分钟）
 _proc_candidates = {}
-_PROC_MIN_SAMPLES = 7  # 默认 10s 采样间隔下，>=7 帧意味着持续 >=60s（一分钟）
+_POLL_INTERVAL = 1.0
 _event_seen = {}
 _latched = set()
 _lock = threading.Lock()
@@ -74,7 +74,8 @@ CREATE TABLE IF NOT EXISTS gpu_procs (
     cpu_percent REAL,
     mem_percent REAL,
     cwd TEXT,
-    cmd TEXT
+    cmd TEXT,
+    run_id INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_server_ts ON gpu_procs(server_id, ts_ms);
 CREATE INDEX IF NOT EXISTS idx_gpu_procs_ts ON gpu_procs(ts_ms);
@@ -107,7 +108,7 @@ def _execute(query, params=(), fetch=False):
 
 def init_storage(cfg, base_dir):
     """初始化数据库；失败时降级为不持久化，返回数据库路径或 None。"""
-    global _DB_PATH, _RETENTION_DAYS, _SAMPLE_INTERVAL, _initialized
+    global _DB_PATH, _RETENTION_DAYS, _SAMPLE_INTERVAL, _POLL_INTERVAL, _initialized
     global _migration_pending, _sample_write_failed
     cfg = cfg or {}
     _initialized = False
@@ -118,7 +119,11 @@ def init_storage(cfg, base_dir):
         ))
         if db_path != _DB_PATH:
             _migration_pending = False
+        with _lock:
+            _proc_candidates.clear()
+            _last_written.clear()
         _DB_PATH = db_path
+        _POLL_INTERVAL = max(1.0, float(cfg.get('poll_interval', 1)))
         _RETENTION_DAYS = max(1, int(cfg.get('history_retention_days', 7)))
         _SAMPLE_INTERVAL = max(1.0, float(cfg.get('storage_interval', 10)))
         parent = os.path.dirname(_DB_PATH)
@@ -127,24 +132,41 @@ def init_storage(cfg, base_dir):
         conn = _connect()
         try:
             sample_cols = {r['name'] for r in conn.execute('PRAGMA table_info(samples)')}
-            if sample_cols and 'gpu_util_avg' not in sample_cols:
+            proc_cols = {r['name'] for r in conn.execute('PRAGMA table_info(gpu_procs)')}
+            had_gpu_table = bool(proc_cols)
+            needs_run_column = had_gpu_table and 'run_id' not in proc_cols
+            meta_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_meta'").fetchone()
+            runs_complete = None
+            gpu_avg_complete = None
+            if meta_exists:
+                runs_complete = conn.execute(
+                    "SELECT value FROM storage_meta WHERE key='gpu_runs_complete'").fetchone()
+                gpu_avg_complete = conn.execute(
+                    "SELECT value FROM storage_meta WHERE key='gpu_avg_complete'").fetchone()
+            needs_runs = had_gpu_table and (needs_run_column or not runs_complete)
+            needs_gpu_average = bool(sample_cols) and (
+                'gpu_util_avg' not in sample_cols or not gpu_avg_complete)
+            if needs_run_column or (sample_cols and 'gpu_util_avg' not in sample_cols):
                 _migration_pending = True
-                _backup_before_migration(conn)
-            elif sample_cols:
-                meta_exists = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_meta'").fetchone()
-                complete = None
-                if meta_exists:
-                    complete = conn.execute(
-                        "SELECT value FROM storage_meta WHERE key='gpu_avg_complete'").fetchone()
-                _migration_pending = not bool(complete)
+                label = 'gpu-runs-v1' if needs_run_column else 'gpu-quality-v1'
+                _backup_before_migration(conn, label)
             else:
-                _migration_pending = False
+                _migration_pending = needs_runs or needs_gpu_average
             conn.executescript(SCHEMA)
             cols = {r['name'] for r in conn.execute('PRAGMA table_info(events)').fetchall()}
             if 'resolved' not in cols:
                 conn.execute('ALTER TABLE events ADD COLUMN resolved INTEGER NOT NULL DEFAULT 0')
             conn.commit()
+            if needs_runs:
+                migrate_legacy_runs(conn, _gpu_gap_seconds())
+            elif not had_gpu_table:
+                with conn:
+                    conn.execute("INSERT OR REPLACE INTO storage_meta(key,value) "
+                                 "VALUES ('gpu_runs_complete','1')")
+            with conn:
+                conn.execute('CREATE INDEX IF NOT EXISTS idx_gpu_procs_run '
+                             'ON gpu_procs(server_id, gpu_index, pid, run_id, ts_ms DESC)')
             _migrate_gpu_averages(conn)
             _migration_pending = False
         finally:
@@ -160,10 +182,10 @@ def init_storage(cfg, base_dir):
         return None
 
 
-def _backup_before_migration(conn):
+def _backup_before_migration(conn, label='gpu-quality-v1'):
     """Back up legacy data with SQLite's consistent snapshot API before ALTER."""
     fd, backup_path = tempfile.mkstemp(
-        prefix=os.path.basename(_DB_PATH) + '.bak-gpu-quality-v1-',
+        prefix=os.path.basename(_DB_PATH) + '.bak-' + label + '-',
         dir=os.path.dirname(_DB_PATH),
     )
     try:
@@ -246,54 +268,41 @@ def cleanup():
         logger.warning('清理历史数据失败: %s', exc)
 
 
+def _gpu_gap_seconds():
+    return 3 * max(_POLL_INTERVAL, _SAMPLE_INTERVAL)
+
+
+def interrupt_gpu_runs(server_id):
+    """Do not let offline time confirm a candidate or extend a running task."""
+    with _lock:
+        state = _proc_candidates.pop(server_id, None)
+        if state and state.ready:
+            _proc_candidates[server_id] = RunState(ready=state.ready)
+
+
 def record_sample(server_id, data, now_mono=None):
-    """按 storage_interval 节流后写入一条采样；返回是否实际写入。"""
+    """Observe every poll for PID boundaries, throttling only the database writes."""
     global _sample_write_failed
     if not _initialized:
         return False
     now_mono = time.monotonic() if now_mono is None else now_mono
     with _lock:
-        last_written = _last_written.get(server_id)
-        if (server_id in _pending_writes
-                or (last_written is not None and now_mono - last_written < _SAMPLE_INTERVAL)):
+        if server_id in _pending_writes:
             return False
+        last_written = _last_written.get(server_id)
+        persist = last_written is None or now_mono - last_written >= _SAMPLE_INTERVAL
+        previous = _proc_candidates.setdefault(server_id, RunState())
         _pending_writes.add(server_id)
     try:
         ts_ms = int(data.get('timestamp_ms') or time.time() * 1000)
+        updated, procs = observe_runs(previous, server_id, data.get('gpus', []),
+                                      now_mono, ts_ms, _gpu_gap_seconds(), persist)
+        if not persist:
+            with _lock:
+                if _proc_candidates.get(server_id) is previous:
+                    _proc_candidates[server_id] = updated
+            return False
         readings = history_values(data)
-        current = {}
-        for g in data.get('gpus', []):
-            for p in (g.get('processes') or []):
-                key = (int(g.get('index') or 0), int(p.get('pid') or 0))
-                if key in current:
-                    continue
-                current[key] = (
-                    server_id, ts_ms, key[0], key[1],
-                    str(p.get('user') or 'unknown'), int(p.get('gpu_memory') or 0),
-                    str(p.get('type') or 'compute'),
-                    float(p.get('cpu_percent') or 0), float(p.get('mem_percent') or 0),
-                    str(p.get('cwd') or ''), str(p.get('command') or ''),
-                )
-        # 候选进程：累计快照，存活超过阈值帧才写入，短进程直接丢弃。
-        # 只在数据库写入成功后才更新候选状态，保证失败重试不丢缓存帧。
-        with _lock:
-            candidates = _proc_candidates.setdefault(server_id, {})
-            for key in list(candidates):
-                if key not in current:
-                    del candidates[key]  # 进程消失即清除状态，PID 复用视为新进程
-            procs = []
-            updated = {}
-            for key, row in current.items():
-                entry = candidates.get(key) or {'rows': [], 'frames': 0, 'confirmed': False}
-                if entry['confirmed']:
-                    procs.append(row)
-                    continue
-                entry = {'rows': entry['rows'] + [row],
-                         'frames': entry['frames'] + 1, 'confirmed': False}
-                if entry['frames'] >= _PROC_MIN_SAMPLES:
-                    procs.extend(entry['rows'])
-                    entry = {'rows': [], 'frames': 0, 'confirmed': True}
-                updated[key] = entry
         conn = _connect()
         try:
             with conn:
@@ -307,17 +316,15 @@ def record_sample(server_id, data, now_mono=None):
                 if procs:
                     conn.executemany(
                         'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
-                        'type, cpu_percent, mem_percent, cwd, cmd) '
-                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', procs,
+                        'type, cpu_percent, mem_percent, cwd, cmd, run_id) '
+                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', procs,
                     )
         finally:
             conn.close()
         with _lock:
-            candidates = _proc_candidates.setdefault(server_id, {})
-            for key in list(candidates):
-                if key not in current:
-                    del candidates[key]
-            candidates.update(updated)
+            # An offline transition can invalidate this state while SQLite is busy.
+            if _proc_candidates.get(server_id) is previous:
+                _proc_candidates[server_id] = updated
             _last_written[server_id] = now_mono
             _sample_write_failed = False
         return True
@@ -601,9 +608,9 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
         rows = _execute(
             """
             WITH grouped AS (
-                SELECT gpu_index, pid, cmd, MIN(ts_ms) AS first_seen,
+                SELECT gpu_index, pid, MIN(ts_ms) AS first_seen,
                        MAX(ts_ms) AS last_seen, COUNT(*) AS samples,
-                       MAX(COALESCE(gpu_mem, 0)) AS peak_gpu_mem,
+                       MAX(gpu_mem) AS peak_gpu_mem,
                        MAX(COALESCE(cpu_percent, 0)) AS peak_cpu,
                        MAX(COALESCE(mem_percent, 0)) AS peak_mem,
                        MAX(printf('%d%019d%020d', ts_ms >= 0,
@@ -622,7 +629,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
                                             ts_ms & 9223372036854775807, id) END) AS cmd_key
                 FROM gpu_procs
                 WHERE server_id = ? AND ts_ms >= ?
-                GROUP BY gpu_index, pid
+                GROUP BY gpu_index, pid, run_id
             ), totals AS (
                 SELECT COUNT(*) AS total FROM grouped
             )
@@ -631,7 +638,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
                    COALESCE(c.cwd, '') AS cwd,
                    COALESCE(t.type, 'compute') AS type,
                    g.first_seen, g.last_seen, g.samples, g.peak_gpu_mem,
-                   COALESCE(r.gpu_mem, 0) AS last_gpu_mem,
+                   r.gpu_mem AS last_gpu_mem,
                    g.peak_cpu, g.peak_mem, totals.total
             FROM grouped g CROSS JOIN totals
             JOIN gpu_procs r ON r.id = CAST(SUBSTR(g.latest_key, 21) AS INTEGER)
@@ -646,10 +653,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
         total = rows[0]['total'] if rows else 0
         for item in rows:
             item.pop('total')
-            item['duration_ms'] = max(
-                int(_SAMPLE_INTERVAL * 1000),
-                item['last_seen'] - item['first_seen'],
-            )
+            item['duration_ms'] = item['last_seen'] - item['first_seen']
         return {'items': rows, 'total': total, 'truncated': total > len(rows)}
     except Exception as exc:
         logger.warning('读取 GPU 进程历史失败: %s', exc)
@@ -699,9 +703,11 @@ def _format_warning_message(kind, message):
     return message[:reading.start('value')] + format(value, '.1f') + message[reading.end('value'):]
 
 
-def get_events(limit=30, unread_only=False):
+def get_events(limit=30, unread_only=False, raise_on_error=False):
     """返回 (事件列表, 未读数量)。"""
     if not _initialized:
+        if raise_on_error:
+            raise RuntimeError('Event storage is unavailable')
         return [], 0
     try:
         where = 'WHERE acknowledged = 0' if unread_only else ''
@@ -720,6 +726,8 @@ def get_events(limit=30, unread_only=False):
         return rows, count
     except Exception as exc:
         logger.warning('读取事件失败: %s', exc)
+        if raise_on_error:
+            raise
         return [], 0
 
 

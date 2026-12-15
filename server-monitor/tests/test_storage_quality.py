@@ -371,3 +371,53 @@ def test_backup_failure_removes_only_new_partial_archive(quality_db, monkeypatch
 
     assert occupied.read_text(encoding='utf-8') == 'unrelated archive'
     assert list(quality_db.glob('quality.db.bak-*')) == [occupied]
+
+
+def test_gpu_run_upgrade_rollback_on_backup_error_and_retry(quality_db, monkeypatch):
+    path = quality_db / 'old-gpu.db'
+    cfg = {'storage_path': str(path)}
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE gpu_procs(id INTEGER PRIMARY KEY,server_id TEXT,ts_ms INTEGER,'
+                     'gpu_index INTEGER,pid INTEGER,user TEXT,gpu_mem INTEGER,type TEXT,cpu_percent REAL,'
+                     'mem_percent REAL,cwd TEXT,cmd TEXT)')
+    def no_space(*args, **kwargs):
+        raise OSError('simulated backup failure')
+    with monkeypatch.context() as fail:
+        fail.setattr(storage, '_backup_before_migration', no_space)
+        assert storage.init_storage(cfg, str(quality_db)) is None
+        assert storage.stats()['migration_pending']
+        with sqlite3.connect(path) as conn:
+            assert 'run_id' not in {r[1] for r in conn.execute('PRAGMA table_info(gpu_procs)')}
+    assert storage.init_storage(cfg, str(quality_db))
+    assert not storage.stats()['migration_pending']
+
+
+def test_offline_breaks_pending_gpu_job_even_if_it_returns_quickly(quality_db):
+    for now in range(100, 160, 10):
+        assert storage.record_sample('n1', sample(), now_mono=now)
+    storage.interrupt_gpu_runs('n1')
+    assert storage.record_sample('n1', sample(), now_mono=160)
+    assert storage.get_gpu_usage('n1') == []
+
+
+def test_run_confirmed_and_finished_between_writes_is_kept(quality_db):
+    base = int(time.time() * 1000) - 90000
+    for second in range(71):
+        data = sample(timestamp_ms=base + second * 1000)
+        if second == 0 or second > 61:
+            data['gpus'][0]['processes'] = []
+        assert storage.record_sample('n1', data, now_mono=100 + second) is (second % 10 == 0)
+    item, = storage.get_gpu_usage('n1')
+    assert (item['first_seen'], item['last_seen'], item['duration_ms']) == (base + 1000, base + 61000, 60000)
+    assert storage.stats()['samples'] == 8
+
+
+def test_unknown_process_memory_is_not_a_measured_zero_in_history(quality_db):
+    base = int(time.time() * 1000) - 90000
+    for second in range(0, 61, 10):
+        data = sample(timestamp_ms=base + second * 1000)
+        data['gpus'][0]['processes'][0]['gpu_memory'] = None if second == 60 else 0
+        assert storage.record_sample('n1', data, now_mono=100 + second)
+    item, = storage.get_gpu_usage('n1')
+    assert item['peak_gpu_mem'] == 0
+    assert item['last_gpu_mem'] is None

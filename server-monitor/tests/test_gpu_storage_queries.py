@@ -41,7 +41,7 @@ def test_gpu_history_merges_pid_rows_even_when_command_changes(fresh_storage):
     assert page['truncated'] is False
     item = page['items'][0]
     assert (item['samples'], item['last_seen'], item['user'], item['cwd']) == (3, now, 'alice', '/job')
-    assert (item['type'], item['last_gpu_mem'], item['peak_gpu_mem']) == ('graphics', 0, 9000)
+    assert (item['type'], item['last_gpu_mem'], item['peak_gpu_mem']) == ('graphics', None, 9000)
     assert item['command'] == 'ollama runner --port 2222'
 
 
@@ -117,8 +117,8 @@ def test_gpu_history_normalizes_all_invalid_metadata(fresh_storage, metadata):
     assert storage.get_gpu_usage_page('n1')['items'] == [{
         'gpu_index': 0, 'pid': 11, 'command': 'a', 'user': 'unknown',
         'cwd': '', 'type': 'compute', 'first_seen': now, 'last_seen': now,
-        'samples': 1, 'peak_gpu_mem': 0, 'last_gpu_mem': 0, 'peak_cpu': 0,
-        'peak_mem': 0, 'duration_ms': 1000,
+        'samples': 1, 'peak_gpu_mem': None, 'last_gpu_mem': None, 'peak_cpu': 0,
+        'peak_mem': 0, 'duration_ms': 0,
     }]
 
 
@@ -135,7 +135,7 @@ def test_gpu_history_selects_valid_metadata_independently(fresh_storage):
     item = storage.get_gpu_usage_page('n1')['items'][0]
 
     assert (item['user'], item['cwd'], item['type']) == ('bob', '/new', 'video')
-    assert (item['samples'], item['duration_ms'], item['last_gpu_mem']) == (5, 4000, 0)
+    assert (item['samples'], item['duration_ms'], item['last_gpu_mem']) == (5, 4000, None)
     assert (item['peak_gpu_mem'], item['peak_cpu'], item['peak_mem']) == (9000, 80, 12)
 
 
