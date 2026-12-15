@@ -162,6 +162,49 @@ async function testAckAllEventsRefreshesAfterSuccessfulAcknowledgement() {
   assert.strictEqual(h.el('toast').textContent, '已全部标记为已读');
 }
 
+async function testAckDiscardsReadStartedBeforeWrite() {
+  const h = harness();
+  const old = { events: [{ message: 'old', acknowledged: 0 }], unread: 1 };
+  h.context.renderEvents(old);
+  const pending = h.context.refreshEvents();
+  const ack = h.context.ackAllEvents();
+  h.requests[1].resolve(response({ acknowledged: 1 }));
+  await flush();
+  assert.strictEqual(h.requests.length, 3, 'ack must issue a read after the write');
+  h.requests[2].resolve(response({ events: [{ message: 'new', acknowledged: 1 }], unread: 0 }));
+  await ack;
+  h.requests[0].resolve(response(old));
+  await pending;
+  assert.strictEqual(h.el('alertCount').textContent, '0');
+  assert(h.el('alertList').innerHTML.includes('new'));
+  assert(!h.el('fl-events-wrap').innerHTML.includes('old'));
+}
+
+function testRestartAcceptsResetCounterButRejectsLateOldInstance() {
+  const h = harness();
+  const detail = (instance_id, completed_id) => ({ instance_id, server_id:'node-a',
+    status:'offline', refresh: { id:completed_id, completed_id, state:'completed' } });
+  assert(h.context.storeServerDetail('node-a', detail('before', 7200)));
+  assert(h.context.storeServerDetail('node-a', detail('after', 1)), 'restart must reset task IDs');
+  assert(!h.context.storeServerDetail('node-a', detail('before', 7201)), 'retired instance rolled back detail');
+  assert(!h.context.storeServerDetail('node-a', detail('after', 0)), 'same instance rolled back detail');
+  assert.strictEqual(h.run("cache['node-a'].instance_id"), 'after');
+}
+
+async function testRestartDuringProbeDoesNotWaitForOldTask() {
+  const h = harness();
+  const pending = h.context.requestNodeRefresh('node-a');
+  const rejected = assert.rejects(pending, /重启/);
+  h.requests[0].resolve(response({ instance_id:'before', refresh:{ id:7200, completed_id:7199 } }, 202));
+  await flush();
+  h.requests[1].resolve(response({ instance_id:'after', status:'offline', server_id:'node-a',
+    refresh:{ id:1, completed_id:1 } }));
+  await flush();
+  assert(!h.run("probing.has('node-a')"), 'probe is still waiting for a task from the previous service');
+  await rejected;
+  assert.strictEqual(h.run("cache['node-a'].instance_id"), 'after');
+}
+
 async function testCancelledRangeCannotRenderLateResponse() {
   for (const [kind, load, boxId, payload, cacheName] of [
     ['history', 'loadHistory', 'hist-chart', history, 'historyResponseCache'],
@@ -610,6 +653,30 @@ function testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero() {
   assert(partialHtml.includes('status-dot stale'), 'partially expired nodes need a neutral status dot');
 }
 
+function testDetailCacheFreshnessDoesNotOverrideFleetSummary() {
+  const h = harness();
+  const summary = { status:'online', name:'Alpha', host:'example.invalid', stale:false,
+    sample_age_seconds:0, stale_after_seconds:45, _clientReceivedAt:10000,
+    gpu_total:1, gpu_free:1, users_count:0, gpus_brief:[], cpu_usage:0, cpu_usage_valid:true };
+  const detail = { status:'online', stale:false, sample_age_seconds:46, stale_after_seconds:45,
+    _clientReceivedAt:10000, server_id:'alpha', users:[], gpus:[], cpu:{}, memory:{}, swap:{}, network:{}, disks:[] };
+  h.context.fixtureServers = { alpha: summary };
+  h.context.fixtureDetails = { alpha: detail };
+  h.run('servers = fixtureServers; cache = fixtureDetails; current = OVERVIEW_ID; Date.now = () => 11000');
+
+  h.context.refreshClientFreshness();
+  assert.strictEqual(h.run('cache.alpha.stale'), true, 'the expired detail cache should still be marked stale');
+  assert.strictEqual(h.run('servers.alpha.stale'), false,
+    'an expired detail cache must not overwrite the independently fresh fleet summary');
+
+  h.run("servers.alpha.sample_age_seconds = 46; cache.alpha.sample_age_seconds = 0; Date.now = () => 11000");
+  h.context.refreshClientFreshness();
+  assert.strictEqual(h.run('servers.alpha.stale'), true,
+    'a fresh detail cache must not hide an expired fleet summary');
+  assert.strictEqual(h.run('cache.alpha.stale'), false,
+    'the fleet summary state must not alter the independent detail freshness');
+}
+
 function testInitiallyStaleDetailDoesNotExposeCachedUsers() {
   const h = harness();
   const gpu = { ...unknownGpu, stale:true };
@@ -721,7 +788,8 @@ async function main() {
     testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight, testAckAllEventsReportsHttp500Failure,
     testAckAllEventsReportsHttp503Failure, testAckAllEventsReportsNetworkFailure,
     testAckAllEventsRejectsInvalidSuccessPayload,
-    testAckAllEventsRefreshesAfterSuccessfulAcknowledgement,
+    testAckAllEventsRefreshesAfterSuccessfulAcknowledgement, testAckDiscardsReadStartedBeforeWrite,
+    testRestartAcceptsResetCounterButRejectsLateOldInstance, testRestartDuringProbeDoesNotWaitForOldTask,
     testCancelledRangeCannotRenderLateResponse, testPauseCancelsAllAutomaticTasksAndResumeRefreshesOnce,
     testManualRequestsRemainAvailableWhilePaused, testVisibilityRestoresEachResourceOnlyOnce,
     testAcceptedRefreshWaitsForCompletedWatermarkIncludingOffline, testHiddenRefreshQueryResumesOriginalTask,
@@ -731,7 +799,7 @@ async function main() {
     testSparklinesBreakAtUnknownInsteadOfDrawingZero,
     testAllUnknownHistoryExplainsMissingMeasurements, testFleetMemoryAndNetworkCoverageInitialAndPatched,
     testSummaryResponsesNeverRollBackNewerFleetState, testTabBadgeDoesNotCallUnknownOrStaleGpuFull,
-    testNetworkPeakAndSparklineDoNotFabricateUnknownTotals, testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero, testInitiallyStaleDetailDoesNotExposeCachedUsers]) {
+    testNetworkPeakAndSparklineDoNotFabricateUnknownTotals, testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero, testDetailCacheFreshnessDoesNotOverrideFleetSummary, testInitiallyStaleDetailDoesNotExposeCachedUsers]) {
     try { await test(); console.log('PASS ' + test.name); }
     catch (error) { failures.push(test.name + ': ' + (error.stack || error)); }
   }

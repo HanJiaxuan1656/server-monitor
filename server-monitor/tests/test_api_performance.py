@@ -215,10 +215,7 @@ def test_gpu_usage_cache_does_not_cache_errors(monkeypatch):
 
     monkeypatch.setattr(monitor_app.storage, 'get_gpu_usage_page', fail_once)
     with monitor_app.app.test_client() as client:
-        try:
-            client.get('/api/gpu-usage/n1')
-        except RuntimeError:
-            pass
+        assert client.get('/api/gpu-usage/n1').status_code == 503
         result = client.get('/api/gpu-usage/n1')
 
     assert result.status_code == 200
@@ -239,8 +236,7 @@ def test_gpu_query_requests_error_propagation_to_avoid_caching_a_failed_empty_pa
 
     monkeypatch.setattr(monitor_app.storage, 'get_gpu_usage_page', fail_once)
     with monitor_app.app.test_client() as client:
-        with pytest.raises(RuntimeError, match='temporary storage error'):
-            client.get('/api/gpu-usage/n1')
+        assert client.get('/api/gpu-usage/n1').status_code == 503
         result = client.get('/api/gpu-usage/n1').get_json()
     assert result['items'] == [{'command': 'recovered'}]
 

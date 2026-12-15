@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import app as monitor
 import monitor_parser as parser
 import monitor_storage as storage
 from monitor_metrics import history_values
@@ -410,6 +411,62 @@ def test_run_confirmed_and_finished_between_writes_is_kept(quality_db):
     item, = storage.get_gpu_usage('n1')
     assert (item['first_seen'], item['last_seen'], item['duration_ms']) == (base + 1000, base + 61000, 60000)
     assert storage.stats()['samples'] == 8
+
+
+def _queue_finished_run(server_id, base):
+    for second in range(63):
+        data = sample(timestamp_ms=base + second * 1000)
+        procs = data['gpus'][0]['processes']
+        if second == 0 or second > 61:
+            procs.clear()
+        if second >= 50:
+            procs.append({'pid': 456, 'gpu_memory': 7})
+        storage.record_sample(server_id, data, now_mono=100 + second)
+
+
+def test_graceful_shutdown_flushes_only_confirmed_runs_once_across_restart(quality_db, monkeypatch):
+    monkeypatch.setattr(monitor.ssh_manager, 'close_all', lambda: None)
+    base = int(time.time() * 1000) - 90000
+    for node in ('n1', 'n2'):
+        _queue_finished_run(node, base)
+        assert not storage.get_gpu_usage(node)
+    monitor.shutdown_resources()
+    monitor.shutdown_resources()  # normal exit also runs the atexit hook
+    assert storage.init_storage({'storage_path': storage._DB_PATH}, str(quality_db))
+    for node in ('n1', 'n2'):
+        item, = storage.get_gpu_usage(node)
+        assert (item['pid'], item['samples'], item['duration_ms']) == (123, 8, 60000)
+    assert storage.stats()['samples'] == 14
+
+
+def test_offline_transition_during_commit_does_not_flush_the_same_run_twice(quality_db, monkeypatch):
+    base = int(time.time() * 1000) - 90000
+    _queue_finished_run('n1', base)
+    original_connect = storage._connect
+
+    def interrupt_during_write():
+        storage.interrupt_gpu_runs('n1')
+        return original_connect()
+
+    with monkeypatch.context() as during_write:
+        during_write.setattr(storage, '_connect', interrupt_during_write)
+        assert storage.record_sample('n1', sample(timestamp_ms=base + 70000, gpus=[]), now_mono=170)
+    storage.flush_gpu_runs()
+    item, = storage.get_gpu_usage('n1')
+    assert item['samples'] == 8
+
+
+def test_failed_shutdown_flush_can_retry_without_duplicate_rows(quality_db, monkeypatch):
+    monkeypatch.setattr(monitor.ssh_manager, 'close_all', lambda: None)
+    _queue_finished_run('n1', int(time.time() * 1000) - 90000)
+    storage._execute("CREATE TRIGGER fail_second BEFORE INSERT ON gpu_procs "
+                     "WHEN (SELECT COUNT(*) FROM gpu_procs) > 0 BEGIN SELECT RAISE(ABORT, 'fail'); END")
+    monitor.shutdown_resources()
+    assert not storage.get_gpu_usage('n1')
+    storage._execute('DROP TRIGGER fail_second')
+    monitor.shutdown_resources()
+    item, = storage.get_gpu_usage('n1')
+    assert item['samples'] == 8
 
 
 def test_unknown_process_memory_is_not_a_measured_zero_in_history(quality_db):

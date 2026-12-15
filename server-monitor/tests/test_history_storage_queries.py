@@ -120,7 +120,9 @@ def test_history_empty_uninitialized_and_bad_json_keep_safe_values(history_db, m
     page = storage.get_history_page('n1')
     assert [point['gpus'] for point in page['points']] == [[], [], [{'util': 7}]]
     monkeypatch.setattr(storage, '_initialized', False)
-    assert storage.get_history_page('n1', raise_on_error=True) == empty
+    assert storage.get_history_page('n1') == empty
+    with pytest.raises(RuntimeError, match='unavailable'):
+        storage.get_history_page('n1', raise_on_error=True)
 
 
 def test_large_response_batches_selected_ids_below_sqlite_variable_limit(history_db, monkeypatch):

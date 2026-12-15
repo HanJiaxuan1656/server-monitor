@@ -265,6 +265,75 @@ def test_paused_detail_expires_without_network_and_probe_recovers(page, live_ser
     expect(page.locator('#refreshStatusLabel')).to_have_text('已暂停')
 
 
+def test_restart_replaces_cached_free_gpu_without_reloading_the_page(page, live_server, monkeypatch):
+    monitor = live_server.monitor
+    monitor._collection_tasks['node-a'] = {'id': 7200, 'state': 'completed', 'completed_id': 7200}
+    open_node(page, live_server)
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    page.locator('#toggleRefreshBtn').click()
+    monkeypatch.setattr(monitor, 'INSTANCE_ID', 'new-service', raising=False)
+    monitor._collection_tasks['node-a'] = {'id': 1, 'state': 'completed', 'completed_id': 1}
+    monitor.server_cache['node-a']['gpus'][0].update(utilization=97, memory_used=18000)
+    page.locator('#toggleRefreshBtn').click()
+    expect(page.locator('#tab-badge-node-a')).to_contain_text('满载')
+    expect(page.locator('#gpu-gauge-pct-0')).to_have_text('97%')
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+
+
+def test_expiry_keeps_loaded_history_and_usage_without_fetching(page, live_server):
+    page.clock.install()
+    live_server.monitor.storage._execute(
+        'INSERT INTO gpu_procs(server_id,ts_ms,gpu_index,pid,user,cmd) VALUES(?,?,?,?,?,?)',
+        ('node-a', int(time.time() * 1000), 0, 55, 'alice', 'train.py'))
+    open_node(page, live_server)
+    open_history(page)
+    expect(page.locator('#gpu-usage-table')).to_contain_text('train.py')
+    page.locator('#toggleRefreshBtn').click()
+    requests = []
+    page.on('request', lambda r: requests.append(r.url) if '/api/' in r.url else None)
+    page.clock.fast_forward(65000)
+    expect(page.locator('#sample-freshness')).to_contain_text('过期')
+    expect(page.locator('#hist-count')).to_have_text('360 点')
+    expect(page.locator('#hist-chart svg')).to_be_visible()
+    expect(page.locator('#gpu-usage-table')).to_contain_text('train.py')
+    expect(page.locator('.range-loading')).to_have_count(0)
+    assert requests == []
+
+
+def test_process_read_failure_is_not_an_empty_gpu_and_recovers(page, live_server):
+    gpu = live_server.monitor.server_cache['node-a']['gpus'][0]
+    gpu.update(utilization=98, memory_used=20000, processes_valid=False)
+    open_overview_for_state_test(page, live_server)
+    expect(page.locator('#fl-user-rank')).to_contain_text('未知')
+    expect(page.locator('#fl-gpu-meta-node-a-0')).to_contain_text('未知')
+    page.locator('#tabs [data-sid="node-a"]').click()
+    expect(page.locator('#gpu-gauge-pct-0')).to_have_text('98%')
+    expect(page.locator('#gpu-proc-count-0')).to_have_text('未知')
+    expect(page.locator('#gpu-proc-tbody-0')).to_contain_text('进程信息采集失败')
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+    gpu.update(processes_valid=True, utilization=0, memory_used=0)
+    expect(page.locator('#gpu-proc-count-0')).to_have_text('0')
+    expect(page.locator('#gpu-proc-tbody-0')).to_contain_text('暂无 GPU 进程')
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    gpu['processes_valid'] = False
+    expect(page.locator('#gpu-proc-count-0')).to_have_text('未知')
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+
+
+def test_history_storage_failure_offers_retry_and_recovers(page, live_server, monkeypatch):
+    with monkeypatch.context() as failure:
+        failure.setattr(live_server.monitor.storage, '_initialized', False)
+        open_node(page, live_server)
+        page.locator('[data-detail-group="gpu-usage"] summary').click()
+        for box in ('#hist-chart', '#gpu-usage-table'):
+            expect(page.locator(box)).to_contain_text('暂不可用')
+            expect(page.locator(box + ' [data-range-retry]')).to_be_visible()
+    page.locator('[data-range-retry="history"]').click()
+    page.locator('[data-range-retry="gpuUsage"]').click()
+    expect(page.locator('#hist-chart svg')).to_be_visible()
+    expect(page.locator('#gpu-usage-count')).to_have_text('0 条')
+
+
 def test_paused_fleet_expires_without_fetching_or_claiming_all_cards_busy(page, live_server):
     page.goto(live_server.url)
     expect(page.locator('.fleet-pool-copy')).to_be_visible()
@@ -290,6 +359,44 @@ def test_paused_fleet_expires_without_fetching_or_claiming_all_cards_busy(page, 
         Path(output).mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(Path(output) / 'paused-fleet-stale.png'), full_page=True, animations='disabled')
 
+
+
+def test_cached_detail_age_cannot_flip_fleet_freshness(page, live_server):
+    console_errors = open_overview_for_state_test(page, live_server)
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !isFetching && !eventsRequest')
+
+    fresh_summary_state = page.evaluate('''() => {
+      const now = Date.now();
+      Object.assign(servers['node-a'], {stale:false, sample_age_seconds:0,
+        stale_after_seconds:45, _clientReceivedAt:now});
+      cache['node-a'] = {status:'online', stale:false, sample_age_seconds:46,
+        stale_after_seconds:45, _clientReceivedAt:now};
+      refreshClientFreshness();
+      return {summary:servers['node-a'].stale, detail:cache['node-a'].stale};
+    }''')
+    assert fresh_summary_state == {'summary':False, 'detail':True}
+    expect(page.locator('#tab-dot-node-a')).to_have_class('status-dot online')
+    expect(page.locator('#fl-card-node-a .status-dot.online')).to_be_visible()
+    output = os.environ.get('TELEMETRY_E2E_SCREENSHOTS')
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / 'fresh-summary-old-detail-cache.png'),
+                        full_page=True, animations='disabled')
+
+    stale_summary_state = page.evaluate('''() => {
+      const now = Date.now();
+      Object.assign(servers['node-a'], {stale:false, sample_age_seconds:46,
+        stale_after_seconds:45, _clientReceivedAt:now});
+      Object.assign(cache['node-a'], {stale:false, sample_age_seconds:0,
+        stale_after_seconds:45, _clientReceivedAt:now});
+      refreshClientFreshness();
+      return {summary:servers['node-a'].stale, detail:cache['node-a'].stale};
+    }''')
+    assert stale_summary_state == {'summary':True, 'detail':False}
+    expect(page.locator('#tab-dot-node-a')).to_have_class('status-dot stale')
+    expect(page.locator('#fl-card-node-a .status-dot.stale')).to_be_visible()
+    assert console_errors == []
 
 def test_all_expired_fleet_metrics_render_unknown(page, live_server):
     console_errors = open_overview_for_state_test(page, live_server)

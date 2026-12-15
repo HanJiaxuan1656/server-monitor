@@ -151,7 +151,11 @@ function renderEvents(payload) {
 }
 
 async function refreshEvents(options = {}) {
-  if (eventsRequest) return eventsPromise || false;
+  if (eventsRequest) {
+    if (!options.afterAck) return eventsPromise || false;
+    // A read started before the acknowledgement can still contain unread rows.
+    eventsRequest.abort();
+  }
   const controller = new AbortController();
   const cancel = () => controller.abort();
   if (options.signal) {
@@ -224,7 +228,7 @@ async function ackAllEvents() {
     if (!payload || !Number.isInteger(payload.acknowledged) || payload.acknowledged < 0) {
       throw apiError('返回数据格式异常', 'INVALID_JSON');
     }
-    if (!await refreshEvents()) throw apiError('告警数据暂不可用，未能确认已读状态', 'STORAGE_UNAVAILABLE');
+    if (!await refreshEvents({ afterAck: true })) throw apiError('告警数据暂不可用，未能确认已读状态', 'STORAGE_UNAVAILABLE');
     showToast('已全部标记为已读');
   } catch (error) {
     showToast('标记已读失败：' + (error.message || '请稍后重试'));
@@ -257,6 +261,8 @@ let summaryRequestVersion = 0;
 let summaryAppliedVersion = 0;
 let cache = {};
 const detailResponseVersions = new Map();
+let serviceInstance = null;
+const retiredInstances = new Set();
 let probing = new Set();
 const nodeRefreshRequests = new Map();
 const manualRefreshRequests = new Map();
@@ -609,10 +615,6 @@ function refreshClientFreshness() {
     if (!detail || detail.status !== 'online') return;
     const stale = clientDataIsStale(detail, now);
     if (Boolean(detail.stale) !== stale) { detail.stale = stale; changed = true; }
-    if (servers[id] && Boolean(servers[id].stale) !== stale) {
-      servers[id].stale = stale;
-      changed = true;
-    }
   });
   if (!changed) return;
   renderTabs();
@@ -620,10 +622,33 @@ function refreshClientFreshness() {
   else if (cache[current]) renderDashboard(cache[current], { loadResources: false });
 }
 
+// A restarted collector issues task numbers from 1 again. Ignore delayed
+// responses from retired processes even if their counters are much larger.
+function acceptServiceInstance(id) {
+  if (!id) return !serviceInstance;
+  if (id === serviceInstance) return true;
+  if (retiredInstances.has(id)) return false;
+  if (serviceInstance) {
+    retiredInstances.add(serviceInstance);
+    cache = {};
+    detailResponseVersions.clear();
+    abortRangeRequest('history');
+    abortRangeRequest('gpuUsage');
+    historyResponseCache.clear();
+    gpuUsageResponseCache.clear();
+    // Never leave an old allocation button visible while the new detail loads.
+    if (current !== OVERVIEW_ID) renderDashboard({ server_id: current, status: 'loading' });
+  }
+  serviceInstance = id;
+  return true;
+}
+
 async function refreshServerSummary(options = {}) {
   const version = ++summaryRequestVersion;
   const payload = await apiFetchJson('/api/servers', options);
   if ((options.signal && options.signal.aborted) || version < summaryAppliedVersion) return false;
+  const first = Object.values(payload)[0];
+  if (first && !acceptServiceInstance(first.instance_id)) return false;
   const receivedAt = Date.now();
   Object.values(payload).forEach(server => { if (server) server._clientReceivedAt = receivedAt; });
   servers = payload;
@@ -687,12 +712,13 @@ async function fetchAll(options = {}) {
 }
 
 function storeServerDetail(targetId, data, expectedVersion) {
+  if (expectedVersion !== undefined && expectedVersion !== (detailResponseVersions.get(targetId) || 0)) return false;
+  if (!acceptServiceInstance(data.instance_id)) return false;
   const previous = cache[targetId];
   const watermark = data.refresh && data.refresh.completed_id;
   const previousWatermark = previous && previous.refresh && previous.refresh.completed_id;
   if (Number.isInteger(watermark) && Number.isInteger(previousWatermark) && watermark < previousWatermark) return false;
   const version = detailResponseVersions.get(targetId) || 0;
-  if (expectedVersion !== undefined && expectedVersion !== version) return false;
   data._clientReceivedAt = Date.now();
   cache[targetId] = data;
   detailResponseVersions.set(targetId, version + 1);
@@ -743,16 +769,20 @@ async function performNodeRefresh(targetId) {
     });
     let data = accepted.payload;
     const taskId = data.refresh && data.refresh.id;
+    const taskInstance = data.instance_id;
+    let interrupted = false;
     if (accepted.status === 202) {
+      if (!acceptServiceInstance(taskInstance)) throw apiError('服务已重启，请重新探测', 'SERVICE_RESTARTED');
       showToast('探测已提交');
       if (!Number.isInteger(taskId)) throw apiError('探测任务编号缺失', 'INVALID_JSON');
       const deadline = Date.now() + 60000;
       while (Date.now() < deadline) {
         data = await readVisibleRefreshResult('/api/server/' + encodeURIComponent(targetId));
+        if (taskInstance && data.instance_id !== taskInstance) { interrupted = true; break; }
         if (data.refresh && Number(data.refresh.completed_id) >= taskId) break;
         await pauseDelay(500);
       }
-      if (!data.refresh || Number(data.refresh.completed_id) < taskId) {
+      if (!interrupted && (!data.refresh || Number(data.refresh.completed_id) < taskId)) {
         throw apiError('探测仍在进行，请稍后查看', 'REFRESH_PENDING');
       }
     }
@@ -762,6 +792,7 @@ async function performNodeRefresh(targetId) {
       pulseRefreshDot();
       loadHistory(true); loadGpuUsage(true);
     }
+    if (interrupted) throw apiError('服务已重启，请重新探测', 'SERVICE_RESTARTED');
     return data;
   } finally {
     probing.delete(targetId);
@@ -926,6 +957,7 @@ function freeBarColor(freePct) {
 }
 
 function gpuOccupancyText(gpu) {
+  if (gpu.processes_valid === false) return '进程信息不完整 · 占用用户未知';
   if (gpu.stale || gpu.allocation_state === 'unknown') return '状态未知';
   if (gpu.proc_users && gpu.proc_users.length) return gpu.proc_users.join(', ');
   if (gpu.free || gpu.allocation_state === 'free') return '空闲可抢占';
@@ -934,7 +966,7 @@ function gpuOccupancyText(gpu) {
 
 function freeGpuIds(gpus) {
   return (gpus || []).filter(g => g.free && !g.stale && g.allocation_state !== 'unknown'
-    && g.utilization_valid !== false && g.memory_valid !== false).map(g => g.index);
+    && g.processes_valid !== false && g.utilization_valid !== false && g.memory_valid !== false).map(g => g.index);
 }
 
 function freeGpuButtonHTML(gpus, compact = false) {
@@ -958,7 +990,7 @@ function fmtEventClock(ts) {
 function fleetAggregates(entries) {
   const result = {
     memUsed: 0, memTotal: 0, gpuMemUsed: 0, gpuMemTotal: 0,
-    rx: 0, tx: 0, hot: 0, hotNames: [], freeCards: [], users: {},
+    rx: 0, tx: 0, hot: 0, hotNames: [], freeCards: [], users: {}, incompleteOwners: 0,
     memValid: 0, rxValid: 0, txValid: 0, gpuMemValid: 0, tempValid: 0, gpuTotal: 0,
   };
   entries.forEach(([id, s]) => {
@@ -988,6 +1020,7 @@ function fleetAggregates(entries) {
           mem: Number(g.memory_used) || 0, total: Number(g.memory_total) || 0,
         });
       }
+      if (g.processes_valid === false || (g.proc_users || []).includes('unknown')) result.incompleteOwners++;
       const owners = Object.entries(g.user_memory_mib || {});
       owners.forEach(([u, raw]) => {
         if (!u || u === 'unknown') return;
@@ -1041,9 +1074,10 @@ function freeGpuPoolHTML(cards, stateUnknown = false) {
   return `<div class="fleet-insight-list">${rows}</div>`;
 }
 
-function userOccupancyHTML(rank, hasFreshOnline = true, staleOnlineCount = 0) {
+function userOccupancyHTML(rank, hasFreshOnline = true, staleOnlineCount = 0, incompleteOwners = 0) {
   if (!rank.length) {
     if (!hasFreshOnline) return emptyStateHTML('GPU 占用未知', '没有有效的在线节点采样，无法确认任务状态');
+    if (incompleteOwners) return emptyStateHTML('GPU 占用用户未知', `${incompleteOwners} 张卡的进程信息不完整`);
     if (staleOnlineCount) return emptyStateHTML('有效节点暂无 GPU 占用', `${staleOnlineCount} 台节点数据已过期，任务状态未知`);
     return emptyStateHTML('暂无 GPU 占用', '在线节点当前没有 GPU 计算进程');
   }
@@ -1130,7 +1164,9 @@ function renderFleetOverview() {
   const usersSummary = usersUnknown
     ? coverageNote ? `${coverageNote}，会话数未知` : '\u65e0\u6709\u6548\u5728\u7ebf\u8282\u70b9\uff0c\u4f1a\u8bdd\u6570\u672a\u77e5'
     : `有效节点会话 ${totalUsers}${coverageSuffix}`;
-  const rankCoverage = coverageNote || (usersUnknown ? '数据未知' : `${onlineEntries.length} 台有效`);
+  const rankCoverage = [coverageNote, agg.incompleteOwners ? `${agg.incompleteOwners} 张卡进程信息不完整` : '']
+    .filter(Boolean).join('，') || (usersUnknown ? '数据未知' : `${onlineEntries.length} 台有效`);
+  const rankHTML = userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount, agg.incompleteOwners);
 
   if (lastViewSig !== sig) {
     lastViewSig = sig;
@@ -1200,7 +1236,7 @@ function renderFleetOverview() {
           </div>
           <div class="card fleet-insight-card">
             <div class="fleet-insight-head"><span class="fleet-insight-title">用户占用排行</span><span class="count-pill" id="fl-user-rank-coverage">${esc(rankCoverage)}</span></div>
-            <div id="fl-user-rank">${userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount)}</div>
+            <div id="fl-user-rank">${rankHTML}</div>
           </div>
         </div>
       </div>
@@ -1237,7 +1273,7 @@ function renderFleetOverview() {
     setText('fl-free-count', unresolvedOnly ? '空闲数未知' : `${agg.freeCards.length} 张空闲${coverageSuffix}`);
     setHTMLIfChanged('fl-free-pool', freeGpuPoolHTML(agg.freeCards, unresolvedOnly));
     setText('fl-user-rank-coverage', rankCoverage);
-    setHTMLIfChanged('fl-user-rank', userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount));
+    setHTMLIfChanged('fl-user-rank', rankHTML);
     patchFleetOverview(entries);
   }
 }
@@ -1417,6 +1453,10 @@ function renderDashboard(d, options = {}) {
   const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|probe:${probing.has(d.server_id)}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
 
   if (lastViewSig !== viewSig) {
+    // The freshness clock can rebuild live metrics while polling is paused.
+    // Keep this node's range results, controls and hover listeners intact.
+    const savedRanges = options.loadResources === false && lastViewSig.startsWith(`online|${d.server_id}|`)
+      ? el.querySelector('[data-detail-group="gpu-usage"]') : null;
     lastViewSig = viewSig;
     lastUsersStructSig = '';
     lastProcSigs = {};
@@ -1430,8 +1470,10 @@ function renderDashboard(d, options = {}) {
       detailGroupHTML('users', '在线用户', d.stale ? '数据已过期' : `${(d.users || []).length} 会话`, `<div id="users-wrap">${usersHTML(d, true)}</div>`) +
       detailGroupHTML('sys-disk', '系统资源与磁盘', `${disks.length} 分区`, sysAndDiskHTML(d, disks));
     lastUsersStructSig = computeUsersStructSig(d);
-    (d.gpus || []).forEach(g => { lastProcSigs[g.index] = computeProcsSig(g.processes); });
-    if (options.loadResources !== false) {
+    (d.gpus || []).forEach(g => { lastProcSigs[g.index] = computeProcsSig(g); });
+    if (savedRanges) {
+      el.querySelector('[data-detail-group="gpu-usage"]').replaceWith(savedRanges);
+    } else if (options.loadResources !== false) {
       loadHistory();
       loadGpuUsage();
     }
@@ -1592,12 +1634,12 @@ function patchDashboard(d, disks) {
     const sparkBox = document.getElementById(`gpu-spark-box-${idx}`);
     if (sparkBox) sparkBox.innerHTML = gpuTrendChartSVG(idx, gpuHist, gpuTimes, (d.poll_interval || 1) * 1000);
 
-    const pSig = computeProcsSig(g.processes);
+    const pSig = computeProcsSig(g);
     if (lastProcSigs[idx] !== pSig) {
       lastProcSigs[idx] = pSig;
-      setText(`gpu-proc-count-${idx}`, g.stale ? '未知' : g.processes.length);
+      setText(`gpu-proc-count-${idx}`, gpuProcessCount(g));
       const tbody = document.getElementById(`gpu-proc-tbody-${idx}`);
-      if (tbody) tbody.innerHTML = gpuProcRowsHTML(g.processes, idx, g.stale);
+      if (tbody) tbody.innerHTML = gpuProcRowsHTML(g.processes, idx, g.stale, g.processes_valid);
     } else {
       g.processes.forEach((p, rowIdx) => {
         setText(`gpu-proc-cpu-${idx}-${p.pid}-${rowIdx}`, `CPU ${Number(p.cpu_percent || 0).toFixed(0)}%`);
@@ -1939,11 +1981,19 @@ function procTypeBadgeHTML(type) {
   return `<span class="proc-type-pill gfx">${text}</span>`;
 }
 
-function gpuProcRowsHTML(procs, gpuIdx, stale = false) {
+function gpuProcessCount(gpu) {
+  return gpu.stale || gpu.processes_valid === false ? '未知' : gpu.processes.length;
+}
+
+function gpuProcRowsHTML(procs, gpuIdx, stale = false, valid = true) {
+  if (stale) return `<tr><td colspan="4">${emptyStateHTML('数据已过期', 'GPU 进程状态未知，等待新的采样')}</td></tr>`;
   if (!procs || procs.length === 0) {
-    return `<tr><td colspan="4">${emptyStateHTML(stale ? '数据已过期' : '暂无 GPU 进程', stale ? 'GPU 进程状态未知，等待新的采样' : '该卡当前没有运行中的计算或图形任务')}</td></tr>`;
+    const message = valid ? emptyStateHTML('暂无 GPU 进程', '该卡当前没有运行中的计算或图形任务')
+      : emptyStateHTML('进程信息采集失败', '占用用户未知，等待下一次采样');
+    return `<tr><td colspan="4">${message}</td></tr>`;
   }
-  return procs.map((p, rowIdx) => {
+  const warning = valid ? '' : '<tr><td colspan="4">进程信息不完整，仅显示已采集到的进程</td></tr>';
+  return warning + procs.map((p, rowIdx) => {
     const cmdKey = `gpu-${gpuIdx}-${p.pid}`;
     const expCls = expandedCmdKeys.has(cmdKey) ? ' expanded' : '';
     const cwdHtml = p.cwd
@@ -2026,10 +2076,10 @@ function gpuCardHTML(g, arrIdx, history = [], pollInterval = 1) {
       <div class="gpu-spark-box" id="gpu-spark-box-${g.index}">${gpuTrendChartSVG(g.index, gpuHist, history.map(h => h.ts ?? h.t ?? ''), pollInterval * 1000)}</div>
     </div>
     <div class="gpu-procs">
-      <h4><span>运行中的 GPU 进程 (<span id="gpu-proc-count-${g.index}">${g.stale ? '未知' : g.processes.length}</span>)</span><span style="font-weight:500;text-transform:none;letter-spacing:0">点击目录可复制 · 点击命令展开</span></h4>
+      <h4><span>运行中的 GPU 进程 (<span id="gpu-proc-count-${g.index}">${gpuProcessCount(g)}</span>)</span><span style="font-weight:500;text-transform:none;letter-spacing:0">点击目录可复制 · 点击命令展开</span></h4>
       <div class="table-scroll">
         <table class="proc-table"><thead><tr><th>用户</th><th>PID</th><th>显存 / CPU</th><th>任务命令与目录</th></tr></thead>
-        <tbody id="gpu-proc-tbody-${g.index}">${gpuProcRowsHTML(g.processes, g.index, g.stale)}</tbody></table>
+        <tbody id="gpu-proc-tbody-${g.index}">${gpuProcRowsHTML(g.processes, g.index, g.stale, g.processes_valid)}</tbody></table>
       </div>
     </div>
   </div>`;
@@ -2158,8 +2208,9 @@ function pbarHTML(label, pct, detail, idPrefix) {
     <div class="pbar"><div class="pbar-fill" id="${idPrefix}-bar" style="width:${cp}%;background:${color}"></div></div></div>`;
 }
 
-function computeProcsSig(procs) {
-  return (procs || []).map(p => `${p.pid}:${p.type || 'compute'}:${p.user}:${p.gpu_memory}:${p.cwd || ''}:${p.command}`).join('|');
+function computeProcsSig(gpu) {
+  return `${gpu.processes_valid !== false}|` + (gpu.processes || []).map(p =>
+    `${p.pid}:${p.type || 'compute'}:${p.user}:${p.gpu_memory}:${p.cwd || ''}:${p.command}`).join('|');
 }
 function computeUsersStructSig(d) {
   return (d.users || []).map(u => `${u.name}:${u.tty}:${u.from}:${u.login}`).join('|');
@@ -2512,6 +2563,7 @@ function showRangeError(kind, error) {
   delete box.dataset.rangeKey;
   let reason = '网络连接失败，请检查连接后重试';
   if (error && error.code === 'REQUEST_TIMEOUT') reason = '请求超时，请重试';
+  else if (error && error.code === 'HTTP_ERROR' && error.status === 503) reason = '历史数据暂不可用（HTTP 503），请稍后重试';
   else if (error && error.code === 'HTTP_ERROR') reason = '服务返回 HTTP ' + error.status;
   else if (error && error.code === 'INVALID_JSON') reason = '返回数据格式异常，请重试';
   box.innerHTML = '<div class="empty-state"><span class="empty-title">'

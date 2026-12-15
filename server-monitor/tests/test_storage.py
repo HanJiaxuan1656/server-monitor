@@ -81,6 +81,23 @@ def _sustain_health_warning(clock, server_id, data):
     monitor_app.evaluate_health_events(server_id, data)
 
 
+@pytest.mark.parametrize('endpoint', ['history', 'gpu-usage'])
+def test_history_read_errors_are_retryable_and_never_cached_as_empty(client, monkeypatch, endpoint):
+    url = f'/api/{endpoint}/182'
+    with monkeypatch.context() as failure:
+        failure.setattr(storage, '_initialized', False)
+        response = client.get(url)
+        assert response.status_code == 503 and response.get_json()['error']
+    with monkeypatch.context() as failure:
+        def unavailable():
+            raise sqlite3.OperationalError('private database path')
+        failure.setattr(storage, '_connect', unavailable)
+        response = client.get(url)
+        assert response.status_code == 503 and 'private database path' not in response.get_data(as_text=True)
+    recovered = client.get(url)
+    assert recovered.status_code == 200 and recovered.get_json()['total'] == 0
+
+
 def test_init_storage_creates_schema(fresh_storage):
     assert fresh_storage.exists()
     stats = storage.stats()

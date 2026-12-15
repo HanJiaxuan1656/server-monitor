@@ -29,11 +29,17 @@ _POLL_INTERVAL = 1.0
 _event_seen = {}
 _latched = set()
 _lock = threading.Lock()
+_writes_idle = threading.Condition(_lock)
 _event_lock = threading.Lock()
 _initialized = False
 _migration_pending = False
 _sample_write_failed = False
 _MIGRATION_BATCH_SIZE = 5000
+
+_INSERT_GPU_PROCS = (
+    'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
+    'type, cpu_percent, mem_percent, cwd, cmd, run_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS samples (
@@ -280,6 +286,39 @@ def interrupt_gpu_runs(server_id):
             _proc_candidates[server_id] = RunState(ready=state.ready)
 
 
+def _discard_committed_batch(server_id, ready):
+    # Called under _lock. An offline transition keeps the batch but drops active runs.
+    state = _proc_candidates.get(server_id)
+    if state and ready and state.ready is ready:
+        _proc_candidates[server_id] = RunState(active=state.active)
+
+
+def flush_gpu_runs():
+    """Persist confirmed snapshots on shutdown, without promoting short visits."""
+    if not _initialized:
+        return
+    with _writes_idle:
+        if not _writes_idle.wait_for(lambda: not _pending_writes, timeout=6):
+            logger.warning('关闭时仍有采样写入，繁忙节点的 GPU 记录将留待重试')
+        batches = {sid: state.ready for sid, state in _proc_candidates.items()
+                   if state.ready and sid not in _pending_writes}
+        if not batches:
+            return
+        _pending_writes.update(batches)
+    try:
+        _execute(_INSERT_GPU_PROCS, [row for batch in batches.values() for row in batch])
+        with _lock:
+            for sid, ready in batches.items():
+                _discard_committed_batch(sid, ready)
+    except Exception as exc:
+        # Leave the batches available for the atexit retry after a failed commit.
+        logger.warning('关闭时写入 GPU 进程历史失败: %s', exc)
+    finally:
+        with _writes_idle:
+            _pending_writes.difference_update(batches)
+            _writes_idle.notify_all()
+
+
 def record_sample(server_id, data, now_mono=None):
     """Observe every poll for PID boundaries, throttling only the database writes."""
     global _sample_write_failed
@@ -314,17 +353,15 @@ def record_sample(server_id, data, now_mono=None):
                      readings['gpu_util_avg']),
                 )
                 if procs:
-                    conn.executemany(
-                        'INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, gpu_mem, '
-                        'type, cpu_percent, mem_percent, cwd, cmd, run_id) '
-                        'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', procs,
-                    )
+                    conn.executemany(_INSERT_GPU_PROCS, procs)
         finally:
             conn.close()
         with _lock:
             # An offline transition can invalidate this state while SQLite is busy.
             if _proc_candidates.get(server_id) is previous:
                 _proc_candidates[server_id] = updated
+            else:
+                _discard_committed_batch(server_id, previous.ready)
             _last_written[server_id] = now_mono
             _sample_write_failed = False
         return True
@@ -334,8 +371,9 @@ def record_sample(server_id, data, now_mono=None):
         logger.warning('写入节点 %s 采样失败: %s', server_id, exc)
         return False
     finally:
-        with _lock:
+        with _writes_idle:
             _pending_writes.discard(server_id)
+            _writes_idle.notify_all()
 
 
 def add_event(server_id, level, kind, message, dedup_seconds=300,
@@ -529,6 +567,8 @@ def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_e
     empty = {'points': [], 'total': 0, 'start_ms': start_ms, 'end_ms': end_ms,
              'sample_interval_ms': interval_ms}
     if not _initialized:
+        if raise_on_error:
+            raise RuntimeError('History storage is unavailable')
         return empty
     try:
         max_points = max(1, int(max_points))
@@ -595,6 +635,8 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
     """
     empty = {'items': [], 'total': 0, 'truncated': False}
     if not _initialized:
+        if raise_on_error:
+            raise RuntimeError('GPU history storage is unavailable')
         return empty
     try:
         # 白名单映射，避免把外部输入拼进 SQL。

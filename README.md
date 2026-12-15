@@ -680,7 +680,7 @@ Cache-Control: no-store
 | `GET` | `/api/server/<id>` | 单节点完整数据 + 内存历史 |
 | `POST` | `/api/server/<id>/refresh` | 提交/复用该节点的异步探测，返回 202、缓存详情和 `refresh` 任务元数据（有限流） |
 | `GET` | `/api/history/<id>?hours=24&limit=8760&max_points=120` | SQLite 历史点，`hours` 范围 0.1～720；`limit` 可选，缺省按 `storage_interval` 自动估算（24h/10s 约 8760 点，上限 200000）。`max_points` 控制响应点数，默认 120、范围 1～1200；预算允许时保留分桶极值与区间首尾（1 点时保留最新点），`total` 返回本次读取的原始点数 |
-| `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000&sort=time` | 对完整时间窗口按 GPU + 实际任务（`run_id`）聚合，含用户、首末时间、完整采样数、峰值与末次显存；`limit` 限制返回的任务组数量（上限 100000），`sort=time` 按最近结束时间倒序（默认）、`sort=duration` 按持续时长倒序；响应包含 `items`、总组数 `total` 和截断标记 `truncated`；相同节点/范围/上限/排序的结果缓存 15 秒，数据库读取失败返回 500 且不缓存 |
+| `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000&sort=time` | 在完整时间窗口内按 GPU 和实际任务（`run_id`）聚合，包含用户、首末时间、采样数、峰值与末次显存。`limit` 限制返回的任务组数量（上限 100000）。`sort=time` 按最近结束时间倒序（默认），`sort=duration` 按持续时长倒序。响应包含 `items`、总组数 `total` 和截断标记 `truncated`。相同节点、范围、上限和排序的成功结果缓存 15 秒。 |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数；`limit` 上限 2000，`unread=1` 只返回未读事件 |
 | `POST` | `/api/events/ack` | 全部标记已读，成功返回 `acknowledged` 数量；存储不可用或写入失败返回 503，页面提示失败并保留重试入口 |
 
@@ -716,6 +716,7 @@ Cache-Control: no-store
         "memory_valid": true,
         "free": false,
         "allocation_state": "busy",
+        "processes_valid": true,
         "proc_users": ["alice"]
       }
     ]
@@ -725,6 +726,8 @@ Cache-Control: no-store
 
 节点离线时返回 `status: "offline"` 与 `error` 字段；尚未采集到数据时返回 `status: "loading"`。
 
+摘要和详情中的 `processes_valid` 表示该卡进程列表是否完整。采集失败时，进程数显示为“未知”。只采到部分进程时，明细保留可见的记录，用户排行也会提示覆盖不全。
+
 指标的真实零与未知值有区别：摘要中的无效标量为 `null` 并带有效性标志；详情保留原始数值和 `*_valid` 标志以兼容现有调用方，读取时必须同时检查标志。GPU 的 `allocation_state` 为 `unknown` / `free` / `busy`；未知或陈旧时 `free: false`，不能仅凭占位零判断空闲。详情和摘要均含 `last_success_ms`、`sample_age_seconds`、`stale`，用于显示上次成功采样时间、样本年龄和陈旧提示。
 
 刷新返回 `202 Accepted` 只表示任务已被接受，不能据此声称数据已经更新。响应及后续 `GET /api/server/<id>` 都包含：
@@ -732,11 +735,16 @@ Cache-Control: no-store
 ```json
 {
   "server_id": "node-a",
+  "instance_id": "345d937cbb3746f19e415d3968026ee7",
   "refresh": {"id": 7, "state": "running", "completed_id": 6}
 }
 ```
 
-`id` 是每节点递增的任务编号，任务状态为 `queued`、`running`、`completed`、`timed_out`；从未提交任务时为 `id: 0, state: "idle", completed_id: 0`。已有在途任务会复用同一编号。调用方记录请求得到的 `id`，通过详情接口轮询，直到 `completed_id >= 请求编号`；离线结果也算完成。完成水位可避免恰逢下一次后台采样时错误地一直等待。刷新仍要求有效 CSRF Token，限流返回 `429`，调度不可用返回 `503`。
+摘要、详情和探测响应都提供 `instance_id`，每次启动服务时生成。只有同一实例、同一节点的任务编号可以比较。服务重启后，页面会清空上一个实例的缓存并接收新的采样。若重启中断了手动探测，页面会提示重新探测。
+
+`id` 在每个节点上递增。任务状态包括 `queued`、`running`、`completed`、`timed_out`。从未提交任务时为 `id: 0, state: "idle", completed_id: 0`。已有在途任务会复用同一编号。调用方记录 `instance_id` 和 `id` 后轮询详情。实例发生变化时停止等待旧任务。实例相同时，`completed_id >= 请求编号` 表示探测完成，离线结果也算完成。刷新仍要求有效 CSRF Token，限流返回 `429`，调度不可用返回 `503`。
+
+历史趋势和 GPU 使用明细在存储未初始化或读取失败时返回 `503`，页面显示重试按钮。只有查询成功且没有记录时才显示空列表。失败结果不会写入缓存。
 
 `/api/history/<id>` 返回 `{points, total, start_ms, end_ms, sample_interval_ms}` 等元数据。每点包含 `ts_ms`（epoch 毫秒）、可空的 `cpu`、`mem`、`gpu_util_avg`、上下行速率、每卡明细 `gpus`，以及 `segments: {cpu, mem, gpu}`；分段编号为整数，未知点对应 `null`。分段在抽样前计算，读数无效或间隔超过 `3 * max(storage_interval, poll_interval)` 时断开。`start_ms` / `end_ms` 保留请求时间窗口，`sample_interval_ms` 表示当前落盘/采集间隔基准；浏览器直接使用有界响应，不再抽样。
 
@@ -789,6 +797,7 @@ Cache-Control: no-store
 说明：
 
 - 实时采集每秒一次，但默认每 10 秒落盘一条（`storage_interval`），避免数据库写入过于频繁；
+- 正常关闭服务时会保存已确认且仍在等待写入的 GPU 进程快照。未达到 60 秒的任务仍会丢弃。断电或强制结束进程可能丢失尚未写入的数据。
 - 超过 `history_retention_days` 的数据在启动时清理，运行期间由独立维护线程每小时清理一次；
 - 警告类事件按“服务器 + 类型”闩锁：故障期间只记一条；需连续一段时间处于安全区才解锁（每类告警的门单独配置，默认 10 分钟），期间越过安全线或出现缺失/无效读数都会重新计时；解锁状态写入 SQLite（`events.resolved`），因此进程重启后仍不会重复提示；
 - 数据库不可用时写入安全降级，页面仍可正常实时刷新；告警写入失败不会把在线节点标为离线，持续越界的告警在存储恢复后会重试；
@@ -810,6 +819,7 @@ Cache-Control: no-store
 - 历史图与 GPU 趋势图的坐标轴、网格、tooltip 均为零依赖 SVG 实现，没有引入 Chart.js 或 CDN；
 - 请求统一走 `apiFetch`：自动带 CSRF 头、8 秒超时、401 跳登录、403/429 提示；
 - 历史图和 GPU 使用明细校验响应所属节点、时间范围及视图版本，切换后的旧响应不会覆盖当前页面；
+- 暂停刷新后，实时指标到期会显示“数据已过期”，已加载的历史趋势和 GPU 使用明细仍可查看。点击“全部已读”后，页面会重新查询告警，忽略操作前尚未返回的查询结果。
 - 摘要、详情、事件、历史与 GPU 明细统一受暂停/页面可见性控制，自动取消不显示错误；显式手动刷新、重试、已读操作仍可使用，页面暂停不停止服务端采集；
 - 图表按实际 epoch 时间定位，未知点和分段变化处断线；不把 `null` 转为零，单点及全未知序列有独立显示状态；
 - 每秒刷新采用“签名比对 + 局部更新”，结构不变时不重建整页，避免闪烁。

@@ -50,6 +50,19 @@ def test_refresh_accepts_without_entering_collection_or_waiting_for_node_lock(st
     assert len(state.jobs) == 1
 
 
+def test_summary_idle_detail_and_accepted_probe_share_service_instance(state):
+    with monitor.app.test_client() as client:
+        summary = client.get('/api/servers').get_json()['n1']
+        idle = client.get('/api/server/n1').get_json()
+        with client.session_transaction() as session:
+            session['csrf_token'] = 'fixed'
+        accepted = client.post('/api/server/n1/refresh', headers={'X-CSRF-Token': 'fixed'}).get_json()
+        queued = client.get('/api/server/n1').get_json()
+    assert idle.get('instance_id')
+    assert summary['instance_id'] == idle['instance_id'] == accepted['instance_id'] == queued['instance_id']
+    assert idle['refresh']['id'] == 0 and queued['refresh']['id'] == 1
+
+
 def test_background_and_forced_submission_reuse_the_same_task(state):
     assert monitor.collector_tick(100.0) == ['n1']
     first = monitor.submit_collection('n1', force=True)

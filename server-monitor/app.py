@@ -122,6 +122,8 @@ AUTH_STATE = {
 }
 GENERATED_PASSWORD = None
 ASSET_VERSION = str(int(time.time()))
+# Task numbers are local to one collector process, even across rapid restarts.
+INSTANCE_ID = secrets.token_hex(16)
 
 # ============ 配置加载与凭据隔离 ============
 def _cfg_int(val, default):
@@ -705,6 +707,7 @@ def shutdown_resources():
             _collector_pool = None
     except Exception as exc:
         logger.debug('关闭采集线程池失败: %s', exc)
+    storage.flush_gpu_runs()
     logger.info('采集线程池与 SSH 连接已关闭')
 
 
@@ -886,6 +889,7 @@ def _freshness(server_id, cached, now=None):
     if status in ('loading', 'online') and last is None and _collector_started_mono is not None:
         stale = now - _collector_started_mono > 45
     return {
+        'instance_id': INSTANCE_ID,
         'last_success_ms': _last_success_ms.get(server_id),
         'sample_age_seconds': round(age, 3) if age is not None else None,
         'stale_after_seconds': threshold,
@@ -927,6 +931,7 @@ def _gpu_brief(gpu, stale):
         'temperature_valid': temperature is not None,
         'memory_valid': used is not None and total is not None,
         'free': allocation == 'free', 'allocation_state': allocation,
+        'processes_valid': gpu.get('processes_valid', True) is True,
         'proc_users': list(dict.fromkeys(p.get('user') or 'unknown' for p in gpu.get('processes', []))),
         'user_memory_mib': by_user, 'unattributed_mib': remaining,
     }
@@ -1209,9 +1214,12 @@ def api_history(server_id):
     max_points = max(1, min(HISTORY_API_MAX_RESPONSE_POINTS, safe_int(
         request.args.get('max_points'), HISTORY_API_DEFAULT_RESPONSE_POINTS)))
     started = time.perf_counter()
-    page = storage.get_history_page(
-        server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True,
-        poll_interval=CONFIG.get('poll_interval', 1))
+    try:
+        page = storage.get_history_page(
+            server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True,
+            poll_interval=CONFIG.get('poll_interval', 1))
+    except Exception:
+        return jsonify({'error': '历史数据暂不可用，请稍后重试'}), 503
     storage_ms = (time.perf_counter() - started) * 1000
     started = time.perf_counter()
     sampled_points = page['points']
@@ -1259,8 +1267,11 @@ def api_gpu_usage(server_id):
         if not cached or now >= cached[0]:
             cache_status = 'miss'
             started = time.perf_counter()
-            page = storage.get_gpu_usage_page(
-                server_id, hours=hours, limit=limit, sort=sort, raise_on_error=True)
+            try:
+                page = storage.get_gpu_usage_page(
+                    server_id, hours=hours, limit=limit, sort=sort, raise_on_error=True)
+            except Exception:
+                return jsonify({'error': 'GPU 进程历史暂不可用，请稍后重试'}), 503
             storage_ms = (time.perf_counter() - started) * 1000
             snapshot = copy.deepcopy(page)
             with _gpu_usage_cache_lock:
