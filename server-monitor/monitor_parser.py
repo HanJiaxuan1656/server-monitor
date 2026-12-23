@@ -594,8 +594,9 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
         g['allocation_state'] = gpu_allocation_state(g)
         g['free'] = g['allocation_state'] == 'free'
         g['idle_seconds'] = None
-        if g['free'] and math.isfinite(now_mono):
-            key = (g['index'], buses[g['index']], g['name'], g['memory_total'])
+        bus_id = buses.get(g['index'])
+        if g['free'] and bus_id and math.isfinite(now_mono):
+            key = (g['index'], bus_id, g['name'], g['memory_total'])
             start, last = prior_idle.get(key, (now_mono, now_mono))
             if not 0 <= now_mono - last <= max_idle_gap:
                 start = now_mono

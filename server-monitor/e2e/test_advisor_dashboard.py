@@ -127,7 +127,7 @@ def test_rearming_once_does_not_replace_previous_desktop_notification(page, live
         assert page.evaluate('() => notices.length') == n
     expect(page.locator('#advisor-status')).to_contain_text('已结束')
     page.evaluate('() => notices[1].onerror()')
-    expect(page.locator('#advisor-delivery')).to_contain_text('本次桌面通知发送失败')
+    expect(page.locator('#advisor-delivery')).to_contain_text('单次桌面提醒发送失败，订阅已结束，请重新开启')
     expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
 
 
@@ -205,6 +205,7 @@ def test_dismissed_permission_can_be_retried_and_revocation_stops_watch(page, li
     expect(page.locator('#advisor-toggle')).to_have_text('取消提醒')
     page.evaluate("() => { Notification.permission = 'denied'; }")
     page.evaluate('() => fetchAll()')
+    expect(page.locator('#advisor-delivery')).to_contain_text('桌面通知权限已撤销')
     expect(page.locator('#advisor-toggle')).to_be_disabled()
     expect(page.locator('#advisor-node')).to_be_enabled()
     expect(page.locator('#advisor-test')).to_be_hidden()
@@ -226,6 +227,20 @@ def test_repeat_pause_and_cancel(page, live_server):
     page.locator('#advisor-toggle').click()
     expect(page.locator('#advisor-mode')).to_be_enabled()
     assert page.evaluate('() => notices.length') == 1
+
+
+def test_manual_cancel_clears_previous_delivery_error(page, live_server):
+    install_notifications(page)
+    start(page, live_server)
+    page.locator('#advisor-mode').select_option('repeat')
+    page.locator('#advisor-toggle').click()
+    page.evaluate('() => { window.failNextNotice = true; }')
+    setup_cards(live_server, 'node-a', {'idle_seconds': 60})
+    page.evaluate('() => fetchAll()')
+    expect(page.locator('#advisor-delivery')).to_contain_text('本次桌面通知发送失败')
+    page.get_by_role('button', name='取消提醒').click()
+    expect(page.locator('#advisor-delivery')).to_be_empty()
+    expect(page.locator('#advisor-toggle')).to_have_text('开启桌面提醒')
 
 
 def test_hidden_watch_polls_only_summary_and_stops_after_once(page, live_server):

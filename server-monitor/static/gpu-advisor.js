@@ -135,8 +135,11 @@ window.gpuAdvisor = (() => {
     if (!form) return;
     const permission = desktopPermission();
     if (watch && !watch.requesting && permission !== 'granted') {
-      watch = null;
-      syncBackground();
+      const reason = permission === 'denied'
+        ? '桌面通知权限已撤销，桌面提醒已停止。请重新允许通知后再开启。'
+        : '桌面通知不可用，桌面提醒已停止。';
+      stopWatch(reason, true);
+      return;
     }
     mode.disabled = filters.disabled = Boolean(watch);
     if (testButton) testButton.hidden = permission !== 'granted';
@@ -159,10 +162,11 @@ window.gpuAdvisor = (() => {
     delivery.classList.toggle('failed', failed);
   }
 
-  function sendDesktop(text, test = false) {
+  function sendDesktop(text, test = false, onFailure = null) {
     lastNotification = null;
     const failed = () => {
       deliveryStatus(`${test ? '测试通知发送失败' : '本次桌面通知发送失败'}，请检查浏览器的通知权限。`, true);
+      if (onFailure) onFailure();
       updateControls();
     };
     try {
@@ -180,10 +184,16 @@ window.gpuAdvisor = (() => {
     }
   }
 
-  function cancel() {
+  function stopWatch(message = '', failed = false) {
     watch = null;
+    if (message) deliveryStatus(message, failed);
+    else deliveryStatus();
     updateControls();
     syncBackground();
+  }
+
+  function cancel() {
+    stopWatch();
   }
 
   async function onSubmit(event) {
@@ -204,8 +214,10 @@ window.gpuAdvisor = (() => {
     }
     if (watch !== rule) return;
     if (permission !== 'granted') {
-      cancel();
-      if (desktopPermission() === 'default') deliveryStatus('未获得通知权限，未开启桌面提醒。', true);
+      const message = permission === 'denied'
+        ? '桌面通知权限已被阻止，未开启桌面提醒。请在浏览器站点设置中允许通知。'
+        : '未获得桌面通知权限，未开启桌面提醒。';
+      stopWatch(message, true);
       return;
     }
     rule.requesting = false;
@@ -216,15 +228,24 @@ window.gpuAdvisor = (() => {
 
   function observe(startedAt) {
     if (!watch || watch.requesting || !autoRefresh || startedAt < watch.started) return;
-    if (desktopPermission() !== 'granted') { cancel(); return; }
+    const permission = desktopPermission();
+    if (permission !== 'granted') {
+      stopWatch(permission === 'denied'
+        ? '桌面通知权限已撤销，桌面提醒已停止。请重新允许通知后再开启。'
+        : '桌面通知不可用，桌面提醒已停止。', true);
+      return;
+    }
     const best = matches(watch.filter)[0];
     if (!gpuAlertDue(watch, Boolean(best), freshnessClock())) return;
     const text = `${best.name} · GPU ${indices(best)} 满足条件，每卡至少 ${freeMemory(best.minMemory)} 可用，已空闲 ${Math.floor(best.idle / 60)} 分钟`;
-    if (watch.once) {
+    const once = watch.once;
+    if (once) {
       onceCompleted = true;
       cancel();
     }
-    sendDesktop(text);
+    sendDesktop(text, false, once
+      ? () => deliveryStatus('单次桌面提醒发送失败，订阅已结束，请重新开启。', true)
+      : null);
   }
 
   // Ordinary polling stays suspended in hidden tabs. Only an explicit alert
