@@ -115,6 +115,45 @@
 </template>
 <div class="toast" id="toast"></div>
 
+<template id="usage-summary-template">
+  <details class="detail-group" data-detail-group="usage-summary">
+    <summary class="detail-summary">
+      <span class="detail-summary-title">GPU 资源使用统计</span>
+      <span class="detail-summary-tail">
+        <span class="detail-summary-hint">收起</span>
+        <span class="detail-summary-hint closed">展开</span>
+      </span>
+    </summary>
+    <div class="detail-body">
+      <div class="usage-summary-controls">
+        <div class="hist-range-group" role="group" aria-label="统计时段">
+          <button type="button" class="hist-range active" data-usage-summary-hours="24" aria-pressed="true">近 24 小时</button>
+          <button type="button" class="hist-range" data-usage-summary-hours="168" aria-pressed="false">近 7 天</button>
+          <button type="button" class="hist-range" data-usage-summary-hours="360" aria-pressed="false">近 15 天</button>
+        </div>
+        <label>服务器 <select id="usage-summary-server"><option value="">全部服务器</option></select></label>
+      </div>
+      <div id="usage-summary-status" role="status" class="gpu-usage-summary"></div>
+      <div id="usage-summary-results" hidden>
+        <div class="usage-summary-grid">
+          <div>
+            <div class="usage-summary-heading">
+              <h3>用户卡时排行</h3>
+              <select id="usage-summary-user" aria-label="筛选用户排行"><option value="">全部用户</option></select>
+            </div>
+            <div id="usage-summary-users"></div>
+          </div>
+          <div>
+            <div class="usage-summary-heading"><h3>GPU 使用情况（全部用户）</h3></div>
+            <div id="usage-summary-gpus"></div>
+          </div>
+        </div>
+        <p id="usage-summary-note"></p>
+      </div>
+    </div>
+  </details>
+</template>
+<script src="{{ url_for('static', filename='usage-summary.js', v=asset_version) }}" defer></script>
 <script src="{{ url_for('static', filename='gpu-advisor.js', v=asset_version) }}" defer></script>
 <script src="{{ url_for('static', filename='monitor.js', v=asset_version) }}" defer></script>
 </body>

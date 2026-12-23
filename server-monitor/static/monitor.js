@@ -338,6 +338,7 @@ function bandFlowHTML(rx, tx, compact = false) {
 
 document.addEventListener('DOMContentLoaded', () => {
   window.gpuAdvisor?.init();
+  window.usageSummary?.init();
   initDelegates();
   startAutoRefresh();
   refreshClientFreshness();
@@ -550,6 +551,7 @@ function stopAutoRefresh() {
   if (eventsRequest) eventsRequest.abort();
   abortRangeRequest('history');
   abortRangeRequest('gpuUsage');
+  window.usageSummary?.cancel();
   autoTimer = null;
 }
 
@@ -558,6 +560,7 @@ function refreshPageResources() {
   fetchAll({ automatic: true });
   refreshEvents();
   if (current !== OVERVIEW_ID) { loadHistory(true); loadGpuUsage(true); }
+  window.usageSummary?.load(true);
 }
 
 function toggleAutoRefresh() {
@@ -707,6 +710,7 @@ function acceptServiceInstance(id) {
     abortRangeRequest('gpuUsage');
     historyResponseCache.clear();
     gpuUsageResponseCache.clear();
+    window.usageSummary?.reset();
     // Never leave an old allocation button visible while the new detail loads.
     if (current !== OVERVIEW_ID) renderDashboard({ server_id: current, status: 'loading' });
   }
@@ -780,6 +784,7 @@ async function fetchAll(options = {}) {
         pulseRefreshDot();
       }
     }
+    if (autoRefresh) window.usageSummary?.load();
     setConnectionError(false);
   } catch (e) {
     if (controller.signal.aborted || (e && e.name === 'AbortError')) return;
@@ -927,6 +932,7 @@ function switchServer(id) {
   }
   abortRangeRequest('history');
   abortRangeRequest('gpuUsage');
+  window.usageSummary?.cancel();
   current = id;
   switchEpoch++;
   lastViewSig = '';
@@ -940,6 +946,7 @@ function switchServer(id) {
     if (reqEpoch !== switchEpoch || current !== id) return;
     if (id === OVERVIEW_ID) {
       renderFleetOverview();
+      window.usageSummary?.load();
     } else if (cache[id] || servers[id]?.status === 'offline') {
       renderDashboard(cachedDetailForView(id));
     } else {
@@ -1339,6 +1346,7 @@ function renderFleetOverview() {
           </div>
         </div>
       </div>
+      <div id="usage-summary-slot"></div>
       <div class="section anim-enter" style="--stagger:9">
         <div class="section-head">
           <h2 class="section-title"><span class="section-icon">${ICONS.offline}</span>警告</h2>
@@ -1377,6 +1385,7 @@ function renderFleetOverview() {
     patchFleetOverview(entries);
   }
   window.gpuAdvisor?.mount();
+  window.usageSummary?.mount();
 }
 
 function patchFleetOverview(entries) {
@@ -1523,6 +1532,7 @@ function fleetCardHTML(id, s, idx, animate = true) {
 /* === SINGLE SERVER DASHBOARD === */
 function renderDashboard(d, options = {}) {
   const advisorSlot = Object.keys(servers).length === 1 ? '<div id="advisor-slot"></div>' : '';
+  const summarySlot = advisorSlot ? '<div id="usage-summary-slot"></div>' : '';
   const dataExpired = Boolean(d.stale);
   if (dataExpired) {
     d = { ...d,
@@ -1558,9 +1568,10 @@ function renderDashboard(d, options = {}) {
     const sig = `offline|${d.server_id}|${d.error || ''}|${Boolean(advisorSlot)}`;
     if (lastViewSig !== sig) {
       lastViewSig = sig;
-      el.innerHTML = advisorSlot + offlineHTML(d);
+      el.innerHTML = advisorSlot + offlineHTML(d) + summarySlot;
     }
     window.gpuAdvisor?.mount();
+    if (summarySlot) window.usageSummary?.mount();
     return;
   }
 
@@ -1582,6 +1593,7 @@ function renderDashboard(d, options = {}) {
       overviewHTML(d) +
       advisorSlot +
       gpuSectionHTML(d) +
+      summarySlot +
       detailGroupHTML('gpu-usage', 'GPU 历史趋势与明细', '', gpuUsageBlock) +
       detailGroupHTML('users', '在线用户', d.stale ? '数据已过期' : `${(d.users || []).length} 会话`, `<div id="users-wrap">${usersHTML(d, true)}</div>`) +
       detailGroupHTML('sys-disk', '系统资源与磁盘', `${disks.length} 分区`, sysAndDiskHTML(d, disks));
@@ -1598,6 +1610,7 @@ function renderDashboard(d, options = {}) {
   }
   applyDetailValidity(d);
   window.gpuAdvisor?.mount();
+  if (summarySlot) window.usageSummary?.mount();
 }
 
 function applyDetailValidity(d) {
@@ -2751,6 +2764,7 @@ function fmtDuration(ms) {
 }
 
 function fmtUsageTimeFull(ts) {
+  if (ts === null || ts === undefined || ts === '') return '';
   const d = new Date(Number(ts));
   if (isNaN(d.getTime())) return '';
   const p = n => String(n).padStart(2, '0');

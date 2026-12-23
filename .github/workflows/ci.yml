@@ -65,6 +65,7 @@ jobs:
               message = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
               print('::error title=pytest failure::' + message)
       - run: node --check static/gpu-advisor.js
+      - run: node --check static/usage-summary.js
       - run: node --check static/monitor.js
       - run: node tests/js_smoke.js
       - run: node tests/js_reliability.js

@@ -1155,7 +1155,7 @@ def apply_security_headers(resp):
 
 _JSON_GZIP_MIN_SIZE = 512
 _GZIP_TELEMETRY_ENDPOINTS = frozenset((
-    'api_servers', 'api_server', 'api_history', 'api_gpu_usage',
+    'api_servers', 'api_server', 'api_history', 'api_gpu_usage', 'api_usage_summary',
 ))
 
 
@@ -1385,6 +1385,31 @@ def api_gpu_usage(server_id):
         'sort': sort,
         **page,
     })
+    response.headers['Server-Timing'] = (
+        'cache;desc="%s", cache_wait;dur=%.2f, storage;dur=%.2f'
+        % (cache_status, cache_wait_ms, storage_ms))
+    return response
+
+
+@app.route('/api/usage-summary')
+def api_usage_summary():
+    server_id = request.args.get('server_id') or None
+    if server_id is not None and server_id not in SERVERS:
+        return jsonify({'error': '未知服务器'}), 404
+    server_ids = (server_id,) if server_id else tuple(SERVERS)
+    hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
+    user = request.args.get('user', '').strip() or None
+    # 用户筛选只作用于排行，同一组节点和时间窗口共享整卡统计。
+    key = ('usage-summary', server_ids, hours)
+    try:
+        summary, cache_status, cache_wait_ms, storage_ms = _cached_range(
+            _gpu_usage_cache, key, lambda: storage.get_usage_summary(
+                server_ids, hours=hours, raise_on_error=True))
+    except Exception:
+        return jsonify({'error': 'GPU 使用统计暂不可用，请稍后重试'}), 503
+    if user:
+        summary = {**summary, 'users': [item for item in summary['users'] if item['user'] == user]}
+    response = jsonify({'server_id': server_id, 'hours': hours, 'user': user, **summary})
     response.headers['Server-Timing'] = (
         'cache;desc="%s", cache_wait;dur=%.2f, storage;dur=%.2f'
         % (cache_status, cache_wait_ms, storage_ms))

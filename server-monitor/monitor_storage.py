@@ -4,7 +4,7 @@
 仅使用标准库，每次操作独立连接（天然线程安全），不引入额外依赖。
 存储不可用时全部降级为 no-op，绝不影响实时监控主链路。
 """
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 import json
 import logging
@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 
-from monitor_gpu_runs import RunState, migrate_legacy_runs, observe_runs
+from monitor_gpu_runs import MIN_RUN_SECONDS, RunState, migrate_legacy_runs, observe_runs
 from monitor_metrics import history_values, metric_value
 
 logger = logging.getLogger('server_monitor.storage')
@@ -823,6 +823,141 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
         return {'items': rows, 'total': total, 'truncated': total > len(rows)}
     except Exception as exc:
         logger.warning('读取 GPU 进程历史失败: %s', exc)
+        if raise_on_error:
+            raise
+        return empty
+
+
+def _merge_usage_intervals(intervals):
+    """同一张卡上的并行进程只计算一次占用时长（毫秒）。"""
+    duration, end = 0, None
+    for start, stop in sorted(intervals):
+        if end is None or start > end:
+            end = start
+        if stop > end:
+            duration += stop - end
+            end = stop
+    return duration
+
+
+def _usage_runs(conn, where, params):
+    # 先按运行记录聚合，再通过运行索引查找窗口内最后一个已知用户名。
+    # 已确认的进程可能在窗口内只有一个采样，不再按 60 秒二次过滤。
+    return conn.execute(f"""
+        WITH runs AS (
+            SELECT server_id, gpu_index, pid, run_id, MIN(ts_ms) AS first_seen,
+                   MAX(ts_ms) AS last_seen, MAX(gpu_mem) AS peak_process_mem
+            FROM gpu_procs WHERE {where}
+            GROUP BY server_id, gpu_index, pid, run_id
+        )
+        SELECT r.server_id, r.gpu_index, r.first_seen, r.last_seen, r.peak_process_mem,
+               (SELECT trim(p.user) FROM gpu_procs p INDEXED BY idx_gpu_procs_run
+                WHERE p.server_id = r.server_id AND p.gpu_index = r.gpu_index
+                  AND p.pid = r.pid AND p.run_id = r.run_id
+                  AND p.ts_ms BETWEEN r.first_seen AND r.last_seen
+                  AND lower(trim(p.user)) NOT IN ('', 'unknown')
+                ORDER BY p.ts_ms DESC, p.id DESC LIMIT 1) AS owner
+        FROM runs r
+    """, params)
+
+
+def _usage_utilization(conn, where, params):
+    # 逐行解析落盘的精简历史，不将整个时间窗口的 JSON 或采样值保存在内存中。
+    totals = {}
+    for sid, encoded in conn.execute(f'SELECT server_id, gpu_json FROM samples WHERE {where}', params):
+        try:
+            gpus = json.loads(encoded or '[]')
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(gpus, list):
+            continue
+        for gpu in gpus:
+            if not isinstance(gpu, dict):
+                continue
+            index = gpu.get('index')
+            if isinstance(index, str) and index.isdecimal() and len(index) <= 10:
+                index = int(index)
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+                continue
+            key = (sid, index)
+            total, count = totals.get(key, (0, 0))
+            # util 为 null 代表未知，不回退；仅在缺少该键时兼容旧格式。
+            value = metric_value(gpu.get('util', gpu.get('utilization')),
+                                 gpu.get('utilization_valid', True), maximum=100)
+            if value is not None:
+                total += value
+                count += 1
+            totals[key] = total, count
+    return {key: round(total / count, 1) if count else None
+            for key, (total, count) in totals.items()}
+
+
+def get_usage_summary(server_ids, hours=24, raise_on_error=False):
+    """汇总当前配置节点的已确认 GPU 进程和整卡利用率，两个查询共用读快照。"""
+    start_ms, end_ms = _history_window_ms(hours)
+    empty = {
+        'users': [], 'gpus': [], 'total_tasks': 0,
+        'range_start': start_ms, 'range_end': end_ms,
+        'coverage_note': (f'仅统计持续观测至少 {MIN_RUN_SECONDS} 秒的已确认进程。'
+                          '卡时按窗口内首末观测估算，同卡重叠时段去重。'),
+    }
+    if not _initialized:
+        if raise_on_error:
+            raise RuntimeError('GPU 历史存储尚未初始化')
+        return empty
+    if not server_ids:
+        return empty
+    try:
+        placeholders = ','.join('?' for _ in server_ids)
+        where = f'server_id IN ({placeholders}) AND ts_ms BETWEEN ? AND ?'
+        params = (*server_ids, start_ms, end_ms)
+        users = {}
+        owner_intervals = defaultdict(list)
+        gpu_intervals = defaultdict(list)
+        conn = _connect()
+        try:
+            with conn:
+                conn.execute('BEGIN')
+                for run in _usage_runs(conn, where, params):
+                    key = (run['server_id'], run['gpu_index'])
+                    owner = run['owner'] or 'unknown'
+                    interval = (run['first_seen'], run['last_seen'])
+                    owner_intervals[owner, key].append(interval)
+                    gpu_intervals[key].append(interval)
+                    row = users.setdefault(owner, {
+                        'user': owner, 'duration_ms': 0, 'task_count': 0,
+                        'peak_process_mem': None, 'last_seen': run['last_seen'],
+                    })
+                    row['task_count'] += 1
+                    row['last_seen'] = max(row['last_seen'], run['last_seen'])
+                    peak = metric_value(run['peak_process_mem'])
+                    if peak is not None:
+                        row['peak_process_mem'] = max(row['peak_process_mem'] or 0, peak)
+                utilization = _usage_utilization(conn, where, params)
+        finally:
+            conn.close()
+
+        for (owner, _), intervals in owner_intervals.items():
+            users[owner]['duration_ms'] += _merge_usage_intervals(intervals)
+        for row in users.values():
+            row['gpu_hours'] = round(row.pop('duration_ms') / 3600000, 3)
+        gpus = []
+        for key in gpu_intervals.keys() | utilization.keys():
+            intervals = gpu_intervals.get(key, [])
+            gpus.append({
+                'server_id': key[0], 'gpu_index': key[1],
+                'gpu_hours': round(_merge_usage_intervals(intervals) / 3600000, 3),
+                'task_count': len(intervals), 'avg_utilization': utilization.get(key),
+                'last_seen': max((stop for _, stop in intervals), default=None),
+            })
+        gpus.sort(key=lambda item: (-item['gpu_hours'], item['server_id'], item['gpu_index']))
+        return {
+            **empty, 'gpus': gpus,
+            'users': sorted(users.values(), key=lambda item: (-item['gpu_hours'], item['user'])),
+            'total_tasks': sum(item['task_count'] for item in gpus),
+        }
+    except Exception as exc:
+        logger.warning('读取 GPU 使用统计失败: %s', exc)
         if raise_on_error:
             raise
         return empty

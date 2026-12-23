@@ -4,8 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const jsPath = path.join(__dirname, '..', 'static', 'monitor.js');
-const code = fs.readFileSync(path.join(__dirname, '../static/gpu-advisor.js'), 'utf8') + '\n' + fs.readFileSync(jsPath, 'utf8');
+const code = ['usage-summary.js', 'gpu-advisor.js', 'monitor.js'].map(name =>
+  fs.readFileSync(path.join(__dirname, '../static', name), 'utf8')).join('\n');
 
 const handlers = {};
 const elements = new Map();

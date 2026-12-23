@@ -817,6 +817,27 @@ body{
 .gpu-usage-cwd{margin-top:3px;font-size:var(--fs-xs);color:var(--text3);max-width:380px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
 .gpu-usage-sub{display:block;font-size:var(--fs-xs);color:var(--text3)}
 .gpu-usage-more{padding:.6rem 0 0;font-size:var(--fs-sm);color:var(--text3);text-align:right}
+.usage-summary-controls,.usage-summary-heading{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap}
+.usage-summary-controls{margin:1rem 0 .5rem}
+.usage-summary-controls label:not([hidden]){display:flex;align-items:center;gap:.4rem;color:var(--text2);font-size:var(--fs-sm)}
+#usage-summary-slot select{min-width:128px;max-width:200px;padding:.4rem .6rem;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--bg-card-solid);color:var(--text);font:inherit;font-size:var(--fs-sm)}
+.usage-summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1.1rem}
+.usage-summary-heading{min-height:36px;justify-content:space-between;margin-bottom:.6rem}
+.usage-summary-heading h3{margin:0;font-size:var(--fs-md);font-weight:var(--fw-semibold);color:var(--text)}
+#usage-summary-note{font-size:var(--fs-sm);color:var(--text2);margin:.8rem 0 0;line-height:1.6}
+#usage-summary-status button{margin-left:.75rem}
+@media (max-width:1150px){.usage-summary-grid{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:600px){
+  .usage-summary-grid .hist-table,.usage-summary-grid tbody{display:block}
+  .usage-summary-grid thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .usage-summary-grid tbody tr{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:.5rem;padding:.65rem;border-bottom:1px solid var(--border)}
+  .usage-summary-grid tbody tr:last-child{border:0}
+  .usage-summary-grid .hist-table td{padding:0;border:0;white-space:normal;overflow-wrap:anywhere}
+  .usage-summary-grid td:first-child{grid-column:span 2;font-weight:var(--fw-semibold)}
+  .usage-summary-grid td:nth-child(3){text-align:left}
+  .usage-summary-grid td:nth-child(4){text-align:center}
+  .usage-summary-grid td[data-label]::before{display:block;content:attr(data-label);color:var(--text2);font-size:var(--fs-xs)}
+}
 .hist-table tfoot td{background:var(--bg-muted);font-weight:500;border-top:1px solid var(--border);border-bottom:0}
 .hist-stat-row td:first-child{color:var(--text2)}
 

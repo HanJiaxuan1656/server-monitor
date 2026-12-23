@@ -3,7 +3,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const source = ['gpu-advisor.js', 'monitor.js'].map(name =>
+const source = ['usage-summary.js', 'gpu-advisor.js', 'monitor.js'].map(name =>
   fs.readFileSync(path.join(__dirname, '../static', name), 'utf8')).join('\n');
 
 function harness() {
@@ -246,6 +246,61 @@ async function testCancelledRangeCannotRenderLateResponse() {
     assert.strictEqual(h.run(cacheName + '.size'), 0, kind + ' cached a cancelled late success');
     assert.strictEqual(h.el(boxId).getAttribute('aria-busy'), 'false');
   }
+}
+
+async function testUsageSummaryIgnoresCancelledReadsAndClockRollback() {
+  const h = harness();
+  const panel = h.el('stats');
+  h.el('usage-summary-template').content = {firstElementChild: panel};
+  panel.querySelector = selector => h.el(selector.slice(1));
+  panel.isConnected = true;
+  const server = h.el('usage-summary-server');
+  server.value = '';
+  const user = h.el('usage-summary-user');
+  user.value = '';
+  user.replaceChildren = () => {};
+  h.run('Date.now = () => 2000000; function Option() {}');
+  const stats = h.context.window.usageSummary;
+  stats.init();
+  await stats.load();
+  assert.strictEqual(h.requests.length, 0, 'must not query collapsed panels');
+  panel.open = true;
+  const initial = stats.load();
+  await stats.load();
+  assert.strictEqual(h.requests.length, 1, 'must coalesce pending reads');
+  server.value = 'node-b';
+  const changed = stats.load();
+  assert(h.requests[0].options.signal.aborted);
+  const summary = name => ({users:[{user:name, task_count:1, gpu_hours:0, last_seen:2000000}],
+    gpus:[], range_end:2000000, total_tasks:1, coverage_note:'test'});
+  h.requests[1].resolve(response(summary('<alice>')));
+  await changed;
+  h.requests[0].resolve(response(summary('stale')));
+  await initial;
+  const rows = h.el('usage-summary-users');
+  assert(rows.innerHTML.includes('&lt;alice&gt;') && !rows.innerHTML.includes('stale'));
+  await stats.load();
+  assert.strictEqual(h.requests.length, 2, 'a polling tick should reuse the selected range');
+  h.run('Date.now = () => 1500000');
+  const rollback = stats.load();
+  assert(h.el('usage-summary-results').hidden && h.requests.length === 3);
+  h.context.acceptServiceInstance('original');
+  h.context.acceptServiceInstance('restarted');
+  assert(h.requests[2].options.signal.aborted);
+  h.requests[2].resolve(response(summary('old process')));
+  await rollback;
+  assert(h.el('usage-summary-results').hidden);
+  const retry = stats.load();
+  h.requests[3].resolve(response(summary('fresh')));
+  await retry;
+  assert(rows.innerHTML.includes('fresh'));
+  h.run('Date.now = () => 1560000');
+  const update = stats.load();
+  h.context.switchServer('node-a');
+  assert(h.requests[4].options.signal.aborted);
+  h.requests[4].resolve(response(summary('late')));
+  await update;
+  assert(rows.innerHTML.includes('fresh'));
 }
 
 async function testPauseCancelsAllAutomaticTasksAndResumeRefreshesOnce() {
@@ -1009,6 +1064,7 @@ async function main() {
     testAckAllEventsRejectsInvalidSuccessPayload, testUnreadBehindRecentRowsRemainsReachable,
     testAckAllEventsRefreshesAfterSuccessfulAcknowledgement, testAckDiscardsReadStartedBeforeWrite,
     testRestartAcceptsResetCounterButRejectsLateOldInstance, testRestartDuringProbeDoesNotWaitForOldTask,
+    testUsageSummaryIgnoresCancelledReadsAndClockRollback,
     testCancelledRangeCannotRenderLateResponse, testPauseCancelsAllAutomaticTasksAndResumeRefreshesOnce,
     testManualRequestsRemainAvailableWhilePaused, testVisibilityRestoresEachResourceOnlyOnce,
     testAcceptedRefreshWaitsForCompletedWatermarkIncludingOffline, testHiddenRefreshQueryResumesOriginalTask,
