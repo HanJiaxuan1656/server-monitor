@@ -95,25 +95,24 @@ def test_filter_same_node_ranking_copy_and_preserve_inputs(page, live_server):
 def test_once_notification_only_for_subsequent_confirmed_match(page, live_server):
     install_notifications(page)
     start(page, live_server)
-    page.locator('#advisor-desktop').check()
-    page.locator('#advisor-toggle').click()
-    expect(page.locator('#advisor-status')).to_contain_text('页面和桌面')
+    expect(page.locator('#advisor-desktop')).to_have_count(0)
+    page.get_by_role('button', name='开启桌面提醒').click()
+    expect(page.locator('#advisor-status')).to_contain_text('正在监测')
     expect(page.locator('#advisor-node')).to_be_disabled()
     setup_cards(live_server, 'node-a', {'idle_seconds': 59})
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_hidden()
+    assert page.evaluate('() => notices.length') == 0
     setup_cards(live_server, 'node-a', {'idle_seconds': 60})
     live_server.monitor._last_success_mono['node-a'] -= 50
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_hidden()
+    assert page.evaluate('() => notices.length') == 0
     setup_cards(live_server, 'node-a', {'idle_seconds': 60})
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice-text')).to_contain_text('node-a · GPU 0')
-    expect(page.locator('#advisor-toggle')).to_have_text('开启提醒')
+    expect(page.locator('#advisor-toggle')).to_have_text('开启桌面提醒')
+    assert 'node-a · GPU 0' in page.evaluate('() => notices[0].body')
+    expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
     expect(page.locator('#advisor-node')).to_be_enabled()
-    page.locator('#gpu-notice-close').click()
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_hidden()
     assert len(page.evaluate('() => notices')) == 1
 
 
@@ -121,33 +120,30 @@ def test_rearming_once_does_not_replace_previous_desktop_notification(page, live
     install_notifications(page)
     setup_cards(live_server, 'node-a', {'idle_seconds': 120})
     start(page, live_server)
-    page.locator('#advisor-desktop').check()
     for n in (1, 2):
         page.locator('#advisor-toggle').click()
         page.evaluate('() => fetchAll()')
-        expect(page.locator('#gpu-notice')).to_be_visible()
-        expect(page.locator('#advisor-toggle')).to_have_text('开启提醒')
+        expect(page.locator('#advisor-toggle')).to_have_text('开启桌面提醒')
         assert page.evaluate('() => notices.length') == n
     expect(page.locator('#advisor-status')).to_contain_text('已结束')
     page.evaluate('() => notices[1].onerror()')
     expect(page.locator('#advisor-delivery')).to_contain_text('本次桌面通知发送失败')
-    expect(page.locator('#gpu-notice')).to_be_visible()
+    expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
 
 
 def test_desktop_test_is_independent_and_ignores_late_errors(page, live_server):
     install_notifications(page)
     start(page, live_server)
-    page.locator('#advisor-desktop').check()
     page.locator('#advisor-toggle').click()
-    expect(page.locator('#advisor-status')).to_contain_text('页面和桌面')
+    expect(page.locator('#advisor-status')).to_contain_text('正在监测')
     page.locator('#advisor-test').click()
     page.locator('#advisor-test').click()
     assert page.evaluate('() => notices.map(n => n.title)') == ['GPU 桌面通知测试'] * 2
-    expect(page.locator('#gpu-notice')).to_be_hidden()
+    expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
     expect(page.locator('#advisor-toggle')).to_have_text('取消提醒')
     setup_cards(live_server, 'node-a', {'idle_seconds': 120})
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_visible()
+    expect(page.locator('#advisor-status')).to_contain_text('已结束')
     assert page.evaluate('() => notices[2].title') == 'GPU 空闲提醒'
     page.evaluate('() => notices[1].onerror()')
     expect(page.locator('#advisor-delivery')).to_be_empty()
@@ -157,9 +153,8 @@ def test_repeat_retries_desktop_after_transient_failure_and_cooldown(page, live_
     install_notifications(page)
     start(page, live_server)
     page.locator('#advisor-mode').select_option('repeat')
-    page.locator('#advisor-desktop').check()
     page.locator('#advisor-toggle').click()
-    expect(page.locator('#advisor-status')).to_contain_text('页面和桌面')
+    expect(page.locator('#advisor-status')).to_contain_text('正在监测')
     # Exercise the real summary path but advance only the browser's monotonic clock.
     page.evaluate('''() => {
         window.failNextNotice = true;
@@ -169,51 +164,76 @@ def test_repeat_retries_desktop_after_transient_failure_and_cooldown(page, live_
     setup_cards(live_server, 'node-a', {'idle_seconds': 120})
     page.evaluate('() => fetchAll()')
     expect(page.locator('#advisor-delivery')).to_contain_text('本次桌面通知发送失败')
-    expect(page.locator('#gpu-notice')).to_be_visible()
-    page.locator('#gpu-notice-close').click()
+    expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
     setup_cards(live_server, 'node-a', {'idle_seconds': 0})
     page.evaluate('() => fetchAll()')
     page.evaluate('() => { window.tick += 299999; }')
     setup_cards(live_server, 'node-a', {'idle_seconds': 120})
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_hidden()
     assert page.evaluate('() => notices.length') == 0
     page.evaluate('() => { window.tick += 1; return fetchAll(); }')
-    expect(page.locator('#gpu-notice')).to_be_visible()
     expect(page.locator('#advisor-delivery')).to_be_empty()
     assert page.evaluate('() => notices.length') == 1
     page.evaluate('() => fetchAll()')
     assert page.evaluate('() => notices.length') == 1
 
 
-def test_repeat_fallback_pause_and_cancel(page, live_server):
+def test_denied_permission_never_starts_a_page_only_subscription(page, live_server):
     install_notifications(page, 'denied')
     start(page, live_server)
     page.locator('#advisor-mode').select_option('repeat')
-    page.locator('#advisor-desktop').check()
     page.locator('#advisor-toggle').click()
-    expect(page.locator('#advisor-status')).to_contain_text('仅页面提醒')
+    expect(page.locator('#advisor-status')).to_contain_text('桌面通知已被阻止')
+    expect(page.locator('#advisor-toggle')).to_be_disabled()
+    expect(page.locator('#advisor-mode')).to_be_enabled()
+    setup_cards(live_server, 'node-a', {'idle_seconds': 60})
+    page.evaluate('() => fetchAll()')
+    expect(page.locator('#advisor-count')).to_have_text('1 台匹配')
+    expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
+    assert page.evaluate('() => notices.length') == 0
+
+
+def test_dismissed_permission_can_be_retried_and_revocation_stops_watch(page, live_server):
+    install_notifications(page, 'default')
+    start(page, live_server)
+    page.locator('#advisor-toggle').click()
+    expect(page.locator('#advisor-delivery')).to_contain_text('未开启桌面提醒')
+    expect(page.locator('#advisor-toggle')).to_be_enabled()
+    page.evaluate("() => { Notification.permission = 'granted'; }")
+    page.locator('#advisor-mode').select_option('repeat')
+    page.locator('#advisor-toggle').click()
+    expect(page.locator('#advisor-toggle')).to_have_text('取消提醒')
+    page.evaluate("() => { Notification.permission = 'denied'; }")
+    page.evaluate('() => fetchAll()')
+    expect(page.locator('#advisor-toggle')).to_be_disabled()
+    expect(page.locator('#advisor-node')).to_be_enabled()
+    expect(page.locator('#advisor-test')).to_be_hidden()
+
+
+def test_repeat_pause_and_cancel(page, live_server):
+    install_notifications(page)
+    start(page, live_server)
+    page.locator('#advisor-mode').select_option('repeat')
+    page.locator('#advisor-toggle').click()
     page.locator('#toggleRefreshBtn').click()
     setup_cards(live_server, 'node-a', {'idle_seconds': 60})
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_hidden()
+    assert page.evaluate('() => notices.length') == 0
     page.locator('#toggleRefreshBtn').click()
-    expect(page.locator('#gpu-notice')).to_be_visible()
-    page.locator('#gpu-notice-close').click()
+    page.wait_for_function('() => notices.length === 1')
     page.evaluate('() => fetchAll()')
-    expect(page.locator('#gpu-notice')).to_be_hidden()
+    expect(page.locator('#gpu-notice, #toast.show')).to_have_count(0)
     page.locator('#advisor-toggle').click()
     expect(page.locator('#advisor-mode')).to_be_enabled()
-    assert not page.evaluate('() => notices.length')
+    assert page.evaluate('() => notices.length') == 1
 
 
 def test_hidden_watch_polls_only_summary_and_stops_after_once(page, live_server):
     page.clock.install()
     install_notifications(page)
     start(page, live_server)
-    page.locator('#advisor-desktop').check()
     page.locator('#advisor-toggle').click()
-    expect(page.locator('#advisor-status')).to_contain_text('页面和桌面')
+    expect(page.locator('#advisor-status')).to_contain_text('正在监测')
     page.evaluate('''() => {
       Object.defineProperty(document, 'hidden', {configurable:true, get:() => true});
       document.dispatchEvent(new Event('visibilitychange'));
@@ -228,6 +248,7 @@ def test_hidden_watch_polls_only_summary_and_stops_after_once(page, live_server)
 
 
 def test_single_node_layout_and_validation(page, live_server):
+    install_notifications(page)
     live_server.monitor.SERVERS.pop('node-b')
     setup_cards(live_server, 'node-a', {'idle_seconds': 180})
     page.set_viewport_size({'width': 390, 'height': 844})

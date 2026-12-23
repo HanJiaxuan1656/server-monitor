@@ -106,18 +106,13 @@
     <div id="advisor-results"></div>
     <div class="advisor-watch">
       <select id="advisor-mode" aria-label="提醒频率"><option value="once">只提醒一次</option><option value="repeat">持续提醒</option></select>
-      <label><input id="advisor-desktop" type="checkbox"> 同时发送桌面通知</label>
+      <button id="advisor-toggle" type="submit">开启桌面提醒</button>
       <button id="advisor-test" type="button" hidden>测试桌面通知</button>
-      <button id="advisor-toggle" type="submit">开启提醒</button>
       <span class="advisor-hint" id="advisor-status" role="status"></span>
     </div>
     <div class="advisor-hint" id="advisor-delivery" role="status"></div>
   </form>
 </template>
-<div id="gpu-notice" class="gpu-notice" hidden>
-  <span id="gpu-notice-text" role="status"></span>
-  <button id="gpu-notice-close" type="button" aria-label="关闭选卡提醒">×</button>
-</div>
 <div class="toast" id="toast"></div>
 
 <script src="{{ url_for('static', filename='gpu-advisor.js', v=asset_version) }}" defer></script>

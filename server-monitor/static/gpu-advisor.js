@@ -51,7 +51,7 @@ function gpuAlertDue(watch, matched, now) {
 }
 
 window.gpuAdvisor = (() => {
-  let form, node, model, count, memory, minutes, mode, desktop, toggle, status, filters;
+  let form, node, model, count, memory, minutes, mode, toggle, status, filters;
   let testButton, delivery, lastNotification;
   let onceCompleted = false;
   let watch = null, backgroundTimer = null, backgroundRequest = null;
@@ -69,16 +69,13 @@ window.gpuAdvisor = (() => {
     const field = id => form.querySelector('#advisor-' + id);
     node = field('node'); model = field('model'); count = field('count-input');
     memory = field('memory'); minutes = field('idle'); mode = field('mode');
-    desktop = field('desktop'); toggle = field('toggle'); status = field('status'); filters = field('filters');
+    toggle = field('toggle'); status = field('status'); filters = field('filters');
     testButton = field('test'); delivery = field('delivery');
-    desktop.disabled = !window.isSecureContext || !window.Notification;
-    desktop.checked = !desktop.disabled && window.Notification.permission === 'granted';
     filters.addEventListener('input', render);
     mode.addEventListener('change', () => { onceCompleted = false; updateControls(); });
     testButton?.addEventListener('click', () => sendDesktop('这是测试通知，不会改变 GPU 订阅。', true));
     window.addEventListener('focus', updateControls);
     form.addEventListener('submit', onSubmit);
-    byId('gpu-notice-close').addEventListener('click', () => { byId('gpu-notice').hidden = true; });
     updateControls();
   }
 
@@ -130,27 +127,34 @@ window.gpuAdvisor = (() => {
     if (lastResult !== html) { byId('advisor-results').innerHTML = html; lastResult = html; }
   }
 
+  function desktopPermission() {
+    return window.isSecureContext && window.Notification ? window.Notification.permission : 'unsupported';
+  }
+
   function updateControls() {
     if (!form) return;
+    const permission = desktopPermission();
+    if (watch && !watch.requesting && permission !== 'granted') {
+      watch = null;
+      syncBackground();
+    }
     mode.disabled = filters.disabled = Boolean(watch);
-    const available = window.isSecureContext && window.Notification && window.Notification.permission !== 'denied';
-    const granted = available && window.Notification.permission === 'granted';
-    if (testButton) testButton.hidden = !granted;
-    desktop.disabled = Boolean(watch) || !available;
-    if (!available) desktop.checked = false;
-    toggle.disabled = !watch && !autoRefresh;
-    toggle.textContent = watch ? '取消提醒' : '开启提醒';
+    if (testButton) testButton.hidden = permission !== 'granted';
+    toggle.disabled = !watch && (!autoRefresh || permission === 'denied' || permission === 'unsupported');
+    toggle.textContent = watch ? '取消提醒' : '开启桌面提醒';
     toggle.classList.toggle('watching', Boolean(watch));
     const frequency = mode.value === 'repeat' ? '条件先不满足、再满足时提醒，至少间隔 5 分钟。' : '满足条件后自动停止。';
-    if (!autoRefresh) status.textContent = '刷新已暂停，恢复后才能检查条件。';
+    if (permission === 'unsupported') status.textContent = '当前页面不支持桌面通知，仍可手动选卡。';
+    else if (permission === 'denied') status.textContent = '桌面通知已被阻止，请在浏览器的站点设置中允许通知。';
+    else if (!autoRefresh) status.textContent = '刷新已暂停，恢复后才能检查条件。';
     else if (onceCompleted) status.textContent = '单次提醒已结束。如需继续监测，请选择「持续提醒」并重新开启。';
-    else if (!watch) status.textContent = `${available ? '' : '桌面通知不可用，仅页面提醒。'}仅本标签页有效，刷新或关闭后失效。${frequency}`;
+    else if (!watch) status.textContent = `仅本标签页有效，刷新或关闭后失效。${frequency}`;
     else if (watch.requesting) status.textContent = '等待桌面通知授权…';
-    else status.textContent = `正在监测 · ${watch.desktop && granted ? '页面和桌面提醒' : '仅页面提醒'}。${frequency}`;
+    else status.textContent = `正在监测 · 桌面提醒。${frequency}`;
   }
 
   function deliveryStatus(message = '', failed = false) {
-    if (!delivery) { if (message) showToast(message); return; }
+    if (!delivery) return;
     delivery.textContent = message;
     delivery.classList.toggle('failed', failed);
   }
@@ -158,11 +162,11 @@ window.gpuAdvisor = (() => {
   function sendDesktop(text, test = false) {
     lastNotification = null;
     const failed = () => {
-      deliveryStatus(`${test ? '测试通知发送失败' : '本次桌面通知发送失败，已保留页面提醒'}，请检查浏览器的通知权限。`, true);
+      deliveryStatus(`${test ? '测试通知发送失败' : '本次桌面通知发送失败'}，请检查浏览器的通知权限。`, true);
       updateControls();
     };
     try {
-      if (window.Notification?.permission !== 'granted') return failed();
+      if (desktopPermission() !== 'granted') return failed();
       // Each eligible alert is a new event. A shared tag can silently replace
       // the last notification; deduplication already happens in gpuAlertDue.
       const notification = new window.Notification(test ? 'GPU 桌面通知测试' : 'GPU 空闲提醒', { body: text });
@@ -190,19 +194,21 @@ window.gpuAdvisor = (() => {
     onceCompleted = false;
     lastNotification = null;
     deliveryStatus();
-    byId('gpu-notice').hidden = true;
-    const rule = { filter, once: mode.value === 'once', nextAllowed: 0, requesting: desktop.checked };
+    const rule = { filter, once: mode.value === 'once', nextAllowed: 0, requesting: true };
     watch = rule;
     updateControls();
-    if (rule.requesting) {
-      try {
-        const api = window.Notification;
-        rule.desktop = (api.permission === 'default' ? await api.requestPermission() : api.permission) === 'granted';
-      } catch (_) { rule.desktop = false; }
-      if (watch !== rule) return;
-      rule.requesting = false;
-      if (!rule.desktop) deliveryStatus('未获得桌面通知权限，本次订阅仅在页面内提醒。', true);
+    let permission = desktopPermission();
+    if (permission === 'default') {
+      try { permission = await window.Notification.requestPermission(); }
+      catch (_) { permission = 'error'; }
     }
+    if (watch !== rule) return;
+    if (permission !== 'granted') {
+      cancel();
+      if (desktopPermission() === 'default') deliveryStatus('未获得通知权限，未开启桌面提醒。', true);
+      return;
+    }
+    rule.requesting = false;
     rule.started = freshnessClock();
     updateControls();
     syncBackground();
@@ -210,16 +216,15 @@ window.gpuAdvisor = (() => {
 
   function observe(startedAt) {
     if (!watch || watch.requesting || !autoRefresh || startedAt < watch.started) return;
+    if (desktopPermission() !== 'granted') { cancel(); return; }
     const best = matches(watch.filter)[0];
     if (!gpuAlertDue(watch, Boolean(best), freshnessClock())) return;
     const text = `${best.name} · GPU ${indices(best)} 满足条件，每卡至少 ${freeMemory(best.minMemory)} 可用，已空闲 ${Math.floor(best.idle / 60)} 分钟`;
-    byId('gpu-notice-text').textContent = `${new Date().toLocaleTimeString('zh-CN')} · ${text}。请核对最新状态。`;
-    byId('gpu-notice').hidden = false;
-    if (watch.desktop) sendDesktop(text);
     if (watch.once) {
       onceCompleted = true;
       cancel();
     }
+    sendDesktop(text);
   }
 
   // Ordinary polling stays suspended in hidden tabs. Only an explicit alert
