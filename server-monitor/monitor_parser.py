@@ -477,9 +477,9 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
     # GPU 信息（index 与 gpu_bus_id 合并采集，非数值字段保留为 None）
     bus_map = {}
     data['gpus'] = []
-    for line in sec.get('gpu_info', []):
-        if line.strip().upper() == 'NONE':
-            break
+    # Legacy NONE meant a failed nvidia-smi call, not a confirmed empty host.
+    inventory = [line.strip() for line in sec.get('gpu_info', []) if line.strip()]
+    for line in inventory:
         p = [x.strip() for x in line.split(',')]
         if len(p) >= 10:
             idx = safe_int(p[0], -1)
@@ -507,6 +507,14 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 'memory_valid': memory_valid,
                 'processes': [],
             })
+
+    data['gpu_inventory_valid'] = inventory == ['NO_DEVICES'] or (
+        bool(inventory) and len(inventory) == len(data['gpus']) == len(bus_map)
+        == len({gpu['index'] for gpu in data['gpus']}))
+    if not data['gpu_inventory_valid']:
+        # A partial or ambiguous index-to-bus mapping cannot establish ownership.
+        data['gpus'].clear()
+        bus_map.clear()
 
     # v2 加入启动时间；旧采集数据没有该列。最后一列仍允许命令中含 |。
     proc_details = {}
@@ -569,8 +577,8 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
                 'type': proc_type,
                 'user': info.get('user', 'unknown'),
                 'command': info.get('command', p[4] if len(p) >= 5 else 'unknown'),
-                'cpu_percent': info.get('cpu_percent', 0.0),
-                'mem_percent': info.get('mem_percent', 0.0),
+                'cpu_percent': info.get('cpu_percent'),
+                'mem_percent': info.get('mem_percent'),
                 'cwd': info.get('cwd', ''),
             }
             gpu_proc_seen[key] = proc

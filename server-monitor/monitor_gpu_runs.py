@@ -29,9 +29,13 @@ def _changed(previous, current):
     return bool(previous and current and previous != current)
 
 
-def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist):
+def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist, *, inventory_valid=True):
     """Keep newly confirmed visits until commit. Ordinary snapshots are best effort."""
     runs, confirmations, snapshots = {}, [], []
+    if not inventory_valid:
+        retained = {key: run for key, run in previous.active.items()
+                    if 0 <= now - run.last_mono <= gap_seconds}
+        return RunState(retained, previous.ready), []
     incomplete = set()
     for gpu in gpus:
         index = int(gpu.get('index') or 0)
@@ -55,8 +59,8 @@ def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist):
             confirming = run.pending is not None and now - run.first_mono >= MIN_RUN_SECONDS
             if persist or run.pending == () or confirming:
                 row = (server_id, ts_ms, index, pid, user, metric_value(proc.get('gpu_memory')),
-                       str(proc.get('type') or 'compute'), float(proc.get('cpu_percent') or 0),
-                       float(proc.get('mem_percent') or 0), str(proc.get('cwd') or ''),
+                       str(proc.get('type') or 'compute'), metric_value(proc.get('cpu_percent')),
+                       metric_value(proc.get('mem_percent'), maximum=100), str(proc.get('cwd') or ''),
                        str(proc.get('command') or ''), run.run_id)
                 if run.pending is None:
                     # Retrying the confirmation frame must insert its queued row only once.

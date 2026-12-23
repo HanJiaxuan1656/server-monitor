@@ -121,7 +121,7 @@ async function testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight() {
 
 async function expectAckFailure(outcome, payload, status) {
   const h = harness();
-  h.run('lastEventsSnapshot = true');
+  h.context.renderEvents({events:[{id:5, acknowledged:0}], unread:1});
   const pending = h.context.ackAllEvents();
   const ack = h.requests[0];
   assert.strictEqual(ack.url, '/api/events/ack');
@@ -150,9 +150,11 @@ async function testAckAllEventsRejectsInvalidSuccessPayload() {
 
 async function testAckAllEventsRefreshesAfterSuccessfulAcknowledgement() {
   const h = harness();
-  h.run('lastEventsSnapshot = true');
+  h.context.renderEvents({events:[{id:9, acknowledged:0}, {id:8, acknowledged:1},
+    {id:4, acknowledged:0}, {id:2, acknowledged:0}], unread:3});
   const pending = h.context.ackAllEvents();
   assert.strictEqual(h.requests[0].url, '/api/events/ack');
+  assert.deepStrictEqual(JSON.parse(h.requests[0].options.body), {ids:[9,4,2]});
   h.requests[0].resolve(response({ acknowledged: 3 }));
   await flush();
   const refresh = h.requests.find(request => request.url === '/api/events?limit=2000');
@@ -162,9 +164,27 @@ async function testAckAllEventsRefreshesAfterSuccessfulAcknowledgement() {
   assert.strictEqual(h.el('toast').textContent, '已全部标记为已读');
 }
 
+async function testUnreadBehindRecentRowsRemainsReachable() {
+  const h = harness();
+  const read = h.context.refreshEvents();
+  h.requests[0].resolve(response({events:[{id:102, message:'recent', acknowledged:1}], unread:1}));
+  await flush();
+  assert(h.requests[1].url.includes('unread=1'));
+  h.requests[1].resolve(response({events:[{id:10, message:'older', acknowledged:0}], unread:1}));
+  await read;
+  assert(h.el('alertList').innerHTML.includes('older'));
+  assert(h.el('fl-events-wrap').innerHTML.includes('recent'));
+  const ack = h.context.ackAllEvents();
+  assert.deepStrictEqual(JSON.parse(h.requests[2].options.body), {ids:[10]});
+  h.requests[2].resolve(response({acknowledged:1})); await flush();
+  h.requests[3].resolve(response({events:[{id:103, message:'late', acknowledged:0}], unread:1}));
+  await ack;
+  assert(h.el('toast').textContent.includes('仍有 1 条未读'));
+}
+
 async function testAckDiscardsReadStartedBeforeWrite() {
   const h = harness();
-  const old = { events: [{ message: 'old', acknowledged: 0 }], unread: 1 };
+  const old = { events: [{ id:7, message: 'old', acknowledged: 0 }], unread: 1 };
   h.context.renderEvents(old);
   const pending = h.context.refreshEvents();
   const ack = h.context.ackAllEvents();
@@ -216,6 +236,8 @@ async function testCancelledRangeCannotRenderLateResponse() {
     assert.strictEqual(h.requests.length, 1);
     h.context.abortRangeRequest(kind);
     assert(h.requests[0].options.signal.aborted, kind + ' did not cancel its transport');
+    assert(!h.el(boxId).innerHTML.includes('正在加载'));
+    assert(h.el(boxId).innerHTML.includes('data-range-retry'));
     h.el(boxId).innerHTML = 'cancelled view sentinel';
     h.requests[0].resolve(response(payload));
     await pending;
@@ -653,6 +675,54 @@ function testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero() {
   assert(partialHtml.includes('status-dot stale'), 'partially expired nodes need a neutral status dot');
 }
 
+async function testDelayedResponsesCannotReopenAnExpiredAllocation() {
+  const h = harness();
+  let now = 0;
+  h.context.performance = {now: () => now};
+  const sample = {instance_id:'a', sample_seq:123, last_success_ms:1234, status:'online',
+    sample_age_seconds:44, stale_after_seconds:45, stale:false, gpu_free:1, gpu_total:1,
+    gpus_brief:[{index:0, name:'GPU', free:true, allocation_state:'free'}]};
+  const first = h.context.refreshServerSummary();
+  h.requests[0].resolve(response({n:{...sample}})); await first;
+  now = 500;
+  const late = h.context.refreshServerSummary();
+  now = 2100;
+  h.context.refreshClientFreshness();
+  assert(h.run('servers.n.stale'));
+  h.requests[1].resolve(response({n:{...sample, sample_age_seconds:44.5}})); await late;
+  assert(h.run('servers.n.stale'), 'delayed repeat revived old sample');
+  h.context.storeServerDetail('n', {...sample, sample_age_seconds:0});
+  assert(h.run('cache.n.stale'), 'the other API revived the same expired sample');
+  h.context.storeServerDetail('n', {...sample, sample_seq:124, sample_age_seconds:0});
+  assert(!h.run('cache.n.stale'), 'new sample with equal wall clock must be accepted');
+  const delayedFirst = h.context.refreshServerSummary();
+  now += 5000;
+  h.requests.at(-1).resolve(response({other:{...sample}})); await delayedFirst;
+  assert(h.run('servers.other.stale'), 'first delivery must include transport time');
+}
+
+async function testDelayedManualDetailIncludesTransportTime() {
+  const h = harness();
+  let now = 0;
+  h.context.performance = {now: () => now};
+  const pending = h.context.requestNodeRefresh('n');
+  h.requests[0].resolve(response({instance_id:'a',refresh:{id:1}},202)); await flush();
+  now = 4000;
+  h.requests[1].resolve(response({status:'online',instance_id:'a',sample_seq:1,
+    sample_age_seconds:43,stale_after_seconds:45,refresh:{completed_id:1}}));
+  await pending;
+  assert(h.run('cache.n.stale'));
+}
+
+function testMissingGpuInventoryIsNotAnEmptyNode() {
+  const h = harness();
+  const node = {status:'online',gpu_inventory_valid:false,gpus:[],gpu_total:0,gpus_brief:[]};
+  assert(h.context.tabBadgeInfo(node).text.includes('未知'));
+  assert(h.context.gpuSectionHTML(node).includes('采集失败'));
+  assert(h.context.fleetCardHTML('n',node,0).includes('采集失败'));
+  assert(h.context.tabBadgeInfo({...node,gpu_inventory_valid:true}).text.includes('无GPU'));
+}
+
 async function testRealtimeExpirySurvivesClockRollback() {
   const h = harness();
   h.run('Date.now = () => 100000; globalThis.performance = { now: () => 5000 }');
@@ -886,13 +956,14 @@ async function testReadFailureNeverErasesUnreadEvents() {
 
 async function main() {
   const failures = [];
-  for (const test of [testHistoryCountDisclosesAnExplicitRawLimit, testRealtimeExpirySurvivesClockRollback, testGpuUsagePeakDistinguishesMissingReadingsFromZero,
+  for (const test of [testDelayedResponsesCannotReopenAnExpiredAllocation, testDelayedManualDetailIncludesTransportTime,
+    testMissingGpuInventoryIsNotAnEmptyNode, testHistoryCountDisclosesAnExplicitRawLimit, testRealtimeExpirySurvivesClockRollback, testGpuUsagePeakDistinguishesMissingReadingsFromZero,
     testGpuUsageRefreshesWhenClockMovesBeforeCachedResult, testHistoryRefreshesWhenClockMovesBeforeCachedResult,
     testUnknownProcessCpuAndMeasuredZeroStayDistinct, testSharedGpuNeverChargesWholeCardToEachOwner, testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics, testPausedClientMarksCachedGpuStaleWithoutIssuingRequests, testReadFailureNeverErasesUnreadEvents,
     testUnknownMetricsAndTimeCoordinates, testInitialPageRequestsSurviveSchedulerStartup,
     testSwitchStartsUncachedNodeFetchWhilePausedFetchIsInFlight, testAckAllEventsReportsHttp500Failure,
     testAckAllEventsReportsHttp503Failure, testAckAllEventsReportsNetworkFailure,
-    testAckAllEventsRejectsInvalidSuccessPayload,
+    testAckAllEventsRejectsInvalidSuccessPayload, testUnreadBehindRecentRowsRemainsReachable,
     testAckAllEventsRefreshesAfterSuccessfulAcknowledgement, testAckDiscardsReadStartedBeforeWrite,
     testRestartAcceptsResetCounterButRejectsLateOldInstance, testRestartDuringProbeDoesNotWaitForOldTask,
     testCancelledRangeCannotRenderLateResponse, testPauseCancelsAllAutomaticTasksAndResumeRefreshesOnce,

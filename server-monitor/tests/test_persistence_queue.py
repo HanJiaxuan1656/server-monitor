@@ -175,6 +175,7 @@ def test_async_alert_gate_uses_observation_time_instead_of_write_delay(tmp_path,
     hot = {'status':'online', 'timestamp_ms':100000, 'cpu':{'usage':99}}
     monitor._submit_observation('n1', hot, 100)
     assert entered.wait(1)
+    monitor._submit_observation('n1', hot, 130)
     monitor._submit_observation('n1', hot, 159)
     release.set()
     assert writer.close(timeout=3)

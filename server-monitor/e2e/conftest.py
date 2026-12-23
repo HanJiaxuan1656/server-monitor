@@ -83,7 +83,7 @@ def live_server(tmp_path, monkeypatch):
     for name in ('server_cache', 'history_cache', 'static_cache', 'prev_samples',
                  '_collection_tasks', '_inflight', '_inflight_started', '_last_submit',
                  '_last_success_mono', '_last_success_ms', 'last_probe_mono',
-                 '_gpu_usage_cache', '_active_health', '_alert_pending', '_recovery_pending'):
+                 '_gpu_usage_cache', '_history_cache', '_last_observation', '_active_health', '_alert_pending', '_recovery_pending'):
         monkeypatch.setattr(monitor, name, {})
     monkeypatch.setattr(monitor, '_stalled_reported', set())
     monkeypatch.setattr(monitor, '_collector_stop', threading.Event())

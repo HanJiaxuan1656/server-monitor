@@ -138,8 +138,8 @@ def test_gpu_history_normalizes_all_invalid_metadata(fresh_storage, metadata):
     assert storage.get_gpu_usage_page('n1')['items'] == [{
         'gpu_index': 0, 'pid': 11, 'command': 'a', 'user': 'unknown',
         'cwd': '', 'type': 'compute', 'first_seen': now, 'last_seen': now,
-        'samples': 1, 'peak_gpu_mem': None, 'last_gpu_mem': None, 'peak_cpu': 0,
-        'peak_mem': 0, 'duration_ms': 0,
+        'samples': 1, 'peak_gpu_mem': None, 'last_gpu_mem': None, 'peak_cpu': None,
+        'peak_mem': None, 'duration_ms': 0,
     }]
 
 

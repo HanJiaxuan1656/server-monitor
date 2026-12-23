@@ -4,6 +4,8 @@
 仅使用标准库，每次操作独立连接（天然线程安全），不引入额外依赖。
 存储不可用时全部降级为 no-op，绝不影响实时监控主链路。
 """
+from collections import deque
+from dataclasses import dataclass
 import json
 import logging
 import math
@@ -30,7 +32,11 @@ _event_seen = {}
 _latched = set()
 _lock = threading.Lock()
 _writes_idle = threading.Condition(_lock)
-_event_lock = threading.Lock()
+_event_lock = threading.RLock()
+# A failed transition must survive both recovery and observation queue overflow.
+_pending_events = {}
+_events_waiting = threading.Event()
+_MAX_PENDING_EVENTS = 1024  # per node, after coalescing repeated states
 _initialized = False
 _migration_pending = False
 _failed_sample_nodes = set()
@@ -131,6 +137,9 @@ def init_storage(cfg, base_dir):
         with _event_lock:
             _latched.clear()
             _event_seen.clear()
+            if db_path != _DB_PATH:
+                _pending_events.clear()
+                _events_waiting.clear()
         _DB_PATH = db_path
         _POLL_INTERVAL = max(1.0, float(cfg.get('poll_interval', 1)))
         _RETENTION_DAYS = max(1, int(cfg.get('history_retention_days', 7)))
@@ -348,7 +357,8 @@ def record_sample(server_id, data, now_mono=None):
     try:
         ts_ms = int(data.get('timestamp_ms') or time.time() * 1000)
         observed, snapshots = observe_runs(previous, server_id, data.get('gpus', []),
-                                          now_mono, ts_ms, _gpu_gap_seconds(), persist)
+                                          now_mono, ts_ms, _gpu_gap_seconds(), persist,
+                                          inventory_valid=data.get('gpu_inventory_valid', True))
         # Publish confirmed visits before I/O. Rollback must not erase the only
         # observation that proved a task lasted 60s, even if it has since exited.
         with _lock:
@@ -392,8 +402,85 @@ def record_sample(server_id, data, now_mono=None):
             _writes_idle.notify_all()
 
 
+@dataclass(frozen=True)
+class AlertChange:
+    kind: str
+    ts_ms: int
+    message: str | None = None  # None means recovery, not a second warning.
+    online_message: str | None = None
+    log: bool = True
+
+    def commit(self, server_id):
+        if self.message is not None:
+            return add_event(server_id, 'warning', self.kind, self.message,
+                             latch=True, log=self.log, ts_ms=self.ts_ms)
+        if self.online_message is not None:
+            return resolve_event(server_id, self.kind, online_message=self.online_message,
+                                 ts_ms=self.ts_ms)
+        return resolve_event(server_id, self.kind)
+
+
+def write_alert(server_id, kind, *, ts_ms=None, message=None, online_message=None, log=True,
+                retry_duplicate=True):
+    """Keep the first timestamp of each transition. Never resolve ahead of a failed insert."""
+    change = AlertChange(kind, int(time.time() * 1000) if ts_ms is None else ts_ms,
+                         message, online_message, log)
+    with _event_lock:
+        queue = _pending_events.get(server_id)
+        if not queue:
+            result = change.commit(server_id)
+            if result is not None:
+                return result
+            queue = _pending_events[server_id] = deque()
+        else:
+            previous = next((item for item in reversed(queue) if item.kind == kind), None)
+            if previous and (previous.message is None) == (message is None):
+                # A collector already retried once at the start of its observation.
+                # Don't pay a busy timeout for every simultaneous metric failure.
+                return _drain_events(server_id, target=previous) if retry_duplicate else None
+        if len(queue) >= _MAX_PENDING_EVENTS:
+            logger.error('节点 %s 告警重试队列已满，无法保留 %s 的新状态', server_id, kind)
+            return None
+        queue.append(change)
+        _events_waiting.set()
+        return None
+
+
+def _drain_events(server_id, target=None):
+    # Caller holds _event_lock. False and 0 are successful idempotent operations.
+    queue = _pending_events.get(server_id)
+    result = None
+    while queue:
+        change = queue[0]
+        committed = change.commit(server_id)
+        if committed is None:
+            break
+        queue.popleft()
+        if change is target:
+            result = committed
+    if not queue:
+        _pending_events.pop(server_id, None)
+        if not _pending_events:
+            _events_waiting.clear()
+    return result
+
+
+def retry_pending_events(server_id=None):
+    if not _events_waiting.is_set():
+        return
+    if server_id is not None and server_id not in _pending_events:
+        return  # No need to wait behind an unrelated node's event write.
+    with _event_lock:
+        nodes = [server_id] if server_id is not None else list(_pending_events)
+        for sid in nodes:
+            _drain_events(sid)
+            if sid in _pending_events:
+                _pending_events[sid] = _pending_events.pop(sid)  # rotate for fair background retries
+                break  # An unavailable SQLite writer should cost at most one busy timeout.
+
+
 def add_event(server_id, level, kind, message, dedup_seconds=300,
-              persistent=False, log=True, latch=False):
+              persistent=False, log=True, latch=False, ts_ms=None):
     """记录事件。
 
     latch=True：按“服务器 + 类型”闩锁，故障期间只记一条，直到 resolve_event()
@@ -436,7 +523,7 @@ def add_event(server_id, level, kind, message, dedup_seconds=300,
             _execute(
                 'INSERT INTO events (ts_ms, server_id, level, kind, message, '
                 'acknowledged, resolved) VALUES (?, ?, ?, ?, ?, 0, 0)',
-                (int(time.time() * 1000), server_id, level, kind, message),
+                (int(time.time() * 1000) if ts_ms is None else ts_ms, server_id, level, kind, message),
             )
             if latch:
                 _latched.add(key)
@@ -450,7 +537,7 @@ def add_event(server_id, level, kind, message, dedup_seconds=300,
         return None
 
 
-def resolve_event(server_id, kind, *, online_message=None):
+def resolve_event(server_id, kind, *, online_message=None, ts_ms=None):
     """原子提交恢复状态和上线事件。失败返回 None，保留闩锁供下次重试。"""
     if not _initialized:
         return None
@@ -477,7 +564,7 @@ def resolve_event(server_id, kind, *, online_message=None):
                         conn.execute(
                             "INSERT INTO events (ts_ms, server_id, level, kind, message) "
                             "VALUES (?, ?, 'info', 'online', ?)",
-                            (int(time.time() * 1000), server_id, online_message),
+                            (int(time.time() * 1000) if ts_ms is None else ts_ms, server_id, online_message),
                         )
                 _latched.discard((server_id, kind))
                 return resolved
@@ -623,7 +710,9 @@ def get_history_page(server_id, hours=24, limit=None, max_points=120, raise_on_e
                     'ORDER BY ts_ms,id LIMIT ? OFFSET ?',
                     (server_id, start_ms, end_ms, total, available_total - total),
                 )
+                started = time.perf_counter()
                 selected = _history_selection(rows, total, max_points, start_ms, end_ms, 3 * interval_ms)
+                sample_ms = (time.perf_counter() - started) * 1000
                 ids = [row['id'] for row in selected]
                 rows_by_id = {}
                 # 保留对 SQLite 默认 999 个绑定变量上限的兼容。
@@ -649,7 +738,7 @@ def get_history_page(server_id, hours=24, limit=None, max_points=120, raise_on_e
                     point['gpus'] = []
             except Exception:
                 point['gpus'] = []
-        return {**empty, 'points': points, 'total': total,
+        return {**empty, 'points': points, 'total': total, '_sample_ms': sample_ms,
                 'available_total': available_total, 'truncated': total < available_total}
     except Exception as exc:
         logger.warning('读取抽样历史失败: %s', exc)
@@ -688,8 +777,8 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
                 SELECT gpu_index, pid, MIN(ts_ms) AS first_seen,
                        MAX(ts_ms) AS last_seen, COUNT(*) AS samples,
                        MAX(gpu_mem) AS peak_gpu_mem,
-                       MAX(COALESCE(cpu_percent, 0)) AS peak_cpu,
-                       MAX(COALESCE(mem_percent, 0)) AS peak_mem,
+                       MAX(cpu_percent) AS peak_cpu,
+                       MAX(mem_percent) AS peak_mem,
                        MAX(printf('%d%019d%020d', ts_ms >= 0,
                                   ts_ms & 9223372036854775807, id)) AS latest_key,
                        MAX(CASE WHEN user IS NOT NULL AND user NOT IN ('', 'unknown')
@@ -788,15 +877,17 @@ def get_events(limit=30, unread_only=False, raise_on_error=False):
         return [], 0
     try:
         where = 'WHERE acknowledged = 0' if unread_only else ''
-        rows = _execute(
-            'SELECT id, ts_ms, server_id, level, kind, message, acknowledged '
-            'FROM events ' + where + ' ORDER BY ts_ms DESC LIMIT ?',
-            (int(limit),),
-            fetch=True,
-        )
-        count = _execute(
-            'SELECT COUNT(*) AS n FROM events WHERE acknowledged = 0', (), fetch=True
-        )[0]['n']
+        conn = _connect()
+        try:
+            # The badge and the displayed IDs must refer to the same SQLite snapshot.
+            with conn:
+                conn.execute('BEGIN')
+                rows = [dict(row) for row in conn.execute(
+                    'SELECT id, ts_ms, server_id, level, kind, message, acknowledged '
+                    'FROM events ' + where + ' ORDER BY ts_ms DESC, id DESC LIMIT ?', (int(limit),))]
+                count = conn.execute('SELECT COUNT(*) FROM events WHERE acknowledged = 0').fetchone()[0]
+        finally:
+            conn.close()
         for row in rows:
             if row['level'] == 'warning':
                 row['message'] = _format_warning_message(row['kind'], row['message'])
@@ -808,7 +899,8 @@ def get_events(limit=30, unread_only=False, raise_on_error=False):
         return [], 0
 
 
-def ack_events(raise_on_error=False):
+def ack_events(raise_on_error=False, *, ids=None):
+    """HTTP callers must pass an explicit snapshot. None is for local bulk maintenance."""
     if not _initialized:
         if raise_on_error:
             raise RuntimeError('Event storage is unavailable')
@@ -816,9 +908,16 @@ def ack_events(raise_on_error=False):
     try:
         conn = _connect()
         try:
-            cur = conn.execute('UPDATE events SET acknowledged = 1 WHERE acknowledged = 0')
-            conn.commit()
-            return cur.rowcount
+            sql = 'UPDATE events SET acknowledged = 1 WHERE acknowledged = 0'
+            with conn:
+                if ids is None:
+                    return conn.execute(sql).rowcount
+                changed = 0
+                for start in range(0, len(ids), 900):
+                    batch = ids[start:start + 900]
+                    placeholders = ','.join('?' for _ in batch)
+                    changed += conn.execute(sql + f' AND id IN ({placeholders})', batch).rowcount
+                return changed
         finally:
             conn.close()
     except Exception as exc:
@@ -838,7 +937,7 @@ def stats():
         s = _execute('SELECT COUNT(*) AS n FROM samples', (), fetch=True)[0]['n']
         e = _execute('SELECT COUNT(*) AS n FROM events', (), fetch=True)[0]['n']
         with _lock:
-            available = not _failed_sample_nodes
+            available = not _failed_sample_nodes and not _events_waiting.is_set()
         return {**status, 'available': available,
                 'path': _DB_PATH, 'samples': s, 'events': e,
                 'retention_days': _RETENTION_DAYS}

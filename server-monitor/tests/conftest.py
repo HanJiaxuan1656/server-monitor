@@ -89,7 +89,7 @@ def isolate_collector_runtime(monkeypatch):
         return
     for name in ('_collection_tasks', '_inflight', '_inflight_started',
                  '_last_submit', 'last_probe_mono', '_last_success_mono',
-                 '_last_success_ms'):
+                 '_last_success_ms', '_last_observation', '_history_cache'):
         if hasattr(application, name):
             monkeypatch.setattr(application, name, {})
     for name in ('_collector_thread', '_collector_started_mono', '_collector_tick_mono',

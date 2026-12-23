@@ -65,16 +65,18 @@ history_cache = {}
 last_probe_mono = {}
 cache_lock = threading.Lock()
 _gpu_usage_cache = {}
-_gpu_usage_cache_lock = threading.Lock()
-_gpu_usage_key_locks = tuple(threading.Lock() for _ in range(64))
-_gpu_usage_cache_generation = 0
-_GPU_USAGE_CACHE_TTL_SECONDS = 15
-_GPU_USAGE_CACHE_MAX_ENTRIES = 128
+_history_cache = {}
+_range_cache_lock = threading.Lock()
+_range_key_locks = tuple(threading.Lock() for _ in range(64))
+_range_cache_generation = 0
+_RANGE_CACHE_TTL_SECONDS = 15
+_RANGE_CACHE_MAX_ENTRIES = 128
 
 # 每节点当前处于告警状态的 kind 集合；持续恢复后清除闩锁，允许下次再告警
 _active_health = {}
 # key = (server_id, kind) -> 第一次有效超限的单调时钟
 _alert_pending = {}
+_last_observation = {}
 _health_lock = threading.Lock()
 
 # 告警恢复闩：指标连续处于安全区达到设定时长才解锁，避免阈值附近抖动刷屏
@@ -93,6 +95,7 @@ _collector_pool = None
 _pool_lock = threading.Lock()
 
 _STORAGE_MAINTENANCE_INTERVAL = 3600
+_EVENT_RETRY_INTERVAL = 5
 _storage_maintenance_stop = threading.Event()
 _storage_maintenance_thread = None
 _persistence_worker = None
@@ -157,13 +160,14 @@ def load_config(config_path=None):
 
 def apply_config(cfg):
     """将加载后的配置应用到模块运行时状态。"""
-    global CONFIG, SERVERS, _gpu_usage_cache_generation
+    global CONFIG, SERVERS, _range_cache_generation
     # 配置重载可能改变服务器集合或数据库设置，避免继续复用旧查询结果。
-    with _gpu_usage_cache_lock:
+    with _range_cache_lock:
         CONFIG = cfg
         SERVERS = cfg.get('servers', {})
-        _gpu_usage_cache_generation += 1
+        _range_cache_generation += 1
         _gpu_usage_cache.clear()
+        _history_cache.clear()
 
 
 apply_config(load_config())
@@ -462,10 +466,22 @@ def _observation_time():
     return time.monotonic() if now is None else now
 
 
+def _freshness_threshold():
+    return max(45, 3 * safe_int(CONFIG.get('poll_interval', 1), 1))
+
+
+def _write_alert(server_id, kind, **kwargs):
+    # Standalone evaluations do not have the collector's per-observation retry pass.
+    standalone = getattr(_persistence_context, 'observed_at', None) is None
+    return storage.write_alert(server_id, kind, retry_duplicate=standalone, **kwargs)
+
+
 def _persist_observation(server_id, observation):
     data, observed_at = observation
     _persistence_context.observed_at = observed_at
+    _persistence_context.ts_ms = data.get('timestamp_ms')
     try:
+        storage.retry_pending_events(server_id)
         if data.get('status') == 'online':
             storage.record_sample(server_id, data, observed_at)
             if _collection_cancelled():
@@ -476,11 +492,11 @@ def _persist_observation(server_id, observation):
         else:
             _resolve_active_health(server_id)
             name = data.get('name', server_id)
-            storage.add_event(server_id, 'warning', 'offline',
-                              '%s 无法连接: %s' % (name, str(data.get('error', ''))[:200]),
-                              latch=True)
+            _write_alert(server_id, 'offline', ts_ms=data.get('timestamp_ms'),
+                         message='%s 无法连接: %s' % (name, str(data.get('error', ''))[:200]))
     finally:
         _persistence_context.observed_at = None
+        _persistence_context.ts_ms = None
 
 
 def _submit_observation(server_id, data, observed_at):
@@ -554,11 +570,10 @@ def _note_recovery(server_id, kind):
             return 0
         if now - since < _alert_recovery_seconds(kind):
             return 0
-    if kind == 'offline':
-        name = SERVERS.get(server_id, {}).get('name') or server_id
-        resolved = storage.resolve_event(server_id, kind, online_message=f'{name} 已恢复在线')
-    else:
-        resolved = storage.resolve_event(server_id, kind)
+    name = SERVERS.get(server_id, {}).get('name') or server_id
+    resolved = _write_alert(
+        server_id, kind, ts_ms=getattr(_persistence_context, 'ts_ms', None),
+        online_message=f'{name} 已恢复在线' if kind == 'offline' else None)
     if resolved is not None:
         with _recovery_lock:
             if _collection_cancelled():
@@ -572,7 +587,13 @@ def _resolve_active_health(server_id):
     """节点不可用时清空健康状态与恢复计时，但保留已活动的告警闩锁。"""
     storage.interrupt_gpu_runs(server_id)
     with _health_lock:
+        _last_observation.pop(server_id, None)
         _active_health[server_id] = set()
+    _clear_alert_timers(server_id)
+
+
+def _clear_alert_timers(server_id):
+    with _health_lock:
         for key in [key for key in _alert_pending if key[0] == server_id]:
             _alert_pending.pop(key, None)
     with _recovery_lock:
@@ -597,6 +618,13 @@ def evaluate_health_events(server_id, data):
     """连续有效越界达到等待时间后触发，持续故障去重，连续安全后解锁。"""
     if _collection_cancelled():
         return
+    now = _observation_time()
+    with _health_lock:
+        last = _last_observation.get(server_id)
+        _last_observation[server_id] = now
+    if last is not None and not 0 <= now - last <= _freshness_threshold():
+        # Staleness cannot establish either a sustained breach or recovery.
+        _clear_alert_timers(server_id)
     name = data.get('name', server_id)
     desired, safe, present = set(), set(), set()
     alerts = {}
@@ -652,7 +680,6 @@ def evaluate_health_events(server_id, data):
             check('network_' + direction, rate / (1024 * 1024), net_limit,
                   net_limit * 0.8, label, ' MiB/s')
 
-    now = _observation_time()
     trigger_seconds = _alert_trigger_seconds()
     with _health_lock:
         # Timeout cleanup uses the same state lock: late workers cannot recreate timers.
@@ -675,7 +702,7 @@ def evaluate_health_events(server_id, data):
             return
         _reset_recovery(server_id, kind)
         message, log = alerts[kind]
-        result = storage.add_event(server_id, 'warning', kind, message, latch=True, log=log)
+        result = _write_alert(server_id, kind, message=message, log=log, ts_ms=data.get('timestamp_ms'))
         # False 也表示数据库中已有该告警；None 必须留待下次采样重试。
         if result is not None:
             with _health_lock:
@@ -699,10 +726,14 @@ def evaluate_health_events(server_id, data):
 
 
 def _storage_maintenance_loop():
-    """低频清理与实时采集独立；等待可被退出信号立即唤醒。"""
-    while not _storage_maintenance_stop.wait(_STORAGE_MAINTENANCE_INTERVAL):
+    """Retry uncommitted events even when no more observations arrive."""
+    next_cleanup = time.monotonic() + _STORAGE_MAINTENANCE_INTERVAL
+    while not _storage_maintenance_stop.wait(min(_EVENT_RETRY_INTERVAL, max(0, next_cleanup - time.monotonic()))):
         try:
-            storage.cleanup()
+            storage.retry_pending_events()
+            if time.monotonic() >= next_cleanup:
+                next_cleanup = time.monotonic() + _STORAGE_MAINTENANCE_INTERVAL
+                storage.cleanup()
         except Exception as exc:
             logger.warning('历史存储维护失败: %s', exc)
 
@@ -758,6 +789,7 @@ def shutdown_resources():
             _persistence_worker = None
         else:
             logger.warning('关闭时存储队列未排空，进程退出可能丢失未写入采样')
+    storage.retry_pending_events()
     storage.flush_gpu_runs()
     logger.info('采集线程池与 SSH 连接已关闭')
 
@@ -931,13 +963,14 @@ def _freshness(server_id, cached, now=None):
     now = time.monotonic() if now is None else now
     last = _last_success_mono.get(server_id)
     age = max(0.0, now - last) if last is not None else None
-    threshold = max(45, 3 * safe_int(CONFIG.get('poll_interval', 1), 1))
+    threshold = _freshness_threshold()
     status = (cached or {}).get('status', 'loading')
     stale = bool(status == 'online' and age is not None and age > threshold)
     if status in ('loading', 'online') and last is None and _collector_started_mono is not None:
         stale = now - _collector_started_mono > 45
     return {
         'instance_id': INSTANCE_ID,
+        'sample_seq': int(last * 1_000_000) if last is not None else None,
         'last_success_ms': _last_success_ms.get(server_id),
         'sample_age_seconds': round(age, 3) if age is not None else None,
         'stale_after_seconds': threshold,
@@ -1037,6 +1070,7 @@ def summarize_server(sid, srv_meta, cached):
         'net_tx_valid': tx is not None,
         'users_count': len(cached.get('users', [])),
         'gpu_total': gpu_total,
+        'gpu_inventory_valid': cached.get('gpu_inventory_valid', True),
         'gpu_free': gpu_free,
         'avg_gpu_util': avg_gpu,
         'gpus_brief': [_gpu_brief(g, summary['stale']) for g in gpus],
@@ -1245,6 +1279,32 @@ HISTORY_API_DEFAULT_RESPONSE_POINTS = 120
 HISTORY_API_MAX_RESPONSE_POINTS = 1200
 
 
+def _cached_range(cache, key, load):
+    """Share an immutable page between identical reads; only successful loads are cached."""
+    # Fixed stripes bound lock count independently of query cardinality.
+    stripe = _range_key_locks[hash((id(cache), key)) % len(_range_key_locks)]
+    started = time.perf_counter()
+    with stripe:
+        wait_ms = (time.perf_counter() - started) * 1000
+        with _range_cache_lock:
+            generation = _range_cache_generation
+            cached = cache.get(key)
+            if cached:
+                expires, page, saved_at = cached
+                if time.monotonic() < expires and time.time() >= saved_at:
+                    return page, 'hit', wait_ms, 0.0
+                cache.pop(key)
+        started = time.perf_counter()
+        page = load()
+        elapsed = (time.perf_counter() - started) * 1000
+        with _range_cache_lock:
+            if generation == _range_cache_generation:
+                if len(cache) >= _RANGE_CACHE_MAX_ENTRIES:
+                    cache.pop(min(cache, key=lambda k: cache[k][0]))
+                cache[key] = (time.monotonic() + _RANGE_CACHE_TTL_SECONDS, page, time.time())
+        return page, 'miss', wait_ms, elapsed
+
+
 @app.route('/api/history/<server_id>')
 def api_history(server_id):
     if server_id not in SERVERS:
@@ -1255,17 +1315,15 @@ def api_history(server_id):
              if raw_limit is not None else None)
     max_points = max(1, min(HISTORY_API_MAX_RESPONSE_POINTS, safe_int(
         request.args.get('max_points'), HISTORY_API_DEFAULT_RESPONSE_POINTS)))
-    started = time.perf_counter()
+    key = (server_id, hours, limit, max_points)
     try:
-        page = storage.get_history_page(
-            server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True,
-            poll_interval=CONFIG.get('poll_interval', 1))
+        page, cache_status, cache_wait_ms, storage_ms = _cached_range(
+            _history_cache, key, lambda: storage.get_history_page(
+                server_id, hours=hours, limit=limit, max_points=max_points, raise_on_error=True,
+                poll_interval=CONFIG.get('poll_interval', 1)))
     except Exception:
         return jsonify({'error': '历史数据暂不可用，请稍后重试'}), 503
-    storage_ms = (time.perf_counter() - started) * 1000
-    started = time.perf_counter()
-    sampled_points = page['points']
-    sample_ms = (time.perf_counter() - started) * 1000
+    sample_ms = page.get('_sample_ms', 0.0) if cache_status == 'miss' else 0.0
     response = jsonify({
         'server_id': server_id,
         'hours': hours,
@@ -1274,13 +1332,14 @@ def api_history(server_id):
         'available_total': page.get('available_total', page['total']),
         'truncated': page.get('truncated', False),
         'max_points': max_points,
-        'points': sampled_points,
+        'points': page['points'],
         'start_ms': page.get('start_ms'),
         'end_ms': page.get('end_ms'),
         'sample_interval_ms': page.get('sample_interval_ms'),
     })
     response.headers['Server-Timing'] = (
-        'storage;dur=%.2f, sample;dur=%.2f' % (storage_ms, sample_ms))
+        'cache;desc="%s", cache_wait;dur=%.2f, storage;dur=%.2f, sample;dur=%.2f'
+        % (cache_status, cache_wait_ms, storage_ms, sample_ms))
     return response
 
 
@@ -1294,43 +1353,12 @@ def api_gpu_usage(server_id):
     if sort not in ('time', 'duration'):
         sort = 'time'
     key = (server_id, hours, limit, sort)
-    # Fixed stripes keep simultaneous equal keys single-flight without an
-    # unbounded lock map for arbitrary query parameters.
-    key_lock = _gpu_usage_key_locks[hash(key) % len(_gpu_usage_key_locks)]
-    wait_started = time.perf_counter()
-    storage_ms = 0.0
-    cache_status = 'hit'
-    with key_lock:
-        cache_wait_ms = (time.perf_counter() - wait_started) * 1000
-        now = time.monotonic()
-        with _gpu_usage_cache_lock:
-            cached = _gpu_usage_cache.get(key)
-            generation = _gpu_usage_cache_generation
-            # TTL uses monotonic time, but the query window follows the system clock.
-            if cached:
-                expires_at, snapshot, saved_at = cached
-                if now >= expires_at or time.time() < saved_at:
-                    cached = None
-                else:
-                    page = copy.deepcopy(snapshot)
-        if cached is None:
-            cache_status = 'miss'
-            started = time.perf_counter()
-            try:
-                page = storage.get_gpu_usage_page(
-                    server_id, hours=hours, limit=limit, sort=sort, raise_on_error=True)
-            except Exception:
-                return jsonify({'error': 'GPU 进程历史暂不可用，请稍后重试'}), 503
-            storage_ms = (time.perf_counter() - started) * 1000
-            snapshot = copy.deepcopy(page)
-            with _gpu_usage_cache_lock:
-                # Do not repopulate from an in-flight request after a config reload.
-                if generation == _gpu_usage_cache_generation:
-                    if len(_gpu_usage_cache) >= _GPU_USAGE_CACHE_MAX_ENTRIES:
-                        oldest_key = min(_gpu_usage_cache, key=lambda item: _gpu_usage_cache[item][0])
-                        _gpu_usage_cache.pop(oldest_key, None)
-                    _gpu_usage_cache[key] = (
-                        time.monotonic() + _GPU_USAGE_CACHE_TTL_SECONDS, snapshot, time.time())
+    try:
+        page, cache_status, cache_wait_ms, storage_ms = _cached_range(
+            _gpu_usage_cache, key, lambda: storage.get_gpu_usage_page(
+                server_id, hours=hours, limit=limit, sort=sort, raise_on_error=True))
+    except Exception:
+        return jsonify({'error': 'GPU 进程历史暂不可用，请稍后重试'}), 503
     response = jsonify({
         'server_id': server_id,
         'hours': hours,
@@ -1356,8 +1384,13 @@ def api_events():
 
 @app.route('/api/events/ack', methods=['POST'])
 def api_events_ack():
+    body = request.get_json(silent=True)
+    ids = body.get('ids') if isinstance(body, dict) else None
+    if (not isinstance(ids, list) or len(ids) > 2000
+            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)):
+        return jsonify({'error': '请提供本页告警 ID 列表（最多 2000 条），或刷新页面后重试'}), 400
     try:
-        acknowledged = storage.ack_events(raise_on_error=True)
+        acknowledged = storage.ack_events(ids=ids, raise_on_error=True)
     except Exception:
         return jsonify({'error': '确认告警失败，存储暂不可用，请稍后重试'}), 503
     return jsonify({'acknowledged': acknowledged})

@@ -125,14 +125,15 @@ function renderEvents(payload) {
   const list = document.getElementById('alertList');
   const countEl = document.getElementById('alertCount');
   const btn = document.getElementById('alertBtn');
-  const all = payload.events;
+  const all = payload.panelEvents || payload.events;
   const unreadList = all.filter(e => !Number(e.acknowledged));
   const events = unreadList.length ? unreadList : all.slice(0, 5);
   const unread = Number.isSafeInteger(payload.unread) && payload.unread >= 0
     ? payload.unread : 0;
   const availability = document.getElementById('alertAvailability');
   const ack = document.getElementById('alertAckBtn');
-  if (availability) availability.textContent = '';
+  if (availability) availability.textContent = unread > unreadList.length
+    ? `本次仅显示 ${unreadList.length} 条未读，确认后可继续查看其余告警` : '';
   if (ack) ack.disabled = false;
   // Preserve the full response, not just the panel's filtered unread list.
   lastEventsSnapshot = payload;
@@ -174,6 +175,20 @@ async function refreshEvents(options = {}) {
         || !Number.isSafeInteger(payload.unread) || payload.unread < 0
         || payload.events.some(event => !event || typeof event !== 'object')) {
       throw apiError('告警数据格式异常', 'INVALID_JSON');
+    }
+    // Recent acknowledged rows may otherwise permanently hide older unread alerts.
+    const shown = payload.events.filter(e => !Number(e.acknowledged)).length;
+    if (shown < Math.min(2000, payload.unread)) {
+      const panel = await apiFetchJson('/api/events?limit=2000&unread=1', { signal: controller.signal });
+      if (controller.signal.aborted) return false;
+      if (!panel || !Array.isArray(panel.events) || !Number.isSafeInteger(panel.unread) || panel.unread < 0) {
+        throw apiError('告警数据格式异常', 'INVALID_JSON');
+      }
+      if (panel.events.some(event => !event || typeof event !== 'object')) {
+        throw apiError('告警数据格式异常', 'INVALID_JSON');
+      }
+      if (panel.unread) payload.panelEvents = panel.events;
+      payload.unread = panel.unread;
     }
     renderEvents(payload);
     renderOverviewEvents(payload);
@@ -220,12 +235,18 @@ async function ackAllEvents() {
     return;
   }
   try {
-    const payload = await apiFetchJson('/api/events/ack', { method: 'POST', timeoutToast: false });
+    const displayed = lastEventsSnapshot.panelEvents || lastEventsSnapshot.events;
+    const ids = displayed.filter(e => !Number(e.acknowledged)).map(e => e.id);
+    if (ids.some(id => !Number.isSafeInteger(id) || id <= 0)) throw new Error('告警标识无效，请刷新页面');
+    const payload = await apiFetchJson('/api/events/ack', {
+      method: 'POST', timeoutToast: false, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    });
     if (!payload || !Number.isInteger(payload.acknowledged) || payload.acknowledged < 0) {
       throw apiError('返回数据格式异常', 'INVALID_JSON');
     }
     if (!await refreshEvents({ afterAck: true })) throw apiError('告警数据暂不可用，未能确认已读状态', 'STORAGE_UNAVAILABLE');
-    showToast('已全部标记为已读');
+    showToast(lastEventsSnapshot.unread ? `本次已确认 ${payload.acknowledged} 条，仍有 ${lastEventsSnapshot.unread} 条未读` : '已全部标记为已读');
   } catch (error) {
     showToast('标记已读失败：' + (error.message || '请稍后重试'));
   }
@@ -605,6 +626,25 @@ function clientDataIsStale(data, now = freshnessClock()) {
     + Math.max(0, now - data._clientReceivedAt) / 1000 > threshold;
 }
 
+function stampFreshness(id, data, startedAt) {
+  // The age was measured on the server. Charge the full round trip rather
+  // than granting the sample a new lifetime when the response arrives.
+  data._clientReceivedAt = startedAt;
+  if (data.status !== 'online') return;
+  const now = freshnessClock();
+  for (const previous of [servers[id], cache[id]]) {
+    if (!previous || previous.instance_id !== data.instance_id) continue;
+    const hasSeq = Number.isSafeInteger(data.sample_seq) && Number.isSafeInteger(previous.sample_seq);
+    const same = hasSeq ? previous.sample_seq === data.sample_seq
+      : data.last_success_ms != null && previous.last_success_ms === data.last_success_ms;
+    if ((hasSeq && data.sample_seq < previous.sample_seq) ||
+        (same && (previous.status === 'offline' || clientDataIsStale(previous, now)))) {
+      data.stale = true;
+    }
+  }
+  data.stale = clientDataIsStale(data, now);
+}
+
 // Cached details may predate a confirmed outage or a change in GPU ownership.
 // Invalidate the old view without changing either sample's freshness clock.
 function cachedDetailForView(id) {
@@ -663,12 +703,12 @@ function acceptServiceInstance(id) {
 
 async function refreshServerSummary(options = {}) {
   const version = ++summaryRequestVersion;
+  const startedAt = freshnessClock();
   const payload = await apiFetchJson('/api/servers', options);
   if ((options.signal && options.signal.aborted) || version < summaryAppliedVersion) return false;
   const first = Object.values(payload)[0];
   if (first && !acceptServiceInstance(first.instance_id)) return false;
-  const receivedAt = freshnessClock();
-  Object.values(payload).forEach(server => { if (server) server._clientReceivedAt = receivedAt; });
+  Object.entries(payload).forEach(([id, server]) => { if (server) stampFreshness(id, server, startedAt); });
   servers = payload;
   summaryAppliedVersion = version;
   // Revoke conflicting allocations now, even if the next detail read fails.
@@ -714,9 +754,10 @@ async function fetchAll(options = {}) {
     } else {
       const targetId = current;
       const detailVersion = detailResponseVersions.get(targetId) || 0;
+      const startedAt = freshnessClock();
       const data = await apiFetchJson(`/api/server/${encodeURIComponent(targetId)}`, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      if (!storeServerDetail(targetId, data, detailVersion)) return;
+      if (!storeServerDetail(targetId, data, detailVersion, startedAt)) return;
       if (targetId === current && reqEpoch === switchEpoch) {
         renderDashboard(data);
         document.getElementById('lastUpdate').textContent = data.timestamp || '--:--:--';
@@ -734,7 +775,7 @@ async function fetchAll(options = {}) {
   }
 }
 
-function storeServerDetail(targetId, data, expectedVersion) {
+function storeServerDetail(targetId, data, expectedVersion, startedAt = freshnessClock()) {
   if (expectedVersion !== undefined && expectedVersion !== (detailResponseVersions.get(targetId) || 0)) return false;
   if (!acceptServiceInstance(data.instance_id)) return false;
   const previous = cache[targetId];
@@ -742,7 +783,7 @@ function storeServerDetail(targetId, data, expectedVersion) {
   const previousWatermark = previous && previous.refresh && previous.refresh.completed_id;
   if (Number.isInteger(watermark) && Number.isInteger(previousWatermark) && watermark < previousWatermark) return false;
   const version = detailResponseVersions.get(targetId) || 0;
-  data._clientReceivedAt = freshnessClock();
+  stampFreshness(targetId, data, startedAt);
   cache[targetId] = data;
   detailResponseVersions.set(targetId, version + 1);
   return true;
@@ -752,7 +793,7 @@ function pauseDelay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function readVisibleRefreshResult(url, fetchResult) {
+async function readVisibleRefreshResult(fetchResult) {
   while (true) {
     if (document.hidden) {
       await new Promise(resolve => pageVisibleWaiters.add(resolve));
@@ -761,8 +802,7 @@ async function readVisibleRefreshResult(url, fetchResult) {
     const controller = new AbortController();
     refreshQueryControllers.add(controller);
     try {
-      const payload = fetchResult ? await fetchResult(controller.signal)
-        : await apiFetchJson(url, { signal: controller.signal });
+      const payload = await fetchResult(controller.signal);
       if (!controller.signal.aborted && !document.hidden) return payload;
     } catch (error) {
       if (!controller.signal.aborted) throw error;
@@ -786,6 +826,7 @@ async function performNodeRefresh(targetId) {
   const offBtn = document.getElementById('probeBtn-' + targetId);
   if (offBtn) { offBtn.disabled = true; offBtn.textContent = '正在探测...'; }
   try {
+    let startedAt = freshnessClock();
     const accepted = await apiFetch('/api/server/' + encodeURIComponent(targetId) + '/refresh', { method: 'POST' }, async res => {
       if (!res.ok) throw apiError('探测请求失败', 'HTTP_ERROR', res.status);
       return { status: res.status, payload: await res.json() };
@@ -800,7 +841,10 @@ async function performNodeRefresh(targetId) {
       if (!Number.isInteger(taskId)) throw apiError('探测任务编号缺失', 'INVALID_JSON');
       const deadline = Date.now() + 60000;
       while (Date.now() < deadline) {
-        data = await readVisibleRefreshResult('/api/server/' + encodeURIComponent(targetId));
+        data = await readVisibleRefreshResult(signal => {
+          startedAt = freshnessClock();
+          return apiFetchJson('/api/server/' + encodeURIComponent(targetId), { signal });
+        });
         if (taskInstance && data.instance_id !== taskInstance) { interrupted = true; break; }
         if (data.refresh && Number(data.refresh.completed_id) >= taskId) break;
         await pauseDelay(500);
@@ -809,7 +853,7 @@ async function performNodeRefresh(targetId) {
         throw apiError('探测仍在进行，请稍后查看', 'REFRESH_PENDING');
       }
     }
-    if (storeServerDetail(targetId, data) && targetId === current) {
+    if (storeServerDetail(targetId, data, undefined, startedAt) && targetId === current) {
       renderDashboard(data);
       document.getElementById('lastUpdate').textContent = data.timestamp || '--:--:--';
       pulseRefreshDot();
@@ -842,8 +886,7 @@ async function performManualRefresh(targetId) {
   if (!ids.length) return;
   const results = await Promise.allSettled(ids.map(requestNodeRefresh));
   try {
-    const summaryUpdated = await readVisibleRefreshResult('/api/servers',
-      signal => refreshServerSummary({ signal }));
+    const summaryUpdated = await readVisibleRefreshResult(signal => refreshServerSummary({ signal }));
     if (summaryUpdated) {
       renderTabs();
       if (current === OVERVIEW_ID) renderFleetOverview();
@@ -896,6 +939,7 @@ function tabBadgeInfo(s) {
   if (s.status === 'offline') return { cls: 'off', text: '离线' };
   if (s.status !== 'online') return { cls: '', text: '...' };
   if (s.stale) return { cls: 'stale', text: '数据过期' };
+  if (s.gpu_inventory_valid === false) return { cls: '', text: '状态未知' };
   if (!s.gpu_total) return { cls: '', text: '无GPU' };
   const gpus = s.gpus_brief || [];
   if (gpus.length < s.gpu_total || gpus.some(g => gpuStatusInfo(g).cls === 'unknown')) {
@@ -1146,12 +1190,13 @@ function renderFleetOverview() {
   }
 
   const sig = 'fleet|' + entries.map(([id, s]) =>
-    `${id}:${s.status}:${(s.gpus_brief || []).map(g => g.index).join(',')}:${s.error || ''}:${probing.has(id) ? 1 : 0}`
+    `${id}:${s.status}:${s.gpu_inventory_valid !== false}:${(s.gpus_brief || []).map(g => g.index).join(',')}:${s.error || ''}:${probing.has(id) ? 1 : 0}`
   ).join('|');
   const onlineEntries = entries.filter(([, s]) => s.status === 'online' && !s.stale);
   const staleOnlineCount = entries.filter(([, s]) => s.status === 'online' && s.stale).length;
   const loadingCount = entries.filter(([, s]) => s.status === 'loading').length;
   const hasFreshOnline = onlineEntries.length > 0;
+  const inventoryFailures = onlineEntries.filter(([, s]) => s.gpu_inventory_valid === false).length;
   const unknownNodeCount = staleOnlineCount + loadingCount;
   const unresolvedOnly = !hasFreshOnline && unknownNodeCount > 0;
   const coverageNote = [
@@ -1162,8 +1207,10 @@ function renderFleetOverview() {
   const totalFree = onlineEntries.reduce((a, [, s]) => a + (s.gpu_free || 0), 0);
   const totalGpus = onlineEntries.reduce((a, [, s]) => a + (s.gpu_total || 0), 0);
   const totalUsers = onlineEntries.reduce((a, [, s]) => a + (s.users_count || 0), 0);
-  const gpuFreeText = unresolvedOnly ? '未知' : totalFree;
-  const gpuTotalText = unresolvedOnly || !hasFreshOnline ? '未知' : totalGpus;
+  const gpuUnknown = unresolvedOnly || (inventoryFailures > 0 && !totalGpus);
+  const gpuFreeText = gpuUnknown ? '未知' : totalFree;
+  const gpuTotalText = gpuUnknown || !hasFreshOnline ? '未知' : totalGpus;
+  const gpuCoverage = coverageSuffix + (inventoryFailures ? ` · ${inventoryFailures} 台 GPU 采集失败` : '');
   const onlineCountUnknown = !onlineEntries.length && unknownNodeCount > 0;
   const onlineCountText = onlineCountUnknown ? '未知' : onlineEntries.length;
   const usersUnknown = !hasFreshOnline;
@@ -1185,15 +1232,16 @@ function renderFleetOverview() {
   const cpuCoverage = `CPU 有效 ${cpuValidCount}/${entries.length}${coverageSuffix}`;
   const onlineSummary = onlineCountUnknown ? `${coverageNote}，在线状态未知`
     : `已确认在线 ${onlineEntries.length} 台${coverageSuffix}`;
-  const gpuSummary = unresolvedOnly ? `${coverageNote}，空闲卡数未知`
-    : totalGpus ? `有效节点空闲 ${totalFree}/${totalGpus} 张${coverageSuffix}`
+  const gpuSummary = gpuUnknown ? `空闲卡数未知${gpuCoverage}`
+    : totalGpus ? `有效节点空闲 ${totalFree}/${totalGpus} 张${gpuCoverage}`
       : hasFreshOnline ? `有效节点 ${onlineEntries.length} 台未检测到 GPU${coverageSuffix}` : '当前没有可确认的在线 GPU';
   const usersSummary = usersUnknown
     ? coverageNote ? `${coverageNote}，会话数未知` : '\u65e0\u6709\u6548\u5728\u7ebf\u8282\u70b9\uff0c\u4f1a\u8bdd\u6570\u672a\u77e5'
     : `有效节点会话 ${totalUsers}${coverageSuffix}`;
   const rankCoverage = [coverageNote, agg.incompleteOwners ? `${agg.incompleteOwners} 张卡进程信息不完整` : '']
     .filter(Boolean).join('，') || (usersUnknown ? '数据未知' : `${onlineEntries.length} 台有效`);
-  const rankHTML = userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount, agg.incompleteOwners);
+  const rankHTML = !agg.rank.length && inventoryFailures ? emptyStateHTML('GPU 占用未知', `${inventoryFailures} 台 GPU 采集失败`)
+    : userOccupancyHTML(agg.rank, hasFreshOnline, staleOnlineCount, agg.incompleteOwners);
 
   if (lastViewSig !== sig) {
     lastViewSig = sig;
@@ -1253,13 +1301,13 @@ function renderFleetOverview() {
       <div class="section anim-enter" style="--stagger:8">
         <div class="section-head">
           <h2 class="section-title"><span class="section-icon">${ICONS.gpu}</span>资源分配速览</h2>
-          <span class="count-pill num" id="fl-free-count">${unresolvedOnly ? '空闲数未知' : `${agg.freeCards.length} 张空闲${coverageSuffix}`}</span>
+          <span class="count-pill num" id="fl-free-count">${gpuUnknown ? '空闲数未知' : `${agg.freeCards.length} 张空闲${gpuCoverage}`}</span>
           <span class="section-line"></span>
         </div>
         <div class="fleet-insight-grid">
           <div class="card fleet-insight-card">
             <div class="fleet-insight-head"><span class="fleet-insight-title">空闲卡池 · 可直接抢占</span></div>
-            <div id="fl-free-pool">${freeGpuPoolHTML(agg.freeCards, unresolvedOnly)}</div>
+            <div id="fl-free-pool">${freeGpuPoolHTML(agg.freeCards, gpuUnknown)}</div>
           </div>
           <div class="card fleet-insight-card">
             <div class="fleet-insight-head"><span class="fleet-insight-title">用户占用排行</span><span class="count-pill" id="fl-user-rank-coverage">${esc(rankCoverage)}</span></div>
@@ -1298,8 +1346,8 @@ function renderFleetOverview() {
     setText('fl-band-sub', networkCoverage);
     setText('fl-hot-val', hotCountText(agg));
     setText('fl-hot-sub', temperatureCoverage);
-    setText('fl-free-count', unresolvedOnly ? '空闲数未知' : `${agg.freeCards.length} 张空闲${coverageSuffix}`);
-    setHTMLIfChanged('fl-free-pool', freeGpuPoolHTML(agg.freeCards, unresolvedOnly));
+    setText('fl-free-count', gpuUnknown ? '空闲数未知' : `${agg.freeCards.length} 张空闲${gpuCoverage}`);
+    setHTMLIfChanged('fl-free-pool', freeGpuPoolHTML(agg.freeCards, gpuUnknown));
     setText('fl-user-rank-coverage', rankCoverage);
     setHTMLIfChanged('fl-user-rank', rankHTML);
     patchFleetOverview(entries);
@@ -1334,7 +1382,7 @@ function patchFleetOverview(entries) {
     setText(`fl-cpu-${id}`, percentText(metricValue(s.cpu_usage, s.cpu_usage_valid)), true);
     setText(`fl-mem-${id}`, percentText(metricValue(s.mem_percent, s.mem_percent_valid)), true);
     setHTMLIfChanged(`fl-net-${id}`, bandFlowHTML(s.net_rx_bps, s.net_tx_bps, true));
-    setText(`fl-foot-info-${id}`, `空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}`);
+    setText(`fl-foot-info-${id}`, fleetFootInfo(s));
     setText(`fl-ts-${id}`, `${s.stale ? '数据已过期 · ' : '采集于 '}${s.timestamp}`);
     setHTMLIfChanged(`fl-cuda-wrap-${id}`, freeGpuButtonHTML((s.gpus_brief || []).map(g => ({...g, stale:s.stale})), true));
 
@@ -1353,6 +1401,19 @@ function patchFleetOverview(entries) {
       setText(`fl-gpu-meta-${id}-${g.index}`, `${g.temperature === null ? 'N/A' : g.temperature + '°C'} · ${usersTxt}`);
     });
   });
+}
+
+function fleetFootInfo(s) {
+  if (s.stale) return '数据已过期 · 暂不可分配';
+  const availability = s.gpu_inventory_valid === false ? '空闲卡未知' : `空闲卡 ${s.gpu_free}/${s.gpu_total}`;
+  return `${availability} · 在线会话 ${s.users_count}`;
+}
+
+function emptyGpuInventory(data) {
+  if (data.stale) return emptyStateHTML('GPU 状态未知', '节点数据已过期，暂时无法确认显卡状态');
+  return data.gpu_inventory_valid === false
+    ? emptyStateHTML('GPU 信息采集失败', '显卡状态未知，等待下一次采样')
+    : emptyStateHTML('未检测到 NVIDIA GPU', '该节点没有可用的 NVIDIA 显卡');
 }
 
 function fleetCardHTML(id, s, idx, animate = true) {
@@ -1407,8 +1468,7 @@ function fleetCardHTML(id, s, idx, animate = true) {
           </div>
         </div>`;
       }).join('')
-    : s.stale ? emptyStateHTML('GPU 状态未知', '节点数据已过期，暂时无法确认显卡状态')
-      : emptyStateHTML('未检测到 NVIDIA GPU', '该节点没有可用的 NVIDIA 显卡或驱动未就绪');
+    : emptyGpuInventory(s);
 
   return `<div class="card fleet-card${animCls}" id="fl-card-${esc(id)}"${animStyle}>
     <div class="fleet-head">
@@ -1429,7 +1489,7 @@ function fleetCardHTML(id, s, idx, animate = true) {
     </div>
     <div class="fleet-gpus">${gpusHtml}</div>
     <div class="fleet-foot">
-      <span id="fl-foot-info-${esc(id)}">${s.stale ? '数据已过期 · 暂不可分配' : `空闲卡 ${s.gpu_free}/${s.gpu_total} · 在线会话 ${s.users_count}`}</span>
+      <span id="fl-foot-info-${esc(id)}">${esc(fleetFootInfo(s))}</span>
       <span class="mono" id="fl-ts-${esc(id)}">${s.stale ? '数据已过期 · ' : '采集于 '}${esc(s.timestamp)}</span>
     </div>
   </div>`;
@@ -1478,7 +1538,7 @@ function renderDashboard(d, options = {}) {
   }
 
   const disks = getFilteredDisks(d);
-  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|probe:${probing.has(d.server_id)}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
+  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|probe:${probing.has(d.server_id)}|inventory:${d.gpu_inventory_valid !== false}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
 
   if (lastViewSig !== viewSig) {
     // The freshness clock can rebuild live metrics while polling is paused.
@@ -1526,6 +1586,7 @@ function applyDetailValidity(d) {
   const gpuMean = meanMetric(gpuValues);
   setText('ov-gpu-avg', '张 · 均载 ' + percentText(d.stale || gpuMean === null ? null : Math.round(gpuMean)));
   setText('ov-gpu-sub', d.stale ? '数据已过期 · 等待新的采样'
+    : d.gpu_inventory_valid === false ? 'GPU 信息采集失败'
     : gpuValues.filter(v => v !== null).length + '/' + d.gpus.length + ' 张 GPU 指标有效');
   setBar('ov-gpu-bar', gpuMean, gpuMean === null ? 'var(--text3)' : 'var(--grad-gpu)');
   d.gpus.forEach(g => {
@@ -1589,7 +1650,7 @@ function patchDashboard(d, disks) {
   const gpuNames = gpus.map(g => g.name.replace('NVIDIA ', '').replace('GeForce ', '')).join(' + ');
   const gpuMean = meanMetric(gpus.map(g => metricValue(g.utilization, g.utilization_valid)));
   const avgGpu = gpuMean === null ? null : clampPct(Math.round(gpuMean));
-  setText('ov-gpu-count', gpus.length);
+  setText('ov-gpu-count', d.gpu_inventory_valid === false ? '未知' : gpus.length);
   setTextPulse('ov-gpu-avg', '张 · 均载 ' + percentText(avgGpu));
   setBar('ov-gpu-bar', avgGpu, avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)');
   setText('ov-gpu-sub', d.stale ? '数据已过期 · 等待新的采样' : gpuNames || '未检测到 GPU');
@@ -1963,7 +2024,7 @@ function overviewHTML(d) {
     </div>
     <div class="card metric-card theme-gpu anim-enter" style="--stagger:3">
       <div class="metric-top"><span class="metric-label">GPU 设备</span><span class="metric-icon-box ic-amber">${ICONS.gpu}</span></div>
-      <div class="metric-value num"><span id="ov-gpu-count">${gpus.length}</span> <span id="ov-gpu-avg" style="font-size:.9rem;font-weight:600;color:var(--text2)">张 · 均载 ${percentText(d.stale ? null : avgGpu)}</span></div>
+      <div class="metric-value num"><span id="ov-gpu-count">${d.gpu_inventory_valid === false ? '未知' : gpus.length}</span> <span id="ov-gpu-avg" style="font-size:.9rem;font-weight:600;color:var(--text2)">张 · 均载 ${percentText(d.stale ? null : avgGpu)}</span></div>
       <div class="metric-mini-bar"><div class="metric-mini-fill" id="ov-gpu-bar" style="width:${d.stale ? 0 : clampPct(avgGpu)}%;background:${d.stale || avgGpu === null ? 'var(--text3)' : 'var(--grad-gpu)'}"></div></div>
       <div class="metric-sub" id="ov-gpu-sub">${esc(gpuNames || '未检测到 GPU')}</div>
     </div>
@@ -1988,7 +2049,7 @@ function gpuSectionHTML(d) {
   if (!d.gpus || d.gpus.length === 0) {
     return `<div class="section anim-enter" style="--stagger:5">
       <div class="section-head"><h2 class="section-title"><span class="section-icon">${ICONS.gpu}</span>GPU 使用情况</h2><span class="section-line"></span></div>
-      <div class="card">${emptyStateHTML('未检测到 NVIDIA GPU', '该节点没有可用的 NVIDIA 显卡或驱动未就绪')}</div>
+      <div class="card">${emptyGpuInventory(d)}</div>
     </div>`;
   }
   const history = d.history || [];
@@ -2800,7 +2861,7 @@ async function loadGpuUsage(force, options = {}) {
     showRangeError('gpuUsage', error);
   } finally {
     if (options.signal) options.signal.removeEventListener('abort', cancel);
-    if (controller.signal.aborted && gpuUsageRequest === activeRequest) finishRangeLoading(box);
+    if (controller.signal.aborted && gpuUsageRequest === activeRequest) cancelRangeLoading('gpuUsage');
     if (gpuUsageLoading === key) gpuUsageLoading = '';
     if (gpuUsageRequest === activeRequest) gpuUsageRequest = null;
   }
@@ -2851,17 +2912,27 @@ async function loadHistory(force, options = {}) {
     showRangeError('history', error);
   } finally {
     if (options.signal) options.signal.removeEventListener('abort', cancel);
-    if (controller.signal.aborted && historyRequest === activeRequest) finishRangeLoading(chart);
+    if (controller.signal.aborted && historyRequest === activeRequest) cancelRangeLoading('history');
     if (historyLoading === key) historyLoading = '';
     if (historyRequest === activeRequest) historyRequest = null;
   }
 }
 
+function cancelRangeLoading(kind) {
+  const box = document.getElementById(kind === 'history' ? 'hist-chart' : 'gpu-usage-table');
+  // Background refreshes leave existing results in place; only replace a visible spinner.
+  if (!box || box.getAttribute('aria-busy') !== 'true') return;
+  finishRangeLoading(box);
+  box.innerHTML = '<div class="empty-state"><span class="empty-title">已暂停加载</span>'
+    + '<button type="button" class="hist-range" data-range-retry="' + kind + '">重新加载</button></div>';
+}
+
 function abortRangeRequest(kind) {
   const active = kind === 'history' ? historyRequest : gpuUsageRequest;
   if (active) active.controller.abort();
-  if (kind === 'history') { historyRequest = null; historyLoading = ''; finishRangeLoading(document.getElementById('hist-chart')); }
-  else { gpuUsageRequest = null; gpuUsageLoading = ''; finishRangeLoading(document.getElementById('gpu-usage-table')); }
+  if (kind === 'history') { historyRequest = null; historyLoading = ''; }
+  else { gpuUsageRequest = null; gpuUsageLoading = ''; }
+  if (active) cancelRangeLoading(kind);
 }
 
 function rememberRangeResponse(cache, key, payload) {

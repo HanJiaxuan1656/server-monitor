@@ -34,7 +34,12 @@ echo "##S:loadavg##"; cat /proc/loadavg 2>/dev/null
 echo "##S:meminfo##"; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
 echo "##S:disk##"; df -B1 --output=source,size,used,avail,pcent,target 2>/dev/null | grep '^/dev' | grep -v loop
 echo "##S:net_dev##"; cat /proc/net/dev 2>/dev/null
-echo "##S:gpu_info##"; nvidia-smi --query-gpu=index,gpu_bus_id,name,temperature.gpu,fan.speed,power.draw,power.limit,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null || echo "NONE"
+echo "##S:gpu_info##"
+if gpu_info=$(nvidia-smi --query-gpu=index,gpu_bus_id,name,temperature.gpu,fan.speed,power.draw,power.limit,memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits 2>/dev/null); then
+  printf '%s\n' "${gpu_info:-NO_DEVICES}"
+else
+  echo "UNAVAILABLE"
+fi
 echo "##S:gpu_procs_xml##"
 if gpu_procs_xml=$(nvidia-smi -q -x 2>/dev/null); then
   printf '%s\n' "$gpu_procs_xml"

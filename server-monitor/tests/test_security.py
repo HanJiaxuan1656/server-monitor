@@ -150,7 +150,7 @@ def test_auth_disabled_allows_local_access(client, monkeypatch):
     assert client.get('/api/servers').status_code == 200
     assert client.post('/api/events/ack').status_code == 403
     token = _meta_token(client.get('/').get_data(as_text=True))
-    acknowledged = client.post('/api/events/ack', headers={'X-CSRF-Token': token})
+    acknowledged = client.post('/api/events/ack', headers={'X-CSRF-Token': token}, json={'ids': [1]})
     assert acknowledged.status_code == 503
     assert acknowledged.get_json()['error']
 

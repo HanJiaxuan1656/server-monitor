@@ -77,8 +77,9 @@ def alert_clock(monkeypatch):
 
 def _sustain_health_warning(clock, server_id, data):
     monitor_app.evaluate_health_events(server_id, data)
-    clock[0] += 300
-    monitor_app.evaluate_health_events(server_id, data)
+    for _ in range(10):
+        clock[0] += 30
+        monitor_app.evaluate_health_events(server_id, data)
 
 
 @pytest.mark.parametrize('endpoint', ['history', 'gpu-usage'])
@@ -238,8 +239,9 @@ def test_collection_stays_online_and_retries_alert_after_event_select_failure(fr
     monkeypatch.setattr(storage, '_execute', fail_event_select)
 
     assert monitor_app.collect_server_data('n1')['status'] == 'online'
-    alert_clock[0] += 300
-    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    for _ in range(10):
+        alert_clock[0] += 30
+        assert monitor_app.collect_server_data('n1')['status'] == 'online'
     assert monitor_app.server_cache['n1']['status'] == 'online'
     assert not closed
     assert storage.get_events()[0] == []
@@ -349,7 +351,9 @@ def test_online_event_insert_failure_retries_entire_recovery(fresh_storage, monk
     assert monitor_app.collect_server_data('n1')['status'] == 'online'
     storage._execute("CREATE TRIGGER fail_online BEFORE INSERT ON events WHEN NEW.kind = 'online' "
                      "BEGIN SELECT RAISE(ABORT, 'temporarily unavailable'); END")
-    alert_clock[0] += 60
+    alert_clock[0] += 30
+    assert monitor_app.collect_server_data('n1')['status'] == 'online'
+    alert_clock[0] += 30
     assert monitor_app.collect_server_data('n1')['status'] == 'online'
     assert storage._execute('SELECT resolved FROM events', fetch=True) == [{'resolved': 0}]
     assert not storage.add_event('n1', 'warning', 'offline', 'duplicate', latch=True)
@@ -863,7 +867,8 @@ def test_api_events_history_and_health(client, fresh_storage):
     assert client.post('/api/events/ack').status_code == 403
     with client.session_transaction() as browser_session:
         token = browser_session['csrf_token']
-    ack = client.post('/api/events/ack', headers={'X-CSRF-Token': token})
+    ack = client.post('/api/events/ack', headers={'X-CSRF-Token': token},
+                      json={'ids': [r.get_json()['events'][0]['id']]})
     assert ack.status_code == 200
     assert ack.get_json()['acknowledged'] == 1
 

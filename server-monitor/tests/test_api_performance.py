@@ -346,3 +346,56 @@ def test_config_reload_does_not_allow_an_old_inflight_query_to_repopulate_cache(
             release.set()
         assert first_request.result(timeout=3)['items'] == [{'command': '1'}]
     assert request_page()['items'] == [{'command': '2'}]
+
+
+def test_history_cache_merges_concurrent_reads_and_separates_query_budgets(monkeypatch):
+    _install_server(monkeypatch)
+    _install_server(monkeypatch, 'n2')
+    calls = []
+
+    def load(sid, **kwargs):
+        calls.append((sid, kwargs))
+        time.sleep(0.025)
+        return {'points': [{'ts_ms': len(calls)}], 'total': 5, 'truncated': True, 'available_total': 7}
+
+    monkeypatch.setattr(monitor_app.storage, 'get_history_page', load)
+
+    def read(path):
+        with monitor_app.app.test_client() as client:
+            r = client.get('/api/history/' + path)
+            assert r.status_code == 200
+            return r.get_json(), r.headers['Server-Timing']
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(read, ['n1?hours=360'] * 6))
+    assert len(calls) == 1
+    assert sum('cache;desc="miss"' in timing for _, timing in results) == 1
+    assert all(page == results[0][0] for page, _ in results)
+    for path in ('n2?hours=360', 'n1?hours=24', 'n1?hours=360&limit=20', 'n1?hours=360&max_points=33'):
+        assert 'cache;desc="miss"' in read(path)[1]
+    assert len(calls) == 5
+
+
+def test_history_cache_ttl_rollback_and_config_reload(monkeypatch):
+    _install_server(monkeypatch)
+    clock = [1000, 2000]
+    calls = []
+
+    def load(*args, **kwargs):
+        calls.append(1)
+        return {'points': [], 'total': len(calls)}
+
+    monkeypatch.setattr(monitor_app.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(monitor_app.time, 'time', lambda: clock[1])
+    monkeypatch.setattr(monitor_app.storage, 'get_history_page', load)
+    with monitor_app.app.test_client() as client:
+        def total():
+            return client.get('/api/history/n1').get_json()['total']
+
+        assert total() == total() == 1
+        clock[0] += 16
+        assert total() == 2
+        clock[1] -= 100
+        assert total() == 3
+        monitor_app.apply_config(dict(monitor_app.CONFIG, servers=monitor_app.SERVERS))
+        assert total() == 4

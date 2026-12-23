@@ -227,12 +227,12 @@ def test_ack_database_failure_returns_retryable_error_without_losing_unread(tmp_
         with client.session_transaction() as session:
             session['csrf_token'] = 'review'
         monkeypatch.setattr(storage, '_connect', unavailable)
-        response = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'})
+        response = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'}, json={'ids': [1]})
         assert response.status_code == 503
         assert response.get_json().get('error')
         monkeypatch.setattr(storage, '_connect', original_connect)
         assert storage.get_events()[1] == 1
-        retried = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'})
+        retried = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'}, json={'ids': [1]})
         assert retried.status_code == 200
         assert retried.get_json() == {'acknowledged': 1}
         assert storage.get_events()[1] == 0
@@ -244,7 +244,7 @@ def test_ack_disabled_storage_is_a_failure(monkeypatch):
     with monitor.app.test_client() as client:
         with client.session_transaction() as session:
             session['csrf_token'] = 'review'
-        response = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'})
+        response = client.post('/api/events/ack', headers={'X-CSRF-Token': 'review'}, json={'ids': [1]})
     assert response.status_code == 503
 
 
@@ -303,7 +303,7 @@ def test_events_api_distinguishes_storage_failure_from_no_events(tmp_path, monke
             else:
                 def fail(*args, **kw):
                     raise sqlite3.OperationalError('simulated read error')
-                faults.setattr(storage, '_execute', fail)
+                faults.setattr(storage, '_connect', fail)
             result = client.get('/api/events')
             assert result.status_code == 503
             assert 'unread' not in result.get_json()

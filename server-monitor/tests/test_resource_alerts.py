@@ -36,7 +36,9 @@ def isolated_alerts(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "_last_written", {})
     monkeypatch.setattr(storage, "_event_seen", {})
     monkeypatch.setattr(storage, "_latched", set())
-    monkeypatch.setattr(monitor_app, "CONFIG", {})
+    # Boundary tests jump up to 600 seconds between valid observations.
+    # Short-poll gap handling is exercised separately in test_observation_pipeline.
+    monkeypatch.setattr(monitor_app, "CONFIG", {"poll_interval": 200})
     monkeypatch.setattr(monitor_app, "SERVERS", {})
     monkeypatch.setattr(monitor_app, "_active_health", {})
     monkeypatch.setattr(monitor_app, "_recovery_pending", {})
@@ -99,8 +101,9 @@ def test_resource_thresholds_and_continuous_recovery(
     evaluate("default", _reading(metric, limit - 0.01))
     assert _events("default", kind) == []
     evaluate("default", _reading(metric, limit))
-    clock[0] += 3600
-    evaluate("default", _reading(metric, limit + 1))
+    for _ in range(6):
+        clock[0] += 600
+        evaluate("default", _reading(metric, limit + 1))
     assert len(_events("default", kind)) == 1
     safe = limit * 0.8 if metric in ("rx", "tx") else limit - 5
     evaluate("default", _reading(metric, safe))

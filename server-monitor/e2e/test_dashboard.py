@@ -626,3 +626,64 @@ def test_rebuilt_overview_retains_all_events_during_read_failure(page, live_serv
     page.locator('#alertBtn').click()
     expect(page.locator('#fl-events-wrap')).to_contain_text('after recovery')
     expect(page.locator('#alertAckBtn')).to_be_enabled()
+
+
+def test_late_summary_cannot_reenable_copy_for_same_expired_sample(page, live_server):
+    page.clock.install()
+    live_server.monitor._last_success_mono['node-a'] = time.monotonic() - 41
+    open_overview_for_state_test(page, live_server)
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !isFetching')
+    copy = page.locator('#fl-free-pool .cuda-copy-btn')
+    expect(copy).to_have_count(1)
+    # Hold a real response across local expiry, then deliver the very same sample.
+    def delayed(route):
+        result = route.fetch()
+        page.clock.fast_forward(6000)  # Cross 45s without hitting the 8s fetch timeout.
+        expect(copy).to_have_count(0)
+        route.fulfill(response=result)
+    page.route('**/api/servers', delayed, times=1)
+    page.evaluate('() => fetchAll()')
+    assert page.evaluate('() => consecutiveErrors') == 0
+    expect(copy).to_have_count(0)
+    expect(page.locator('#tab-badge-node-a')).to_contain_text('过期')
+    page.evaluate("() => manualRefresh('node-a')")
+    expect(copy).to_have_count(1)
+
+
+def test_ack_confirms_only_alerts_in_open_panel(page, live_server):
+    storage = live_server.monitor.storage
+    assert storage.add_event('node-a', 'warning', 'offline', 'earlier')
+    open_overview_for_state_test(page, live_server)
+    page.locator('#toggleRefreshBtn').click()
+    page.locator('#alertBtn').click()
+    expect(page.locator('#alertList')).to_contain_text('earlier')
+    page.wait_for_function('() => !eventsRequest')
+    assert storage.add_event('node-b', 'warning', 'offline', 'new arrival')
+    page.locator('#alertAckBtn').click()
+    expect(page.locator('#alertList')).to_contain_text('new arrival')
+    expect(page.locator('#alertList')).not_to_contain_text('earlier')
+    expect(page.locator('#alertCount')).to_have_text('1')
+    assert storage.get_events(unread_only=True)[0][0]['message'] == 'new arrival'
+
+
+def test_pause_pending_history_and_gpu_displays_retry_not_spinner(page, live_server):
+    open_node(page, live_server)
+    open_history(page)
+    page.wait_for_function('() => !historyRequest && !gpuUsageRequest')
+    # The page's AbortController settles both pending routes when paused.
+    page.route('**/api/history/**', lambda route: None)
+    page.route('**/api/gpu-usage/**', lambda route: None)
+    page.locator('[data-hist-hours="6"]').click()
+    page.locator('[data-gpu-usage-hours="6"]').click()
+    expect(page.locator('.range-loading')).to_have_count(2)
+    page.locator('#toggleRefreshBtn').click()
+    expect(page.locator('.range-loading')).to_have_count(0)
+    expect(page.locator('[data-range-retry]')).to_have_count(2)
+    page.unroute('**/api/history/**')
+    page.unroute('**/api/gpu-usage/**')
+    page.locator('[data-range-retry="history"]').click()
+    page.locator('[data-range-retry="gpuUsage"]').click()
+    expect(page.locator('#hist-chart svg')).to_be_visible()
+    expect(page.locator('#gpu-usage-table')).to_contain_text('没有 GPU 进程记录')
+    expect(page.locator('[data-range-retry]')).to_have_count(0)
