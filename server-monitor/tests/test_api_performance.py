@@ -67,7 +67,7 @@ def test_history_api_requests_bounded_storage_page_and_preserves_full_count(monk
     with monitor_app.app.test_client() as client:
         response = client.get('/api/history/n1?hours=360&max_points=80')
 
-    assert calls == [('n1', {'hours': 360.0, 'limit': 129720, 'max_points': 80,
+    assert calls == [('n1', {'hours': 360.0, 'limit': None, 'max_points': 80,
                             'raise_on_error': True, 'poll_interval': 1})]
     payload = response.get_json()
     assert payload['total'] == 100000

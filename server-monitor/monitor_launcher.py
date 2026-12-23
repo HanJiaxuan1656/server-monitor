@@ -19,7 +19,7 @@ import webbrowser
 APP_DIR = Path(__file__).resolve().parent
 RESTART_EXIT_CODE = 75
 # App finally and atexit cleanup can each wait for workers and futures.
-SHUTDOWN_GRACE_SECONDS = 40
+SHUTDOWN_GRACE_SECONDS = 60
 
 
 class LaunchError(RuntimeError):

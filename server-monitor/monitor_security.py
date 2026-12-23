@@ -141,9 +141,6 @@ def validate_config(cfg, auth_enabled, log=None):
         ('gpu_negligible_proc_mib', 256, 0, 65536),
         ('gpu_temp_threshold', 80, 1, 120),
         ('disk_warn_percent', 90, 1, 100),
-        ('offline_recovery_minutes', 10, 1, 1440),
-        ('gpu_temp_recovery_minutes', 10, 1, 1440),
-        ('disk_recovery_minutes', 10, 1, 1440),
     ):
         value = _cfg_float(cfg.get(key, default), float(default))
         if not minimum <= value <= maximum:
@@ -156,6 +153,9 @@ def validate_config(cfg, auth_enabled, log=None):
         ('gpu_memory_warn_percent', 90, 100),
         ('network_warn_mib_s', 100, None),
         ('alert_trigger_minutes', 5, 1440),
+        ('offline_recovery_minutes', 10, 1440),
+        ('gpu_temp_recovery_minutes', 10, 1440),
+        ('disk_recovery_minutes', 10, 1440),
         ('cpu_recovery_minutes', 10, 1440),
         ('memory_recovery_minutes', 10, 1440),
         ('gpu_util_recovery_minutes', 10, 1440),

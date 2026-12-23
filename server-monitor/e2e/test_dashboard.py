@@ -1,5 +1,6 @@
 """Critical browser contracts against actual Jinja/static/Flask endpoints."""
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 import os
 
@@ -86,8 +87,8 @@ def test_stale_resource_is_not_available_and_recovers(page, live_server):
     page.locator('#toggleRefreshBtn').click()
     page.wait_for_function('() => !historyRequest && !gpuUsageRequest && !eventsRequest && !isFetching')
     page.evaluate('''() => {
-      cache['node-a']._clientReceivedAt = Date.now() - 61000;
-      servers['node-a']._clientReceivedAt = Date.now() - 61000;
+      cache['node-a']._clientReceivedAt = performance.now() - 61000;
+      servers['node-a']._clientReceivedAt = performance.now() - 61000;
       refreshClientFreshness();
     }''')
     expect(page.locator('#sample-freshness')).to_contain_text('数据已过期')
@@ -286,6 +287,32 @@ def test_paused_detail_expires_without_network_and_probe_recovers(page, live_ser
     expect(page.locator('#refreshStatusLabel')).to_have_text('已暂停')
 
 
+def test_clock_rollback_cannot_revive_an_expired_gpu(page, live_server):
+    page.clock.install()
+    open_node(page, live_server)
+    page.locator('#toggleRefreshBtn').click()
+    page.wait_for_function('() => !isFetching && !eventsRequest && !historyRequest && !gpuUsageRequest')
+    received = page.evaluate('Date.now()')
+    requests = []
+    page.on('request', lambda r: requests.append(r.url) if '/api/' in r.url else None)
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+    page.clock.fast_forward(61000)
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+    page.clock.set_system_time(datetime.fromtimestamp(received / 1000 - 10, timezone.utc))
+    page.clock.fast_forward(1500)
+    expect(page.locator('#gpu-status-0')).to_contain_text('过期')
+    expect(page.locator('#tab-badge-node-a')).to_contain_text('过期')
+    expect(page.locator('.cuda-copy-btn')).to_have_count(0)
+    assert requests == []
+    output = os.environ.get('TELEMETRY_E2E_SCREENSHOTS')
+    if output:
+        Path(output).mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(Path(output) / 'expired-gpu-after-clock-rollback.png'),
+                        full_page=True, animations='disabled')
+    page.locator('#probeBtn-node-a').click()
+    expect(page.locator('.cuda-copy-btn')).to_be_visible()
+
+
 def test_offline_summary_hides_cached_free_gpu_during_probe(page, live_server):
     open_node(page, live_server)
     expect(page.locator('.cuda-copy-btn')).to_be_visible()
@@ -449,7 +476,7 @@ def test_cached_detail_age_cannot_flip_fleet_freshness(page, live_server):
     page.wait_for_function('() => !isFetching && !eventsRequest')
 
     fresh_summary_state = page.evaluate('''() => {
-      const now = Date.now();
+      const now = performance.now();
       Object.assign(servers['node-a'], {stale:false, sample_age_seconds:0,
         stale_after_seconds:45, _clientReceivedAt:now});
       cache['node-a'] = {status:'online', stale:false, sample_age_seconds:46,
@@ -467,7 +494,7 @@ def test_cached_detail_age_cannot_flip_fleet_freshness(page, live_server):
                         full_page=True, animations='disabled')
 
     stale_summary_state = page.evaluate('''() => {
-      const now = Date.now();
+      const now = performance.now();
       Object.assign(servers['node-a'], {stale:false, sample_age_seconds:46,
         stale_after_seconds:45, _clientReceivedAt:now});
       Object.assign(cache['node-a'], {stale:false, sample_age_seconds:0,

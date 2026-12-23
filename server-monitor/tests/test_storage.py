@@ -789,6 +789,23 @@ def test_health_warnings_are_per_server_and_disk_is_silent(monkeypatch, alert_cl
                for _, kwargs in added)
 
 
+@pytest.mark.parametrize('kind,minutes', [('offline', 2), ('gpu_temp_0', 3), ('disk_/', 4)])
+def test_startup_config_controls_recovery_after_restart(
+        fresh_storage, monkeypatch, alert_clock, kind, minutes):
+    config = monitor_app.validate_config(dict(monitor_app.DEFAULT_CONFIG,
+        offline_recovery_minutes=2, gpu_temp_recovery_minutes=3, disk_recovery_minutes=4))
+    monkeypatch.setattr(monitor_app, 'CONFIG', config)
+    assert storage.add_event('n1', 'warning', kind, 'active', latch=True)
+    assert storage.init_storage({'storage_path': str(fresh_storage)}, str(fresh_storage.parent))
+    assert monitor_app._note_recovery('n1', kind) == 0
+    alert_clock[0] += minutes * 60 - 1
+    assert monitor_app._note_recovery('n1', kind) == 0
+    alert_clock[0] += 1
+    assert monitor_app._note_recovery('n1', kind) == 1
+    assert storage._execute("SELECT resolved FROM events WHERE level='warning'", fetch=True) == [
+        {'resolved': 1}]
+
+
 def test_each_alert_kind_has_its_own_recovery_gate(monkeypatch):
     monkeypatch.setitem(monitor_app.CONFIG, 'offline_recovery_minutes', 2)
     monkeypatch.setitem(monitor_app.CONFIG, 'gpu_temp_recovery_minutes', 10)
@@ -871,7 +888,7 @@ def test_history_api_expands_limit_for_long_range(client, monkeypatch):
     resp = client.get('/api/history/182?hours=24')
     assert resp.status_code == 200
     assert seen['hours'] == 24
-    assert seen['limit'] >= 8600
+    assert seen['limit'] is None  # The entire window precedes response sampling.
     assert resp.get_json()['limit'] == seen['limit']
 
     client.get('/api/history/182?hours=24&limit=300')
@@ -892,7 +909,7 @@ def test_history_api_covers_15_days_and_downsamples(client, monkeypatch):
     resp = client.get('/api/history/182?hours=360')
     body = resp.get_json()
     assert seen['hours'] == 360
-    assert seen['limit'] >= 129000
+    assert seen['limit'] is None
     assert body['total'] == 3000
     assert len(body['points']) <= 2000
     assert body['points'][-1]['ts_ms'] == 2999
@@ -959,6 +976,44 @@ def test_minimum_gpu_duration_uses_elapsed_time_not_frame_count(fresh_storage, m
     assert storage.record_sample('182', _gpu_sample(ts=base + 60000), now_mono=160)
     item, = storage.get_gpu_usage('182')
     assert (item['samples'], item['duration_ms']) == (60 // interval + 1, 60000)
+
+
+@pytest.mark.parametrize('failure_at,duration', [(50, 100), (75, 150), (60, 100)])
+def test_failed_process_poll_does_not_erase_or_split_a_job(monkeypatch, failure_at, duration):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
+    base = int(time.time() * 1000) - 160000
+    for t in range(duration + 1):
+        data = _gpu_sample(ts=base + 1000 * t, gpu_mem=9000 if t == 0 else 200)
+        gpu = data['gpus'][0]
+        gpu['processes'][0]['started_at'] = 'same-start'
+        if t == failure_at:
+            gpu.update(processes_valid=False, processes=[])
+        storage.record_sample('182', data, now_mono=100 + t)
+    item, = storage.get_gpu_usage('182')
+    assert (item['duration_ms'], item['peak_gpu_mem']) == (duration * 1000, 9000)
+    assert not storage._execute('SELECT id FROM gpu_procs WHERE ts_ms=?',
+                                (base + failure_at * 1000,), fetch=True)
+
+
+@pytest.mark.parametrize('boundary', ['owner', 'start', 'long-gap', 'valid-empty', 'offline'])
+def test_unreadable_process_list_cannot_bridge_a_real_boundary(monkeypatch, boundary):
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 10)
+    base = int(time.time() * 1000) - 160000
+    for t in range(101):
+        data = _gpu_sample(ts=base + 1000 * t)
+        gpu = data['gpus'][0]
+        proc = gpu['processes'][0]
+        proc['started_at'] = 'new' if t > 50 and boundary == 'start' else 'original'
+        if t > 50 and boundary == 'owner':
+            proc['user'] = 'bob'
+        if t == 50 or (boundary == 'long-gap' and 35 <= t <= 70):
+            gpu.update(processes_valid=False, processes=[])
+        if t == 51 and boundary == 'valid-empty':
+            gpu.update(processes_valid=True, processes=[])
+        if t == 51 and boundary == 'offline':
+            storage.interrupt_gpu_runs('182')
+        storage.record_sample('182', data, now_mono=100 + t)
+    assert not storage.get_gpu_usage('182')
 
 
 @pytest.mark.parametrize('boundary', ['absent', 'owner', 'start', 'gap', 'throttled-absence'])

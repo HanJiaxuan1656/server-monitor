@@ -587,8 +587,15 @@ function pickInitialServer() {
   return OVERVIEW_ID;
 }
 
-function clientDataIsStale(data, now = Date.now()) {
+function freshnessClock() {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function clientDataIsStale(data, now = freshnessClock()) {
   if (!data || data.status !== 'online') return Boolean(data && data.stale);
+  // Only an accepted response may replace an expired sample. In particular,
+  // rounding at the server's expiry boundary must never revive it locally.
+  if (data.stale) return true;
   const threshold = Number(data.stale_after_seconds);
   if (!Number.isFinite(threshold) || threshold <= 0 || !Number.isFinite(data._clientReceivedAt)) {
     return Boolean(data.stale);
@@ -615,7 +622,7 @@ function cachedDetailForView(id) {
 
 function refreshClientFreshness() {
   if (document.hidden) return;
-  const now = Date.now();
+  const now = freshnessClock();
   let changed = false;
   Object.values(servers).forEach(server => {
     if (!server || server.status !== 'online') return;
@@ -660,7 +667,7 @@ async function refreshServerSummary(options = {}) {
   if ((options.signal && options.signal.aborted) || version < summaryAppliedVersion) return false;
   const first = Object.values(payload)[0];
   if (first && !acceptServiceInstance(first.instance_id)) return false;
-  const receivedAt = Date.now();
+  const receivedAt = freshnessClock();
   Object.values(payload).forEach(server => { if (server) server._clientReceivedAt = receivedAt; });
   servers = payload;
   summaryAppliedVersion = version;
@@ -735,7 +742,7 @@ function storeServerDetail(targetId, data, expectedVersion) {
   const previousWatermark = previous && previous.refresh && previous.refresh.completed_id;
   if (Number.isInteger(watermark) && Number.isInteger(previousWatermark) && watermark < previousWatermark) return false;
   const version = detailResponseVersions.get(targetId) || 0;
-  data._clientReceivedAt = Date.now();
+  data._clientReceivedAt = freshnessClock();
   cache[targetId] = data;
   detailResponseVersions.set(targetId, version + 1);
   return true;
@@ -2603,7 +2610,8 @@ function renderHistorySection(points, total, rangeKey, meta = {}) {
   const chartEl = document.getElementById('hist-chart');
   clearRangeDisplay('history');
   finishRangeLoading(chartEl, rangeKey);
-  if (countEl) countEl.textContent = (Number.isFinite(total) ? total : points.length) + ' 点';
+  if (countEl) countEl.textContent = (Number.isFinite(total) ? total : points.length)
+    + (meta.truncated ? ' / ' + meta.available_total + ' 点（范围已截断）' : ' 点');
   lastHistoryPoints = points;
   lastHistoryMeta = meta;
   if (!points.length) {

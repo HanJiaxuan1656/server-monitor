@@ -653,6 +653,36 @@ function testStaleFleetMetricsStayUnknownWhileFreshZeroStaysZero() {
   assert(partialHtml.includes('status-dot stale'), 'partially expired nodes need a neutral status dot');
 }
 
+async function testRealtimeExpirySurvivesClockRollback() {
+  const h = harness();
+  h.run('Date.now = () => 100000; globalThis.performance = { now: () => 5000 }');
+  const sample = {status:'online', name:'Alpha', stale:false, sample_age_seconds:2,
+    stale_after_seconds:45, gpu_free:1, gpu_total:1, gpus_brief:[]};
+  const read = h.context.refreshServerSummary();
+  h.requests[0].resolve(response({alpha: {...sample}}));
+  await read;
+  h.context.storeServerDetail('alpha', {...sample});
+  h.run('Date.now = () => 1000; performance.now = () => 49000');
+  h.context.refreshClientFreshness();
+  assert(h.run('servers.alpha.stale && cache.alpha.stale'), 'wall clock rollback must not defer expiry');
+  h.run('Date.now = () => 100001; performance.now = () => 50000');
+  h.context.refreshClientFreshness();
+  assert(h.run('servers.alpha.stale && cache.alpha.stale'), 'a clock change cannot revive an expired sample');
+  h.context.storeServerDetail('alpha', {...sample, stale:true, sample_age_seconds:45});
+  h.context.refreshClientFreshness();
+  assert(h.run('cache.alpha.stale'), 'respect server-side expiry even if age was rounded down');
+  h.context.storeServerDetail('alpha', {...sample});
+  assert(h.run('!cache.alpha.stale && servers.alpha.stale'), 'fresh data only replaces its own clock');
+}
+
+function testHistoryCountDisclosesAnExplicitRawLimit() {
+  const h = harness();
+  h.context.renderHistorySection(history.points, 7, 'key', {truncated:true, available_total:100});
+  assert.strictEqual(h.el('hist-count').textContent, '7 / 100 点（范围已截断）');
+  h.context.renderHistorySection(history.points, 100, 'key', {truncated:false, available_total:100});
+  assert.strictEqual(h.el('hist-count').textContent, '100 点');
+}
+
 function testDetailCacheFreshnessDoesNotOverrideFleetSummary() {
   const h = harness();
   const summary = { status:'online', name:'Alpha', host:'example.invalid', stale:false,
@@ -669,7 +699,8 @@ function testDetailCacheFreshnessDoesNotOverrideFleetSummary() {
   assert.strictEqual(h.run('servers.alpha.stale'), false,
     'an expired detail cache must not overwrite the independently fresh fleet summary');
 
-  h.run("servers.alpha.sample_age_seconds = 46; cache.alpha.sample_age_seconds = 0; Date.now = () => 11000");
+  h.context.storeServerDetail('alpha', {...detail, stale:false, sample_age_seconds:0});
+  h.run("servers.alpha.sample_age_seconds = 46; Date.now = () => 11000");
   h.context.refreshClientFreshness();
   assert.strictEqual(h.run('servers.alpha.stale'), true,
     'a fresh detail cache must not hide an expired fleet summary');
@@ -855,7 +886,7 @@ async function testReadFailureNeverErasesUnreadEvents() {
 
 async function main() {
   const failures = [];
-  for (const test of [testGpuUsagePeakDistinguishesMissingReadingsFromZero,
+  for (const test of [testHistoryCountDisclosesAnExplicitRawLimit, testRealtimeExpirySurvivesClockRollback, testGpuUsagePeakDistinguishesMissingReadingsFromZero,
     testGpuUsageRefreshesWhenClockMovesBeforeCachedResult, testHistoryRefreshesWhenClockMovesBeforeCachedResult,
     testUnknownProcessCpuAndMeasuredZeroStayDistinct, testSharedGpuNeverChargesWholeCardToEachOwner, testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics, testPausedClientMarksCachedGpuStaleWithoutIssuingRequests, testReadFailureNeverErasesUnreadEvents,
     testUnknownMetricsAndTimeCoordinates, testInitialPageRequestsSurviveSchedulerStartup,

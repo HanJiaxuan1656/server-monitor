@@ -93,7 +93,7 @@ def isolate_collector_runtime(monkeypatch):
         if hasattr(application, name):
             monkeypatch.setattr(application, name, {})
     for name in ('_collector_thread', '_collector_started_mono', '_collector_tick_mono',
-                 '_collector_pool', '_storage_maintenance_thread'):
+                 '_collector_pool', '_storage_maintenance_thread', '_persistence_worker'):
         if hasattr(application, name):
             monkeypatch.setattr(application, name, None)
     for name in ('_collector_stop', '_storage_maintenance_stop'):
@@ -104,6 +104,9 @@ def isolate_collector_runtime(monkeypatch):
     if hasattr(application, '_collection_context'):
         monkeypatch.setattr(application, '_collection_context', threading.local())
     yield
+    writer = getattr(application, '_persistence_worker', None)
+    if writer is not None:
+        assert writer.close(timeout=6), 'test persistence worker did not drain'
     for name in ('_collector_stop', '_storage_maintenance_stop'):
         event = getattr(application, name, None)
         if isinstance(event, threading.Event):

@@ -25,6 +25,7 @@ from flask import Flask, jsonify, redirect, render_template, request, session, u
 import paramiko
 
 import monitor_storage as storage
+from monitor_persistence import PersistenceQueue
 from monitor_metrics import gpu_user_memory, metric_value, gpu_average, gpu_memory_values, history_values
 from monitor_config import (
     DEFAULT_CONFIG as _DEFAULT_CONFIG,
@@ -94,6 +95,9 @@ _pool_lock = threading.Lock()
 _STORAGE_MAINTENANCE_INTERVAL = 3600
 _storage_maintenance_stop = threading.Event()
 _storage_maintenance_thread = None
+_persistence_worker = None
+_persistence_context = threading.local()
+_persistence_lock = threading.Lock()
 
 # 采集调度：每节点独立在途任务，慢节点不阻塞其他节点
 _inflight = {}
@@ -421,13 +425,7 @@ def collect_server_data(server_id):
                 history_cache[server_id].append(_build_history_point(data))
             if _collection_cancelled():
                 return server_cache.get(server_id)
-            storage.record_sample(server_id, data, now_mono)
-            if _collection_cancelled():
-                return server_cache.get(server_id)
-            evaluate_health_events(server_id, data)
-            offline_cleared = _note_recovery(server_id, 'offline')
-            if offline_cleared and not _collection_cancelled():
-                logger.info('节点 %s (%s) 已恢复在线', server_id, data.get('host', ''))
+            _submit_observation(server_id, data, now_mono)
             return data
         except Exception as exc:
             if _collection_cancelled():
@@ -451,15 +449,61 @@ def collect_server_data(server_id):
                 prev_samples.pop(server_id, None)
                 static_cache.pop(server_id, None)
                 server_cache[server_id] = offline_data
-            _resolve_active_health(server_id)
             if prev_status != 'offline':
                 logger.warning('节点 %s (%s) 转为离线: %s', server_id, srv.get('host', ''), exc)
             else:
                 logger.debug('节点 %s 仍离线: %s', server_id, exc)
-            storage.add_event(server_id, 'warning', 'offline',
-                              '%s 无法连接: %s' % (srv.get('name', server_id), str(exc)[:200]),
-                              latch=True)
+            _submit_observation(server_id, offline_data, time.monotonic())
             return offline_data
+
+
+def _observation_time():
+    now = getattr(_persistence_context, 'observed_at', None)
+    return time.monotonic() if now is None else now
+
+
+def _persist_observation(server_id, observation):
+    data, observed_at = observation
+    _persistence_context.observed_at = observed_at
+    try:
+        if data.get('status') == 'online':
+            storage.record_sample(server_id, data, observed_at)
+            if _collection_cancelled():
+                return
+            evaluate_health_events(server_id, data)
+            if _note_recovery(server_id, 'offline'):
+                logger.info('节点 %s (%s) 已恢复在线', server_id, data.get('host', ''))
+        else:
+            _resolve_active_health(server_id)
+            name = data.get('name', server_id)
+            storage.add_event(server_id, 'warning', 'offline',
+                              '%s 无法连接: %s' % (name, str(data.get('error', ''))[:200]),
+                              latch=True)
+    finally:
+        _persistence_context.observed_at = None
+
+
+def _submit_observation(server_id, data, observed_at):
+    worker = _persistence_worker
+    if worker is None:
+        # Direct callers can collect synchronously without starting the service.
+        _persist_observation(server_id, (data, observed_at))
+    else:
+        with _scheduler_lock:
+            if _collection_cancelled():
+                return
+            accepted = worker.submit(server_id, (copy.deepcopy(data), observed_at))
+        if not accepted:
+            logger.warning('存储队列正在关闭，未接收节点 %s 的新采样', server_id)
+
+
+def start_persistence_worker():
+    global _persistence_worker
+    with _persistence_lock:
+        if _persistence_worker is None:
+            _persistence_worker = PersistenceQueue(_persist_observation, _resolve_active_health,
+                                                   workers=max(1, min(4, len(SERVERS))))
+        return _persistence_worker
 
 
 def _alert_trigger_seconds():
@@ -500,7 +544,7 @@ def _reset_recovery(server_id, kind):
 def _note_recovery(server_id, kind):
     """持续安全后解锁；写入失败保留计时，下一次安全采样立即重试。"""
     key = (server_id, kind)
-    now = time.monotonic()
+    now = _observation_time()
     with _recovery_lock:
         if _collection_cancelled():
             return 0
@@ -608,7 +652,7 @@ def evaluate_health_events(server_id, data):
             check('network_' + direction, rate / (1024 * 1024), net_limit,
                   net_limit * 0.8, label, ' MiB/s')
 
-    now = time.monotonic()
+    now = _observation_time()
     trigger_seconds = _alert_trigger_seconds()
     with _health_lock:
         # Timeout cleanup uses the same state lock: late workers cannot recreate timers.
@@ -686,7 +730,7 @@ def _start_persistence():
 
 def shutdown_resources():
     """Stop submitting before closing transports that unblock running reads."""
-    global _collector_pool
+    global _collector_pool, _persistence_worker
     _collector_stop.set()
     _storage_maintenance_stop.set()
     with _scheduler_lock:
@@ -709,6 +753,11 @@ def shutdown_resources():
             _collector_pool = None
     except Exception as exc:
         logger.debug('关闭采集线程池失败: %s', exc)
+    if _persistence_worker:
+        if _persistence_worker.close(timeout=6):
+            _persistence_worker = None
+        else:
+            logger.warning('关闭时存储队列未排空，进程退出可能丢失未写入采样')
     storage.flush_gpu_runs()
     logger.info('采集线程池与 SSH 连接已关闭')
 
@@ -728,10 +777,7 @@ def _record_future_failure(sid, exc):
             'timestamp': datetime.now().strftime('%H:%M:%S'),
             'timestamp_ms': int(time.time() * 1000),
         }
-    _resolve_active_health(sid)
-    storage.add_event(sid, 'warning', 'offline',
-                      '%s 无法连接: %s' % (srv.get('name', sid), str(exc)[:200]),
-                      latch=True)
+    _submit_observation(sid, server_cache[sid], time.monotonic())
 
 
 def _task_public(task):
@@ -1199,20 +1245,14 @@ HISTORY_API_DEFAULT_RESPONSE_POINTS = 120
 HISTORY_API_MAX_RESPONSE_POINTS = 1200
 
 
-def _history_point_limit(hours):
-    """按查询时长与落盘间隔估算需要的点数，覆盖近 15 天窗口。"""
-    interval = max(1.0, safe_float(CONFIG.get('storage_interval', 10), 10))
-    needed = int(hours * 3600 / interval) + 120
-    return max(2000, min(HISTORY_API_MAX_POINTS, needed))
-
-
 @app.route('/api/history/<server_id>')
 def api_history(server_id):
     if server_id not in SERVERS:
         return jsonify({'error': 'Unknown server'}), 404
     hours = max(0.1, min(720, safe_float(request.args.get('hours', 24), 24)))
-    limit = max(1, min(HISTORY_API_MAX_POINTS,
-                       safe_int(request.args.get('limit'), _history_point_limit(hours))))
+    raw_limit = request.args.get('limit')
+    limit = (max(1, min(HISTORY_API_MAX_POINTS, safe_int(raw_limit, HISTORY_API_MAX_POINTS)))
+             if raw_limit is not None else None)
     max_points = max(1, min(HISTORY_API_MAX_RESPONSE_POINTS, safe_int(
         request.args.get('max_points'), HISTORY_API_DEFAULT_RESPONSE_POINTS)))
     started = time.perf_counter()
@@ -1231,6 +1271,8 @@ def api_history(server_id):
         'hours': hours,
         'limit': limit,
         'total': page['total'],
+        'available_total': page.get('available_total', page['total']),
+        'truncated': page.get('truncated', False),
         'max_points': max_points,
         'points': sampled_points,
         'start_ms': page.get('start_ms'),
@@ -1370,6 +1412,7 @@ def start_background_collector():
     with _collector_lifecycle_lock:
         if _collector_thread and _collector_thread.is_alive():
             return _collector_thread
+        start_persistence_worker()
         ssh_manager.reopen()
         _collector_stop.clear()
         _collector_started_mono = time.monotonic()

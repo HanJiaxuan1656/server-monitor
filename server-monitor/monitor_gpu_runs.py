@@ -32,8 +32,11 @@ def _changed(previous, current):
 def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist):
     """Keep newly confirmed visits until commit. Ordinary snapshots are best effort."""
     runs, confirmations, snapshots = {}, [], []
+    incomplete = set()
     for gpu in gpus:
         index = int(gpu.get('index') or 0)
+        if gpu.get('processes_valid') is False:
+            incomplete.add(index)
         for proc in gpu.get('processes') or []:
             pid = int(proc.get('pid') or 0)
             key = (index, pid)
@@ -66,6 +69,11 @@ def observe_runs(previous, server_id, gpus, now, ts_ms, gap_seconds, persist):
                 else:
                     run = replace(run, pending=run.pending + (row,))
             runs[key] = run
+    # A failed list read cannot establish an exit. Keep only the last actual
+    # observation: missing frames never add rows or advance the 60s gate.
+    for key, run in previous.active.items():
+        if key[0] in incomplete and 0 <= now - run.last_mono <= gap_seconds:
+            runs.setdefault(key, run)
     return RunState(runs, previous.ready + tuple(confirmations)), snapshots
 
 

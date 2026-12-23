@@ -161,6 +161,44 @@ def test_history_ids_and_full_rows_share_a_read_snapshot(history_db, monkeypatch
     assert opened[0].closed
 
 
+def test_three_day_history_includes_early_peak_at_one_second_storage(history_db, monkeypatch):
+    import app as monitor
+    now = history_db
+    monkeypatch.setattr(storage, '_SAMPLE_INTERVAL', 1)
+    monkeypatch.setattr(monitor, 'SERVERS', {'n1': {'name': 'N1', 'host': 'example.invalid'}})
+    monkeypatch.setattr(monitor, 'CONFIG', {'poll_interval': 1, 'storage_interval': 1})
+    monkeypatch.setitem(monitor.AUTH_STATE, 'enabled', False)
+    storage._execute("""
+        WITH RECURSIVE seconds(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seconds WHERE n<259199)
+        INSERT INTO samples(server_id,ts_ms,cpu,mem,gpu_util_avg,gpu_json)
+        SELECT 'n1', ? - n*1000, CASE WHEN n=230000 THEN 100 ELSE 1 END,20,30,'[]' FROM seconds
+    """, (now,))
+    decoded = []
+    loads = storage.json.loads
+    monkeypatch.setattr(storage.json, 'loads', lambda value, *a, **kw:
+        (decoded.append(value), loads(value, *a, **kw))[1])
+    with monitor.app.test_client() as client:
+        response = client.get('/api/history/n1?hours=72')
+        body = response.get_json()
+    assert response.status_code == 200
+    assert body['total'] == 259200
+    assert body['points'][0]['ts_ms'] == now - 259199000
+    assert max(p['cpu'] for p in body['points']) == 100
+    assert len(body['points']) == 120
+    assert body['truncated'] is False
+    assert body['available_total'] == 259200
+    assert len(decoded) <= 121  # 120 selected GPU payloads plus the HTTP JSON body.
+
+
+def test_explicit_history_limit_discloses_missing_older_samples(history_db):
+    _insert([('n1', history_db - i * 1000, i, '[]') for i in range(10)])
+    page = storage.get_history_page('n1', limit=3)
+    assert page['total'] == 3
+    assert page['available_total'] == 10
+    assert page['truncated'] is True
+    assert [p['cpu'] for p in page['points']] == [2, 1, 0]
+
+
 @pytest.mark.parametrize('raise_on_error', [False, True])
 def test_history_query_failure_closes_connection_and_can_propagate(
         history_db, monkeypatch, raise_on_error):

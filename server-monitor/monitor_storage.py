@@ -458,6 +458,15 @@ def resolve_event(server_id, kind, *, online_message=None):
         with _event_lock:
             conn = _connect()
             try:
+                # Most safe metrics never had a warning. Do not acquire a
+                # SQLite writer lock for an UPDATE that cannot change a row.
+                unresolved = conn.execute(
+                    'SELECT 1 FROM events WHERE server_id = ? AND kind = ? AND resolved = 0 LIMIT 1',
+                    (server_id, kind),
+                ).fetchone()
+                if unresolved is None:
+                    _latched.discard((server_id, kind))
+                    return 0
                 with conn:
                     resolved = conn.execute(
                         'UPDATE events SET resolved = 1 '
@@ -509,91 +518,86 @@ def get_history(server_id, hours=24, limit=2000):
         return []
 
 
-def _history_selection(rows, max_points, start_ms, end_ms):
-    """Select per-time-bucket extrema within a strict response point budget."""
-    count = len(rows)
-    if count <= max_points:
-        return list(range(count))
-    if max_points == 1:
-        return [count - 1]
-    if max_points == 2:
-        return [0, count - 1]
-    selected = {0, count - 1}
+def _history_selection(rows, count, max_points, start_ms, end_ms, gap_ms):
+    """Scan the full window with memory bounded by the response point budget.
+
+    Keep bucket extrema and evenly spaced fill candidates. Segment boundaries
+    are calculated on every source row before any candidates are discarded.
+    """
     series = ('cpu', 'mem', 'gpu_util_avg')
-    if max_points < 8:
-        # Small caller budgets prioritize the three peaks before the valleys.
-        for highest in (True, False):
-            for key in series:
-                known = [i for i, row in enumerate(rows)
-                         if metric_value(row[key], maximum=100) is not None]
-                if known:
-                    extreme = (max if highest else min)(known, key=lambda i: rows[i][key])
-                    selected.add(extreme)
-                    if len(selected) >= max_points:
-                        return sorted(selected)
-    else:
-        bucket_count = max(1, (max_points - 2) // (2 * len(series)))
-        buckets = [{} for _ in range(bucket_count)]
-        span = max(1, end_ms - start_ms + 1)
-        for index, row in enumerate(rows):
-            bucket_id = min(bucket_count - 1, max(0,
-                (row['ts_ms'] - start_ms) * bucket_count // span))
-            bucket = buckets[bucket_id]
-            for key in series:
-                value = metric_value(row[key], maximum=100)
-                if value is None:
-                    continue
-                low, high = bucket.get(key, (index, index))
-                if value < rows[low][key]:
-                    low = index
-                if value > rows[high][key]:
-                    high = index
-                bucket[key] = (low, high)
-        for bucket in buckets:
-            for low, high in bucket.values():
-                selected.update((low, high))
-    # Flat series produce fewer extrema. Fill the remaining budget at spread-out
-    # positions, without ever replacing a chosen peak, valley or endpoint.
-    for index in (i * (count - 1) // (max_points - 1) for i in range(max_points)):
-        if len(selected) == max_points:
-            break
-        selected.add(index)
-    if len(selected) < max_points:
-        for index in range(count):
-            selected.add(index)
-            if len(selected) == max_points:
-                break
-    return sorted(selected)
-
-
-def _history_segments(rows, gap_ms):
-    """Identify real interruptions before decimation hides their source rows."""
-    series = {'cpu': 'cpu', 'mem': 'mem', 'gpu': 'gpu_util_avg'}
-    counters = dict.fromkeys(series, 0)
-    previous_valid = dict.fromkeys(series, False)
+    names = ('cpu', 'mem', 'gpu')
+    spread = ([count - 1] if max_points == 1 else
+              [i * (count - 1) // (max_points - 1) for i in range(max_points)])
+    fixed = set(spread) | set(range(min(count, max_points)))
+    candidates = {}
+    bucket_count = max(1, (max_points - 2) // 6)
+    buckets = [{} for _ in range(bucket_count)]
+    span = max(1, end_ms - start_ms + 1)
+    counters, previous_valid = [0, 0, 0], [False, False, False]
     previous_time = None
-    segments = []
-    for row in rows:
+    endpoints = {}
+    for index, source in enumerate(rows):
+        row = dict(source)
+        values = [metric_value(row[key], maximum=100) for key in series]
         gap = previous_time is not None and row['ts_ms'] - previous_time > gap_ms
-        point_segments = {}
-        for name, key in series.items():
-            valid = metric_value(row[key], maximum=100) is not None
-            if valid and (gap or not previous_valid[name]):
-                counters[name] += 1
-            point_segments[name] = counters[name] if valid else None
-            previous_valid[name] = valid
+        segments = {}
+        for i, value in enumerate(values):
+            valid = value is not None
+            if valid and (gap or not previous_valid[i]):
+                counters[i] += 1
+            segments[names[i]] = counters[i] if valid else None
+            previous_valid[i] = valid
         previous_time = row['ts_ms']
-        segments.append(point_segments)
-    return segments
+        row['segments'] = segments
+        if index in (0, count - 1):
+            endpoints[index] = row
+        if index in fixed:
+            candidates[index] = row
+        if count <= max_points or max_points <= 2:
+            continue
+        bucket_id = min(bucket_count - 1, max(0,
+            (row['ts_ms'] - start_ms) * bucket_count // span))
+        bucket = buckets[bucket_id]
+        entry = (index, row, values)
+        for i, value in enumerate(values):
+            if value is None:
+                continue
+            low, high = bucket.get(i, (entry, entry))
+            if value < low[2][i]:
+                low = entry
+            if value > high[2][i]:
+                high = entry
+            bucket[i] = low, high
+    if count <= max_points:
+        return [candidates[i] for i in sorted(candidates)]
+    if max_points == 1:
+        return [endpoints[count - 1]]
+    selected = dict(endpoints)
+    if max_points < 8:
+        for side in (1, 0):  # Small budgets prioritize the three peaks.
+            for i in range(3):
+                if i in buckets[0] and len(selected) < max_points:
+                    index, row, _ = buckets[0][i][side]
+                    selected[index] = row
+    else:
+        for bucket in buckets:
+            for pair in bucket.values():
+                for index, row, _ in pair:
+                    selected[index] = row
+    for index in spread + list(range(min(count, max_points))):
+        if len(selected) >= max_points:
+            break
+        selected[index] = candidates[index]
+    return [selected[i] for i in sorted(selected)]
 
 
-def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_error=False,
+def get_history_page(server_id, hours=24, limit=None, max_points=120, raise_on_error=False,
                      poll_interval=1):
     """Read narrow quality rows first; decode only the selected extrema's JSON."""
     start_ms, end_ms = _history_window_ms(hours)
     interval_ms = int(max(_SAMPLE_INTERVAL, float(poll_interval), 1) * 1000)
     empty = {'points': [], 'total': 0, 'start_ms': start_ms, 'end_ms': end_ms,
-             'sample_interval_ms': interval_ms}
+             'sample_interval_ms': interval_ms, 'available_total': 0, 'truncated': False}
     if not _initialized:
         if raise_on_error:
             raise RuntimeError('History storage is unavailable')
@@ -606,19 +610,21 @@ def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_e
             # 即使遇到并发清理或采样写入，仍来自同一个数据库快照。
             with conn:
                 conn.execute('BEGIN')
-                narrow_rows = [dict(row) for row in conn.execute(
+                available_total = conn.execute(
+                    'SELECT COUNT(*) FROM samples WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ?',
+                    (server_id, start_ms, end_ms),
+                ).fetchone()[0]
+                total = available_total if limit is None else min(available_total, max(0, int(limit)))
+                if not total:
+                    return {**empty, 'available_total': available_total, 'truncated': bool(available_total)}
+                rows = conn.execute(
                     'SELECT id,ts_ms,cpu,mem,gpu_util_avg FROM samples INDEXED BY idx_samples_quality '
                     'WHERE server_id = ? AND ts_ms >= ? AND ts_ms <= ? '
-                    'ORDER BY ts_ms DESC,id DESC LIMIT ?',
-                    (server_id, start_ms, end_ms, max(0, int(limit))),
-                ).fetchall()]
-                total = len(narrow_rows)
-                if not narrow_rows:
-                    return empty
-                narrow_rows.reverse()
-                segments = _history_segments(narrow_rows, 3 * interval_ms)
-                selected = _history_selection(narrow_rows, max_points, start_ms, end_ms)
-                ids = [narrow_rows[index]['id'] for index in selected]
+                    'ORDER BY ts_ms,id LIMIT ? OFFSET ?',
+                    (server_id, start_ms, end_ms, total, available_total - total),
+                )
+                selected = _history_selection(rows, total, max_points, start_ms, end_ms, 3 * interval_ms)
+                ids = [row['id'] for row in selected]
                 rows_by_id = {}
                 # 保留对 SQLite 默认 999 个绑定变量上限的兼容。
                 for start in range(0, len(ids), 900):
@@ -632,8 +638,8 @@ def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_e
                         point = dict(row)
                         rows_by_id[point.pop('id')] = point
                 points = [rows_by_id[sample_id] for sample_id in ids]
-                for point, selected_index in zip(points, selected):
-                    point['segments'] = segments[selected_index]
+                for point, narrow in zip(points, selected):
+                    point['segments'] = narrow['segments']
         finally:
             conn.close()
         for point in points:
@@ -643,7 +649,8 @@ def get_history_page(server_id, hours=24, limit=2000, max_points=120, raise_on_e
                     point['gpus'] = []
             except Exception:
                 point['gpus'] = []
-        return {**empty, 'points': points, 'total': total}
+        return {**empty, 'points': points, 'total': total,
+                'available_total': available_total, 'truncated': total < available_total}
     except Exception as exc:
         logger.warning('读取抽样历史失败: %s', exc)
         if raise_on_error:

@@ -103,6 +103,8 @@ def test_invalid_environment_port_keeps_configured_fallback(tmp_path):
     ('cpu_recovery_minutes', 0), ('memory_recovery_minutes', 1441),
     ('gpu_util_recovery_minutes', 'bad'), ('gpu_memory_recovery_minutes', 1.5),
     ('network_recovery_minutes', -1),
+    ('offline_recovery_minutes', 1.5), ('gpu_temp_recovery_minutes', True),
+    ('disk_recovery_minutes', 'invalid'),
     ('alert_trigger_minutes', 0), ('alert_trigger_minutes', 1441),
     ('alert_trigger_minutes', 1.5), ('alert_trigger_minutes', True),
     ('alert_trigger_minutes', float('nan')), ('alert_trigger_minutes', float('inf')),
