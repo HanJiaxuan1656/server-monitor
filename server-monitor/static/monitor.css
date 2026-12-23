@@ -392,6 +392,10 @@ body{
 .advisor-cards{display:grid;gap:.3rem;font-variant-numeric:tabular-nums}
 .advisor-cards b{color:var(--text);font-weight:var(--fw-semibold)}
 .advisor-watch{border-top:1px solid var(--border);padding-top:.9rem;gap:.85rem}
+#advisor-test{background:transparent;border:0;color:var(--accent);font:inherit;font-size:var(--fs-sm);cursor:pointer;padding:.4rem 0}
+#advisor-test:hover{text-decoration:underline}
+#advisor-delivery:not(:empty){margin-top:.6rem}
+#advisor-delivery.failed{color:#b45309}
 #advisor-toggle{padding:.5rem 1rem;border-radius:var(--r-sm);border:1px solid transparent;background:var(--accent);color:white;font:inherit;font-size:var(--fs-sm);cursor:pointer}
 #advisor-toggle.watching{background:var(--accent-soft);color:var(--accent);border-color:var(--border-h)}
 #advisor-toggle:disabled{opacity:.55;cursor:not-allowed}
