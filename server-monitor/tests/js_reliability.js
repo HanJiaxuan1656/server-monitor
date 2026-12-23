@@ -3,7 +3,8 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const source = fs.readFileSync(path.join(__dirname, '../static/monitor.js'), 'utf8');
+const source = ['gpu-advisor.js', 'monitor.js'].map(name =>
+  fs.readFileSync(path.join(__dirname, '../static', name), 'utf8')).join('\n');
 
 function harness() {
   const handlers = {}, timers = new Map(), elements = new Map(), requests = [];
@@ -954,9 +955,51 @@ async function testReadFailureNeverErasesUnreadEvents() {
   assert.strictEqual(h.el('alertCount').textContent, '0');
 }
 
+function testGpuAdvisorCooldownAndRearm() {
+  const due = harness().context.gpuAlertDue;
+  const watch = {nextAllowed: 0};
+  assert(due(watch, true, 100));
+  assert(!due(watch, true, 300101), 'remaining available must never repeatedly alert');
+  assert(!due(watch, false, 300102));
+  assert(due(watch, true, 300103));
+  assert(!due(watch, false, 300104));
+  assert(!due(watch, true, 600102), 'respect cooldown after rearming');
+  assert(due(watch, true, 600103), 'cooled and still available');
+  assert(!due(watch, false, 600104));
+  assert(!due(watch, true, 600105));
+  assert(!due(watch, false, 900104), 'no delayed notification for vanished availability');
+}
+
+function testGpuAdvisorQualityAndNewerDetail() {
+  const h = harness();
+  const card = {index: 0, name: 'A100', utilization: 1, temperature: 80, free: true, idle_seconds: 180,
+    allocation_state: 'free', recommendation_state: 'ready', memory_total: 24576, memory_used: 512,
+    processes_valid: true, utilization_valid: true, temperature_valid: true, memory_valid: true};
+  const node = {name: 'a', status: 'online', sample_seq: 10, sample_age_seconds: 0,
+    gpu_inventory_valid: true, stale_after_seconds: 45, _clientReceivedAt: 1000, gpus_brief: [card]};
+  h.run('Date.now = () => 1000');
+  const rule = {count: 1, gib: 23.5, minutes: 3};
+  const check = (server, detail) => h.context.gpuMatches({a: server}, rule, {a: detail}).length;
+  assert.strictEqual(check(node), 1);
+  for (const invalid of [{processes_valid:false}, {utilization_valid:false}, {memory_valid:false},
+    {temperature_valid:false}, {temperature:null}, {temperature:81}, {utilization:NaN}, {free:false},
+    {index:-1}, {idle_seconds:179}, {recommendation_state:'observing'}, {memory_used:513}]) {
+    assert.strictEqual(check({...node, gpus_brief:[{...card, ...invalid}]}), 0, JSON.stringify(invalid));
+  }
+  for (const invalid of [{status:'offline'}, {stale:true}, {sample_seq:null}, {gpu_inventory_valid:false},
+    {sample_age_seconds:46}, {sample_age_seconds:null}, {_clientReceivedAt:undefined}]) {
+    assert.strictEqual(check({...node, ...invalid}, {...node, gpus:[card]}), 0, JSON.stringify(invalid));
+  }
+  const busy = {...node, sample_seq:11, gpus:[{...card, free:false}]};
+  assert.strictEqual(check(node, busy), 0, 'newer details revoke earlier recommendations');
+  assert.strictEqual(check(node, {...busy, sample_seq:9}), 1, 'old details do not hide a new match');
+  assert.strictEqual(check(node, {...busy, sample_seq:10, status:'offline'}), 0);
+}
+
 async function main() {
   const failures = [];
-  for (const test of [testDelayedResponsesCannotReopenAnExpiredAllocation, testDelayedManualDetailIncludesTransportTime,
+  for (const test of [testGpuAdvisorCooldownAndRearm, testGpuAdvisorQualityAndNewerDetail,
+    testDelayedResponsesCannotReopenAnExpiredAllocation, testDelayedManualDetailIncludesTransportTime,
     testMissingGpuInventoryIsNotAnEmptyNode, testHistoryCountDisclosesAnExplicitRawLimit, testRealtimeExpirySurvivesClockRollback, testGpuUsagePeakDistinguishesMissingReadingsFromZero,
     testGpuUsageRefreshesWhenClockMovesBeforeCachedResult, testHistoryRefreshesWhenClockMovesBeforeCachedResult,
     testUnknownProcessCpuAndMeasuredZeroStayDistinct, testSharedGpuNeverChargesWholeCardToEachOwner, testInitiallyStaleCardsRenderOnlyNeutralCurrentMetrics, testPausedClientMarksCachedGpuStaleWithoutIssuingRequests, testReadFailureNeverErasesUnreadEvents,

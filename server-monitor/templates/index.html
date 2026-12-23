@@ -89,8 +89,36 @@
   </main>
 </div>
 
+<template id="gpu-advisor-template">
+  <form id="gpu-advisor" class="card gpu-advisor" aria-label="GPU 选卡助手">
+    <div class="advisor-heading">
+      <h3>GPU 选卡助手</h3>
+      <span id="advisor-count" class="count-pill"></span>
+      <span class="advisor-hint">只推荐同一台服务器上的卡，不锁卡。启动任务前请再次确认。</span>
+    </div>
+    <fieldset id="advisor-filters">
+      <label>服务器<select id="advisor-node"><option value="">全部服务器</option></select></label>
+      <label>GPU 型号<select id="advisor-model"><option value="">不限型号</option></select></label>
+      <label>需要卡数<input id="advisor-count-input" type="number" min="1" max="128" value="1" required></label>
+      <label>每卡最低可用显存 (GiB)<input id="advisor-memory" type="number" min="0" step="0.1" value="0" required></label>
+      <label>最短连续空闲 (分钟)<input id="advisor-idle" type="number" min="1" max="1440" value="1" required></label>
+    </fieldset>
+    <div id="advisor-results"></div>
+    <div class="advisor-watch">
+      <select id="advisor-mode" aria-label="提醒频率"><option value="once">只提醒一次</option><option value="repeat">持续提醒</option></select>
+      <label><input id="advisor-desktop" type="checkbox"> 同时发送桌面通知</label>
+      <button id="advisor-toggle" type="submit">开启提醒</button>
+      <span class="advisor-hint" id="advisor-status" role="status"></span>
+    </div>
+  </form>
+</template>
+<div id="gpu-notice" class="gpu-notice" hidden>
+  <span id="gpu-notice-text" role="status"></span>
+  <button id="gpu-notice-close" type="button" aria-label="关闭选卡提醒">×</button>
+</div>
 <div class="toast" id="toast"></div>
 
+<script src="{{ url_for('static', filename='gpu-advisor.js', v=asset_version) }}" defer></script>
 <script src="{{ url_for('static', filename='monitor.js', v=asset_version) }}" defer></script>
 </body>
 </html>

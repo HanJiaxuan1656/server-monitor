@@ -276,6 +276,7 @@ let lastGpuUsageItems = [];
 let servers = {};
 let summaryRequestVersion = 0;
 let summaryAppliedVersion = 0;
+let hiddenSummaryUpdated = false;
 let cache = {};
 const detailResponseVersions = new Map();
 let serviceInstance = null;
@@ -336,6 +337,7 @@ function bandFlowHTML(rx, tx, compact = false) {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  window.gpuAdvisor?.init();
   initDelegates();
   startAutoRefresh();
   refreshClientFreshness();
@@ -343,13 +345,15 @@ document.addEventListener('DOMContentLoaded', () => {
   refreshPageResources();
   window.addEventListener('resize', updateTabIndicator);
   document.addEventListener('visibilitychange', () => {
+    window.gpuAdvisor?.syncBackground();
     if (document.hidden) {
       refreshQueryControllers.forEach(controller => controller.abort());
       stopAutoRefresh();
     } else {
       pageVisibleWaiters.forEach(resolve => resolve());
       pageVisibleWaiters.clear();
-      refreshClientFreshness();
+      refreshClientFreshness(hiddenSummaryUpdated);
+      hiddenSummaryUpdated = false;
       if (autoRefresh) {
         startAutoRefresh();
         refreshPageResources();
@@ -438,6 +442,11 @@ function initDelegates() {
     const copyEl = e.target.closest('[data-copy]');
     if (copyEl) {
       e.stopPropagation();
+      if (copyEl.dataset.advisorNode && !window.gpuAdvisor?.canCopy(copyEl)) {
+        window.gpuAdvisor?.render();
+        showToast('推荐已变化，请重新确认');
+        return;
+      }
       copyText(copyEl.dataset.copy, copyEl.dataset.copyLabel);
       return;
     }
@@ -553,6 +562,8 @@ function refreshPageResources() {
 
 function toggleAutoRefresh() {
   autoRefresh = !autoRefresh;
+  window.gpuAdvisor?.updateControls();
+  window.gpuAdvisor?.syncBackground();
   const btn = document.getElementById('toggleRefreshBtn');
   const statusBox = document.getElementById('refreshStatus');
   const dot = document.getElementById('refreshDot');
@@ -654,16 +665,18 @@ function cachedDetailForView(id) {
   if (summary.status === 'offline') return { ...summary, server_id: id };
   if (!detail || detail.status !== 'online' || detail.stale) return detail;
   const allowed = new Set(freeGpuIds(summary.gpus_brief));
-  if (summary.stale || summary.status !== 'online' || freeGpuIds(detail.gpus).some(idx => !allowed.has(idx))) {
+  const safe = new Set(copyableGpuIds(summary.gpus_brief));
+  if (summary.stale || summary.status !== 'online' || freeGpuIds(detail.gpus).some(idx => !allowed.has(idx))
+      || copyableGpuIds(detail.gpus).some(idx => !safe.has(idx))) {
     return { ...detail, stale: true };
   }
   return detail;
 }
 
-function refreshClientFreshness() {
+function refreshClientFreshness(forceRender = false) {
   if (document.hidden) return;
   const now = freshnessClock();
-  let changed = false;
+  let changed = forceRender;
   Object.values(servers).forEach(server => {
     if (!server || server.status !== 'online') return;
     const stale = clientDataIsStale(server, now);
@@ -711,6 +724,9 @@ async function refreshServerSummary(options = {}) {
   Object.entries(payload).forEach(([id, server]) => { if (server) stampFreshness(id, server, startedAt); });
   servers = payload;
   summaryAppliedVersion = version;
+  if (document.hidden) hiddenSummaryUpdated = true;
+  window.gpuAdvisor?.observe(startedAt);
+  if (current !== OVERVIEW_ID && !document.hidden) window.gpuAdvisor?.render();
   // Revoke conflicting allocations now, even if the next detail read fails.
   if (current !== OVERVIEW_ID && cache[current]?.status === 'online') {
     const view = cachedDetailForView(current);
@@ -1031,7 +1047,7 @@ function gpuOccupancyText(gpu) {
   if (gpu.processes_valid === false) return '进程信息不完整 · 占用用户未知';
   if (gpu.stale || gpu.allocation_state === 'unknown') return '状态未知';
   if (gpu.proc_users && gpu.proc_users.length) return gpu.proc_users.join(', ');
-  if (gpu.free || gpu.allocation_state === 'free') return '空闲可抢占';
+  if (gpu.free || gpu.allocation_state === 'free') return gpuIdleText(gpu);
   return gpu.allocation_state === 'busy' ? '有任务占用' : '占用情况未知';
 }
 
@@ -1040,13 +1056,31 @@ function freeGpuIds(gpus) {
     && g.processes_valid !== false && g.utilization_valid !== false && g.memory_valid !== false).map(g => g.index);
 }
 
-function freeGpuButtonHTML(gpus, compact = false) {
-  const ids = freeGpuIds(gpus);
+function gpuIdleText(gpu) {
+  if (!gpu.free || gpu.stale) return '';
+  const state = { hot: '高温空闲', temperature_unknown: '空闲 · 温度未知',
+    observing: '空闲观察中', ready: '可推荐' }[gpu.recommendation_state] || '空闲';
+  return Number.isFinite(gpu.idle_seconds) ? `${state} · ${fmtDuration(gpu.idle_seconds * 1000)}` : state;
+}
+
+function gpuTemperatureSafe(gpu) {
+  const temp = metricValue(gpu.temperature, gpu.temperature_valid);
+  return temp !== null && temp <= GPU_TEMP_THRESHOLD && gpu.recommendation_state !== 'hot'
+    && gpu.recommendation_state !== 'temperature_unknown';
+}
+
+function copyableGpuIds(gpus) {
+  return freeGpuIds((gpus || []).filter(gpuTemperatureSafe));
+}
+
+function freeGpuButtonHTML(gpus, compact = false, poolNode = '') {
+  const ids = copyableGpuIds(gpus);
   if (!ids.length) return '';
   const val = ids.join(',');
   const envStr = `CUDA_VISIBLE_DEVICES=${val}`;
   const label = compact ? `空闲卡: ${val}` : `复制 CUDA_VISIBLE_DEVICES=${val}`;
-  return `<button class="cuda-copy-btn" data-copy="${esc(envStr)}" data-copy-label="${esc(envStr)}" title="点击复制 ${esc(envStr)}">${esc(label)}</button>`;
+  const copyLabel = poolNode ? `${poolNode} · ${envStr}` : envStr;
+  return `<button class="cuda-copy-btn${poolNode ? ' fleet-pool-copy' : ''}" data-copy="${esc(envStr)}" data-copy-label="${esc(copyLabel)}" title="复制温度正常的空闲卡，含观察中卡，不应用选卡筛选条件">${esc(label)}</button>`;
 }
 
 
@@ -1085,12 +1119,7 @@ function fleetAggregates(entries) {
         result.hot += 1;
         result.hotNames.push(`${id} GPU${g.index}`);
       }
-      if (freeGpuIds([g]).length) {
-        result.freeCards.push({
-          id: id, index: g.index, name: g.name || '',
-          mem: Number(g.memory_used) || 0, total: Number(g.memory_total) || 0,
-        });
-      }
+      if (s.gpu_inventory_valid !== false && freeGpuIds([g]).length) result.freeCards.push({ ...g, id });
       if (g.processes_valid === false || (g.proc_users || []).includes('unknown')) result.incompleteOwners++;
       const owners = Object.entries(g.user_memory_mib || {});
       owners.forEach(([u, raw]) => {
@@ -1129,17 +1158,11 @@ function freeGpuPoolHTML(cards, stateUnknown = false) {
     byNode.get(c.id).push(c);
   });
   const rows = [...byNode.entries()].map(([id, list]) => {
-    const envStr = 'CUDA_VISIBLE_DEVICES=' + list.map(c => c.index).join(',');
-    const used = list.reduce((a, c) => a + c.mem, 0);
-    const total = list.reduce((a, c) => a + c.total, 0);
-    const memPct = total > 0 ? Math.round(used / total * 100) : 0;
-    const names = list.map(c => String(c.name || '').replace('NVIDIA ', '').replace('GeForce ', ''))
-      .filter(Boolean);
-    const label = names.length ? names[0] : 'GPU';
+    const details = list.map(g => `<span class="pool-gpu ${gpuTemperatureSafe(g) ? '' : 'excluded'}">
+      GPU ${g.index} · ${esc((g.name || '').replace(/^NVIDIA /, ''))} · ${esc(gpuIdleText(g))}</span>`).join('');
     return `<div class="fleet-insight-row">
-      <span><i class="status-dot online"></i><span class="mono">${esc(id)}</span> · GPU ${list.map(c => c.index).join(',')} · ${esc(label)}</span>
-      <span class="mono">${memPct}% 显存</span>
-      <button class="cuda-copy-btn fleet-pool-copy" data-copy="${esc(envStr)}" data-copy-label="${esc(id + ' · ' + envStr)}" title="${esc('在节点 ' + id + ' 使用，点击复制 ' + envStr)}">复制 ${esc(envStr)}</button>
+      <strong class="mono">${esc(id)}</strong>${freeGpuButtonHTML(list, false, id)}
+      <div class="pool-cards">${details}</div>
     </div>`;
   }).join('');
   return `<div class="fleet-insight-list">${rows}</div>`;
@@ -1249,7 +1272,7 @@ function renderFleetOverview() {
       <div class="metrics-grid">
         <div class="card metric-card theme-gpu anim-enter" style="--stagger:0">
           <div class="metric-top"><span class="metric-label">集群空闲 GPU</span><span class="metric-icon-box ic-amber">${ICONS.gpu}</span></div>
-          <div class="metric-value num"><span id="fl-gpu-free">${gpuFreeText}</span> <span style="font-size:.95rem;font-weight:600;color:var(--text2)">/ <span id="fl-gpu-total">${gpuTotalText}</span> 张可用</span></div>
+          <div class="metric-value num"><span id="fl-gpu-free">${gpuFreeText}</span> <span style="font-size:.95rem;font-weight:600;color:var(--text2)">/ <span id="fl-gpu-total">${gpuTotalText}</span> 张空闲</span></div>
           <div class="metric-mini-bar"><div class="metric-mini-fill" id="fl-gpu-bar" style="width:${clampPct(freePct)}%;background:${freePct === null ? 'var(--text3)' : freeBarColor(freePct)}"></div></div>
           <div class="metric-sub" id="fl-gpu-summary-sub">${esc(gpuSummary)}</div>
         </div>
@@ -1304,9 +1327,10 @@ function renderFleetOverview() {
           <span class="count-pill num" id="fl-free-count">${gpuUnknown ? '空闲数未知' : `${agg.freeCards.length} 张空闲${gpuCoverage}`}</span>
           <span class="section-line"></span>
         </div>
+        <div id="advisor-slot"></div>
         <div class="fleet-insight-grid">
           <div class="card fleet-insight-card">
-            <div class="fleet-insight-head"><span class="fleet-insight-title">空闲卡池 · 可直接抢占</span></div>
+            <div class="fleet-insight-head"><span class="fleet-insight-title">全部空闲卡</span><span class="advisor-hint">复制时排除高温和温度未知的卡</span></div>
             <div id="fl-free-pool">${freeGpuPoolHTML(agg.freeCards, gpuUnknown)}</div>
           </div>
           <div class="card fleet-insight-card">
@@ -1352,6 +1376,7 @@ function renderFleetOverview() {
     setHTMLIfChanged('fl-user-rank', rankHTML);
     patchFleetOverview(entries);
   }
+  window.gpuAdvisor?.mount();
 }
 
 function patchFleetOverview(entries) {
@@ -1497,6 +1522,7 @@ function fleetCardHTML(id, s, idx, animate = true) {
 
 /* === SINGLE SERVER DASHBOARD === */
 function renderDashboard(d, options = {}) {
+  const advisorSlot = Object.keys(servers).length === 1 ? '<div id="advisor-slot"></div>' : '';
   const dataExpired = Boolean(d.stale);
   if (dataExpired) {
     d = { ...d,
@@ -1529,16 +1555,17 @@ function renderDashboard(d, options = {}) {
     return;
   }
   if (d.status === 'offline') {
-    const sig = `offline|${d.server_id}|${d.error || ''}`;
+    const sig = `offline|${d.server_id}|${d.error || ''}|${Boolean(advisorSlot)}`;
     if (lastViewSig !== sig) {
       lastViewSig = sig;
-      el.innerHTML = offlineHTML(d);
+      el.innerHTML = advisorSlot + offlineHTML(d);
     }
+    window.gpuAdvisor?.mount();
     return;
   }
 
   const disks = getFilteredDisks(d);
-  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|probe:${probing.has(d.server_id)}|inventory:${d.gpu_inventory_valid !== false}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}`;
+  const viewSig = `online|${d.server_id}|stale:${Boolean(d.stale)}|probe:${probing.has(d.server_id)}|inventory:${d.gpu_inventory_valid !== false}|gpus:${(d.gpus || []).map(g => g.index).join(',')}|disks:${disks.map(dk => dk.mount).join(',')}|advisor:${Boolean(advisorSlot)}`;
 
   if (lastViewSig !== viewSig) {
     // The freshness clock can rebuild live metrics while polling is paused.
@@ -1553,6 +1580,7 @@ function renderDashboard(d, options = {}) {
     el.innerHTML =
       serverInfoHTML(d) +
       overviewHTML(d) +
+      advisorSlot +
       gpuSectionHTML(d) +
       detailGroupHTML('gpu-usage', 'GPU 历史趋势与明细', '', gpuUsageBlock) +
       detailGroupHTML('users', '在线用户', d.stale ? '数据已过期' : `${(d.users || []).length} 会话`, `<div id="users-wrap">${usersHTML(d, true)}</div>`) +
@@ -1569,6 +1597,7 @@ function renderDashboard(d, options = {}) {
     patchDashboard(d, disks);
   }
   applyDetailValidity(d);
+  window.gpuAdvisor?.mount();
 }
 
 function applyDetailValidity(d) {
@@ -1675,6 +1704,7 @@ function patchDashboard(d, disks) {
     }
     setText(`gpu-gauge-pct-${idx}`, `${util}%`, true);
 
+    setText(`gpu-idle-${idx}`, gpuIdleText(g));
     const pill = document.getElementById(`gpu-status-${idx}`);
     if (pill) {
       const st = gpuStatusInfo(g);
@@ -2135,6 +2165,7 @@ function gpuCardHTML(g, arrIdx, history = [], pollInterval = 1) {
       </div>
       <span class="gpu-idx">GPU ${g.index}</span>
     </div>
+    <div class="gpu-idle" id="gpu-idle-${g.index}">${esc(gpuIdleText(g))}</div>
     <div class="gpu-body">
       <div class="gpu-gauge">${gaugeHTML(util, 126, g.index)}</div>
       <div class="gpu-stats">

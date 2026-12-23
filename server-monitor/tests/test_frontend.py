@@ -31,6 +31,7 @@ def test_index_uses_external_assets(client):
     html = client.get('/').get_data(as_text=True)
     assert '/static/monitor.css?v=' in html
     assert '/static/monitor.js?v=' in html
+    assert html.index('/static/gpu-advisor.js?v=') < html.index('/static/monitor.js?v=')
     assert '<style>' not in html
     assert '<script>' not in html
     assert 'defer' in html

@@ -412,6 +412,7 @@ def collect_server_data(server_id):
                 prev_sample=prev_sample,
                 now_mono=now_mono,
                 nonce=nonce,
+                max_idle_gap=_freshness_threshold(),
             )
             hist_limit = max(10, safe_int(CONFIG.get('history_size', 60), 60))
             with cache_lock:
@@ -992,17 +993,35 @@ def _detail_payload(server_id):
         payload['history'] = list(history_cache.get(server_id, []))
         payload['poll_interval'] = safe_int(CONFIG.get('poll_interval', 1), 1)
         for gpu in payload.get('gpus', []):
-            allocation = 'unknown' if payload['stale'] else gpu_allocation_state(gpu)
-            gpu.update(allocation_state=allocation, free=allocation == 'free')
+            gpu.update(_gpu_availability(gpu, payload['stale'] or not payload.get('gpu_inventory_valid', True)))
     payload['refresh'] = refresh
     return payload
+
+
+def _gpu_availability(gpu, stale):
+    """Recommendation is stricter than occupancy; keep the original free count."""
+    allocation = 'unknown' if stale else gpu_allocation_state(gpu)
+    idle = None
+    advice = allocation
+    if allocation == 'free':
+        idle = gpu.get('idle_seconds')
+        temp = metric_value(gpu.get('temperature'), gpu.get('temperature_valid', True))
+        if temp is None:
+            advice = 'temperature_unknown'
+        elif temp > _cfg_float(CONFIG.get('gpu_temp_threshold', 80), 80):
+            advice = 'hot'
+        elif idle is None or idle < 60:
+            advice = 'observing'
+        else:
+            advice = 'ready'
+    return {'allocation_state': allocation, 'free': allocation == 'free',
+            'idle_seconds': idle, 'recommendation_state': advice}
 
 
 def _gpu_brief(gpu, stale):
     utilization = metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100)
     temperature = metric_value(gpu.get('temperature'), gpu.get('temperature_valid', True))
     used, total = gpu_memory_values(gpu)
-    allocation = 'unknown' if stale else gpu_allocation_state(gpu)
     by_user, remaining = gpu_user_memory(gpu, used)
     return {
         'index': gpu['index'], 'name': gpu['name'],
@@ -1011,7 +1030,7 @@ def _gpu_brief(gpu, stale):
         'utilization_valid': utilization is not None,
         'temperature_valid': temperature is not None,
         'memory_valid': used is not None and total is not None,
-        'free': allocation == 'free', 'allocation_state': allocation,
+        **_gpu_availability(gpu, stale),
         'processes_valid': gpu.get('processes_valid', True) is True,
         'proc_users': list(dict.fromkeys(p.get('user') or 'unknown' for p in gpu.get('processes', []))),
         'user_memory_mib': by_user, 'unattributed_mib': remaining,
@@ -1044,7 +1063,8 @@ def summarize_server(sid, srv_meta, cached):
 
     gpus = cached.get('gpus', [])
     gpu_total = len(gpus)
-    gpu_free = 0 if summary['stale'] else sum(1 for g in gpus if is_gpu_free(g))
+    unavailable = summary['stale'] or not cached.get('gpu_inventory_valid', True)
+    brief = [_gpu_brief(g, unavailable) for g in gpus]
     avg_gpu = gpu_average(gpus)
     cpu = cached.get('cpu', {})
     memory = cached.get('memory', {})
@@ -1071,9 +1091,9 @@ def summarize_server(sid, srv_meta, cached):
         'users_count': len(cached.get('users', [])),
         'gpu_total': gpu_total,
         'gpu_inventory_valid': cached.get('gpu_inventory_valid', True),
-        'gpu_free': gpu_free,
+        'gpu_free': sum(g['free'] for g in brief),
         'avg_gpu_util': avg_gpu,
-        'gpus_brief': [_gpu_brief(g, summary['stale']) for g in gpus],
+        'gpus_brief': brief,
     })
     return summary
 

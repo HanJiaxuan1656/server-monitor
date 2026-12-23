@@ -5,7 +5,7 @@ const path = require('path');
 const vm = require('vm');
 
 const jsPath = path.join(__dirname, '..', 'static', 'monitor.js');
-const code = fs.readFileSync(jsPath, 'utf8');
+const code = fs.readFileSync(path.join(__dirname, '../static/gpu-advisor.js'), 'utf8') + '\n' + fs.readFileSync(jsPath, 'utf8');
 
 const handlers = {};
 const elements = new Map();
@@ -273,9 +273,9 @@ for (const marker of ['CUDA_VISIBLE_DEVICES=1', 'data-copy', 'GPU 1', 'fleet-ins
   }
 }
 const perNodePoolHtml = sandbox.freeGpuPoolHTML([
-  { id: 'alpha', index: 1, name: 'NVIDIA RTX 3090', mem: 100, total: 1000 },
-  { id: 'alpha', index: 3, name: 'NVIDIA RTX 3090', mem: 200, total: 1000 },
-  { id: 'beta', index: 0, name: 'NVIDIA A100', mem: 0, total: 800 },
+  { id: 'alpha', index: 1, name: 'NVIDIA RTX 3090', free: true, temperature: 40 },
+  { id: 'alpha', index: 3, name: 'NVIDIA RTX 3090', free: true, temperature: 42 },
+  { id: 'beta', index: 0, name: 'NVIDIA A100', free: true, temperature: 35 },
 ]);
 for (const marker of [
   'data-copy="CUDA_VISIBLE_DEVICES=1,3"',

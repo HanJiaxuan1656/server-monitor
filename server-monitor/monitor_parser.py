@@ -360,7 +360,8 @@ def _xml_gpu_processes(lines, bus_map):
     return rows, valid
 
 
-def parse_server_data(output, server_id, server_meta=None, static_info=None, prev_sample=None, now_mono=None, nonce=None):
+def parse_server_data(output, server_id, server_meta=None, static_info=None, prev_sample=None,
+                      now_mono=None, nonce=None, max_idle_gap=45):
     """将远端采集输出解析为结构化指标，返回 (data, new_static_info, new_sample)。"""
     sec = parse_sections(output, nonce=nonce)
     if 'end' not in sec or ('meminfo' not in sec and 'cpu_stat' not in sec):
@@ -584,14 +585,28 @@ def parse_server_data(output, server_id, server_meta=None, static_info=None, pre
             gpu_proc_seen[key] = proc
             gpu_by_idx[gpu_idx]['processes'].append(proc)
 
+    # Only consecutive, confirmed idle observations count. Neither reading the
+    # cache nor waiting for the next poll can add time to a card's streak.
+    prior_idle = prev_sample.get('gpu_idle', {})
+    idle = {}
+    buses = {index: bus for bus, index in bus_map.items()}
     for g in data['gpus']:
         g['allocation_state'] = gpu_allocation_state(g)
         g['free'] = g['allocation_state'] == 'free'
+        g['idle_seconds'] = None
+        if g['free'] and math.isfinite(now_mono):
+            key = (g['index'], buses[g['index']], g['name'], g['memory_total'])
+            start, last = prior_idle.get(key, (now_mono, now_mono))
+            if not 0 <= now_mono - last <= max_idle_gap:
+                start = now_mono
+            idle[key] = (start, now_mono)
+            g['idle_seconds'] = int(now_mono - start)
 
     # 在线用户
     data['users'] = parse_users(sec.get('w', []), sec.get('who', []))
 
     new_sample = {
+        'gpu_idle': idle,
         'cpu_stat': curr_cpu_stat,
         'net': (now_mono, rx_total, tx_total),
         'net_valid': tuple(valid and math.isfinite(now_mono) for valid in net_valid),

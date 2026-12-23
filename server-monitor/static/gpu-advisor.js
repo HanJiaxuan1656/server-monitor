@@ -1,0 +1,214 @@
+// GPU selection and alerts use the same snapshot and the same per-node rules.
+// No allocation requests or notification preferences are sent to a server.
+function gpuMatches(nodes, filter, details = {}) {
+  const matches = [];
+  for (const [id, summary] of Object.entries(nodes)) {
+    if ((filter.node && id !== filter.node) || !validGpuSample(summary)) continue;
+    // A single-server detail request can finish one sample ahead of the fleet.
+    // Never offer a previous allocation after that newer sample revoked it.
+    const detail = details[id];
+    const sameService = detail && detail.instance_id === summary.instance_id;
+    if (sameService && detail.sample_seq >= summary.sample_seq && !validGpuSample(detail)) continue;
+    const useDetail = sameService && detail.sample_seq > summary.sample_seq;
+    const node = useDetail ? detail : summary;
+    const candidates = [];
+    for (const gpu of (useDetail ? node.gpus : node.gpus_brief) || []) {
+      if (gpu.recommendation_state !== 'ready' || gpu.allocation_state !== 'free' || !gpu.free || gpu.stale
+          || !gpu.processes_valid || !gpu.utilization_valid || !gpu.memory_valid
+          || !Number.isFinite(gpu.utilization) || gpu.utilization < 0 || gpu.utilization > 100
+          || !Number.isInteger(gpu.index) || gpu.index < 0 || !Number.isFinite(gpu.idle_seconds)
+          || gpu.idle_seconds < filter.minutes * 60 || (filter.model && gpu.name !== filter.model)
+          || gpuMemoryPercent(gpu) === null || !gpuTemperatureSafe(gpu)) continue;
+      const available = gpu.memory_total - gpu.memory_used;
+      if (available >= filter.gib * 1024) candidates.push({ ...gpu, available });
+    }
+    if (candidates.length < filter.count) continue;
+    candidates.sort((a, b) => b.available - a.available || a.temperature - b.temperature
+      || b.idle_seconds - a.idle_seconds || a.index - b.index);
+    const cards = candidates.slice(0, filter.count).sort((a, b) => a.index - b.index);
+    matches.push({ id, name: node.name || id, cards, minMemory: Math.min(...cards.map(g => g.available)),
+      hottest: Math.max(...cards.map(g => g.temperature)), idle: Math.min(...cards.map(g => g.idle_seconds)) });
+  }
+  return matches.sort((a, b) => b.minMemory - a.minMemory || a.hottest - b.hottest
+    || b.idle - a.idle || a.id.localeCompare(b.id));
+}
+
+function validGpuSample(node) {
+  return node.status === 'online' && node.gpu_inventory_valid && Number.isSafeInteger(node.sample_seq)
+    && Number.isFinite(node._clientReceivedAt) && Number.isFinite(node.stale_after_seconds)
+    && node.stale_after_seconds > 0 && Number.isFinite(node.sample_age_seconds)
+    && node.sample_age_seconds >= 0 && !clientDataIsStale(node);
+}
+
+// Do not repeat a notification while the condition remains true. A new match
+// inside the cooldown is delivered after it expires only if still confirmed.
+function gpuAlertDue(watch, matched, now) {
+  if (!matched) watch.announced = false;
+  if (!matched || watch.announced || now < watch.nextAllowed) return false;
+  watch.announced = true;
+  watch.nextAllowed = now + 5 * 60 * 1000;
+  return true;
+}
+
+window.gpuAdvisor = (() => {
+  let form, node, model, count, memory, minutes, mode, desktop, toggle, status, filters;
+  let watch = null, backgroundTimer = null, backgroundRequest = null;
+  let lastResult = '';
+  const byId = id => document.getElementById(id);
+  const shortName = name => String(name || '').replace(/^NVIDIA\s+/, '');
+  const indices = group => group.cards.map(g => g.index).join(',');
+  const freeMemory = mib => (Math.floor(mib / 1024 * 10) / 10).toFixed(1) + ' GiB';
+  const matches = filter => gpuMatches(servers, filter, cache);
+
+  function init() {
+    // Keep the actual form across incremental dashboard rebuilds and tab switches.
+    form = byId('gpu-advisor-template')?.content?.firstElementChild;
+    if (!form) return;
+    const field = id => form.querySelector('#advisor-' + id);
+    node = field('node'); model = field('model'); count = field('count-input');
+    memory = field('memory'); minutes = field('idle'); mode = field('mode');
+    desktop = field('desktop'); toggle = field('toggle'); status = field('status'); filters = field('filters');
+    desktop.disabled = !window.isSecureContext || !window.Notification;
+    desktop.checked = !desktop.disabled && window.Notification.permission === 'granted';
+    filters.addEventListener('input', render);
+    mode.addEventListener('change', updateControls);
+    form.addEventListener('submit', onSubmit);
+    byId('gpu-notice-close').addEventListener('click', () => { byId('gpu-notice').hidden = true; });
+    updateControls();
+  }
+
+  function readFilter() {
+    if (![count, memory, minutes].every(input => input.validity.valid && Number.isFinite(input.valueAsNumber))) return null;
+    return { node: node.value, model: model.value, count: count.valueAsNumber,
+      gib: memory.valueAsNumber, minutes: minutes.valueAsNumber };
+  }
+
+  function updateOptions(select, options) {
+    // Never silently broaden a rule when the chosen node or model disappears.
+    const chosen = select.value;
+    if (chosen && !options.has(chosen)) options.set(chosen, chosen + '（暂无数据）');
+    const key = JSON.stringify([...options]);
+    if (select.dataset.options === key) return;
+    select.dataset.options = key;
+    select.replaceChildren(select.options[0], ...Array.from(options, ([value, label]) => new Option(label, value)));
+    select.value = chosen;
+  }
+
+  function mount() {
+    if (!form) return;
+    const slot = byId('advisor-slot');
+    if (!slot) return;
+    if (form.parentNode !== slot) slot.append(form);
+    updateOptions(node, new Map(Object.entries(servers).map(([id, s]) => [id, s.name || id])));
+    const names = Object.values(servers).flatMap(s => (s.gpus_brief || []).map(g => g.name)).filter(Boolean);
+    updateOptions(model, new Map([...new Set(names)].sort().map(name => [name, shortName(name)])));
+    render();
+  }
+
+  function render() {
+    if (!form?.isConnected) return;
+    const filter = readFilter();
+    const groups = filter ? matches(filter) : [];
+    setText('advisor-count', filter ? `${groups.length} 台匹配` : '请检查条件');
+    let html = '';
+    if (groups.length) {
+      html = groups.map((group, i) => {
+        const command = `CUDA_VISIBLE_DEVICES=${indices(group)}`;
+        const cards = group.cards.map(g => `<span><b>GPU ${g.index}</b> ${esc(shortName(g.name))} · ${freeMemory(g.available)} 可用 · ${esc(g.temperature)}°C · 空闲 ${Math.floor(g.idle_seconds / 60)} 分钟</span>`).join('');
+        return `<div class="advisor-result"><strong>${i ? '备选' : '首选'} · ${esc(group.name)}</strong>
+          <div class="advisor-cards">${cards}</div>
+          <button type="button" class="cuda-copy-btn" data-advisor-node="${esc(group.id)}" data-copy="${command}" data-copy-label="${esc(group.name)} · ${command}">复制 ${command}</button></div>`;
+      }).join('');
+    } else {
+      html = `<p class="advisor-empty">${filter ? `暂无匹配。每张卡都要满足条件，温度未知或超过 ${GPU_TEMP_THRESHOLD}°C 的卡不参与推荐。` : '卡数和分钟数应为正整数，显存最低为 0，最多保留一位小数。'}</p>`;
+    }
+    if (lastResult !== html) { byId('advisor-results').innerHTML = html; lastResult = html; }
+  }
+
+  function updateControls() {
+    if (!form) return;
+    mode.disabled = filters.disabled = Boolean(watch);
+    const available = window.isSecureContext && window.Notification && window.Notification.permission !== 'denied';
+    desktop.disabled = Boolean(watch) || !available;
+    if (!available) desktop.checked = false;
+    toggle.disabled = !watch && !autoRefresh;
+    toggle.textContent = watch ? '取消提醒' : '开启提醒';
+    toggle.classList.toggle('watching', Boolean(watch));
+    const frequency = mode.value === 'repeat' ? '重新满足时提醒，间隔至少 5 分钟。' : '满足条件后自动停止。';
+    if (!autoRefresh) status.textContent = '刷新已暂停，恢复后才能检查条件。';
+    else if (!watch) status.textContent = `${available ? '' : '桌面通知不可用，仅页面提醒。'}仅本标签页有效，刷新或关闭后失效。${frequency}`;
+    else if (watch.requesting) status.textContent = '等待桌面通知授权…';
+    else status.textContent = `正在监测 · ${watch.desktop ? '页面和桌面提醒' : '仅页面提醒'}。${frequency}`;
+  }
+
+  function cancel() {
+    watch = null;
+    updateControls();
+    syncBackground();
+  }
+
+  async function onSubmit(event) {
+    event.preventDefault();
+    if (watch) { cancel(); return; }
+    const filter = readFilter();
+    if (!filter || !autoRefresh) return;
+    byId('gpu-notice').hidden = true;
+    const rule = { filter, once: mode.value === 'once', nextAllowed: 0, requesting: desktop.checked };
+    watch = rule;
+    updateControls();
+    if (rule.requesting) {
+      try {
+        const api = window.Notification;
+        rule.desktop = (api.permission === 'default' ? await api.requestPermission() : api.permission) === 'granted';
+      } catch (_) { rule.desktop = false; }
+      if (watch !== rule) return;
+      rule.requesting = false;
+      if (!rule.desktop) showToast('桌面通知不可用，已改为页面提醒');
+    }
+    rule.started = freshnessClock();
+    updateControls();
+    syncBackground();
+  }
+
+  function observe(startedAt) {
+    if (!watch || watch.requesting || !autoRefresh || startedAt < watch.started) return;
+    const best = matches(watch.filter)[0];
+    if (!gpuAlertDue(watch, Boolean(best), freshnessClock())) return;
+    const text = `${best.name} · GPU ${indices(best)} 满足条件，每卡至少 ${freeMemory(best.minMemory)} 可用，已空闲 ${Math.floor(best.idle / 60)} 分钟`;
+    byId('gpu-notice-text').textContent = `${new Date().toLocaleTimeString('zh-CN')} · ${text}。请核对最新状态。`;
+    byId('gpu-notice').hidden = false;
+    if (watch.desktop) {
+      try {
+        const notification = new window.Notification('GPU 空闲提醒', { body: text, tag: 'lab-gpu-ready' });
+        notification.onclick = () => { window.focus(); notification.close(); };
+      } catch (_) { watch.desktop = false; updateControls(); }
+    }
+    if (watch.once) cancel();
+  }
+
+  // Ordinary polling stays suspended in hidden tabs. Only an explicit alert
+  // keeps a low-frequency summary read alive, never a probe or a history read.
+  function syncBackground() {
+    clearTimeout(backgroundTimer);
+    if (backgroundRequest) backgroundRequest.abort();
+    backgroundRequest = null;
+    if (!watch || watch.requesting || !document.hidden || !autoRefresh) return;
+    backgroundTimer = setTimeout(async () => {
+      const controller = new AbortController();
+      backgroundRequest = controller;
+      try { await refreshServerSummary({ signal: controller.signal, timeoutToast: false }); }
+      catch (_) { /* No observations on failure. Retry on the next tick. */ }
+      finally {
+        if (backgroundRequest === controller) { backgroundRequest = null; syncBackground(); }
+      }
+    }, 15000);
+  }
+
+  function canCopy(button) {
+    const filter = readFilter();
+    return filter && matches(filter).some(group => group.id === button.dataset.advisorNode
+      && button.dataset.copy === `CUDA_VISIBLE_DEVICES=${indices(group)}`);
+  }
+
+  return { init, mount, render, observe, canCopy, syncBackground, updateControls };
+})();

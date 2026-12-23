@@ -365,7 +365,44 @@ body{
 .fleet-user-cards{font-size:var(--fs-xs);color:var(--text3);margin-left:.3rem}
 .fleet-user-bar{grid-column:1/-1;height:5px;border-radius:var(--r-pill);background:var(--bg-subtle);overflow:hidden}
 .fleet-user-bar i{display:block;height:100%;border-radius:var(--r-pill)}
-.fleet-pool-copy{margin-top:.75rem}
+.pool-cards{grid-column:1/-1;display:grid;gap:.28rem;overflow-wrap:anywhere}
+.pool-gpu.excluded{color:#b45309}
+.gpu-idle:not(:empty){padding:.75rem 1.35rem 0;color:var(--text2);font-size:var(--fs-sm)}
+
+/* GPU 选卡与空闲订阅 */
+.gpu-advisor{margin-bottom:1.25rem;padding:1.15rem 1.3rem;scroll-margin-top:150px}
+.advisor-heading,.advisor-watch,.advisor-watch label{display:flex;align-items:center;gap:.65rem;flex-wrap:wrap}
+.advisor-heading h3{font-size:1rem;font-weight:var(--fw-semibold)}
+.advisor-hint{font-size:var(--fs-sm);color:var(--text3)}
+#advisor-filters{display:grid;grid-template-columns:1.3fr 1.8fr .8fr 1.1fr 1.1fr;gap:.85rem;border:0;min-width:0;margin:1rem 0}
+#advisor-filters label{display:grid;min-width:0;gap:.35rem;align-content:end}
+.gpu-advisor label{font-size:var(--fs-sm);font-weight:var(--fw-medium);color:var(--text2)}
+.gpu-advisor select,.gpu-advisor input[type=number]{
+  min-width:0;height:36px;padding:0 .65rem;border:1px solid #cbd5e1;border-radius:var(--r-sm);
+  background:var(--bg-card-solid);font:inherit;font-size:var(--fs-sm);color:var(--text);
+}
+.gpu-advisor input{accent-color:var(--accent)}
+.gpu-advisor :is(select,input):disabled{background:var(--bg-subtle);color:var(--text2)}
+.gpu-advisor input:invalid{border-color:var(--danger)}
+#advisor-results{display:grid;gap:.35rem;margin-bottom:1rem;font-size:var(--fs-sm);color:var(--text2)}
+.advisor-result,.advisor-empty{padding:.8rem .9rem;background:var(--bg-subtle);border-radius:var(--r-sm)}
+.advisor-result{display:grid;grid-template-columns:minmax(8rem,18%) 1fr auto;gap:.7rem;align-items:center;overflow-wrap:anywhere}
+.advisor-result:first-child{background:var(--success-soft)}
+.advisor-result:first-child strong{color:#047857}
+.advisor-cards{display:grid;gap:.3rem;font-variant-numeric:tabular-nums}
+.advisor-cards b{color:var(--text);font-weight:var(--fw-semibold)}
+.advisor-watch{border-top:1px solid var(--border);padding-top:.9rem;gap:.85rem}
+#advisor-toggle{padding:.5rem 1rem;border-radius:var(--r-sm);border:1px solid transparent;background:var(--accent);color:white;font:inherit;font-size:var(--fs-sm);cursor:pointer}
+#advisor-toggle.watching{background:var(--accent-soft);color:var(--accent);border-color:var(--border-h)}
+#advisor-toggle:disabled{opacity:.55;cursor:not-allowed}
+.gpu-notice:not([hidden]){position:fixed;bottom:4.8rem;right:1rem;max-width:min(420px,calc(100% - 2rem));display:flex;gap:1rem;align-items:center;padding:1rem;z-index:998;border-radius:var(--r-md);background:#065f46;color:#fff;box-shadow:var(--shadow-lg);font-size:var(--fs-sm);line-height:1.6;overflow-wrap:anywhere}
+#gpu-notice-close{background:transparent;border:0;color:inherit;font-size:1.4rem;cursor:pointer;padding:.25rem}
+.advisor-result .cuda-copy-btn,.fleet-insight-row .cuda-copy-btn{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+@media(max-width:900px){
+  #advisor-filters{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .advisor-result{grid-template-columns:minmax(0,1fr);justify-items:start}
+  .fleet-insight-row:has(.pool-cards){grid-template-columns:minmax(0,1fr);justify-items:start}
+}
 .fleet-event-list{display:flex;flex-direction:column;gap:.3rem}
 .fleet-event-row{
   display:grid;grid-template-columns:150px minmax(0,1fr) auto;gap:.7rem;align-items:center;
