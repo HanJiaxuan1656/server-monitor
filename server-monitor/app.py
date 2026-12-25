@@ -1428,7 +1428,8 @@ def api_gpu_analysis(server_id):
     key = ('gpu-analysis', server_id, days, datetime.fromtimestamp(end_ms / 1000).date())
     try:
         analysis, cache_status, cache_wait_ms, storage_ms = _cached_range(
-            _gpu_usage_cache, key, lambda: storage.get_gpu_analysis(server_id, days, end_ms=end_ms))
+            _gpu_usage_cache, key, lambda: storage.get_gpu_analysis(
+                server_id, days, end_ms=end_ms, efficiency_rules=CONFIG.get('gpu_efficiency', {})))
     except Exception:
         logger.exception('读取 GPU 资源分析失败')
         return jsonify({'error': 'GPU 资源分析暂不可用，请稍后重试'}), 503

@@ -193,3 +193,32 @@ def test_efficiency_rules_profiles_and_timeline_navigation(page, live_server, mo
     assert page.locator('#an-efficiency, #an-profile').evaluate_all(
         'boxes => boxes.every(el => el.scrollWidth <= el.clientWidth)')
     assert len(requests) == 1
+
+
+def test_efficiency_custom_percent_and_cross_card_summary(page, live_server, monkeypatch):
+    db = live_server.monitor.storage
+    monkeypatch.setitem(live_server.monitor.CONFIG, 'gpu_efficiency', {
+        'low_load_minutes': 2, 'high_memory_percent': 90, 'high_memory_util_below': 8,
+        'low_compute_memory_mode': 'percent', 'low_compute_memory_percent': 12.5,
+        'low_compute_util_below': 7, 'long_run_hours': 9})
+    start = int((datetime.now() - timedelta(days=1)).timestamp() * 1000)
+    cards = [{'index': 0, 'util': 6, 'mem_pct': 91}, {'index': 1, 'util': 6, 'mem_pct': 20}]
+    db._execute('INSERT INTO samples(server_id,ts_ms,gpu_json) VALUES(?,?,?)',
+                [('node-a', start + slot * 10_000, json.dumps(cards)) for slot in range(13)])
+    page.goto(live_server.url)
+    page.locator('[data-gpu-analysis]').click()
+    criteria, summary = page.locator('#an-criteria'), page.locator('#an-low-summary')
+    expect(criteria).to_contain_text('超过 90%，且整卡利用率低于 8%，持续至少 2 分钟')
+    expect(criteria).to_contain_text('本规则 1 个时段')
+    expect(summary).to_contain_text('去重后 2 个时段')
+    expect(summary).to_contain_text('累计 4 分 00 秒')
+    page.locator('[data-an-rule="low_compute"]').click()
+    expect(criteria).to_contain_text('超过 12.5%，且整卡利用率低于 7%')
+    expect(page.locator('#an-findings')).to_contain_text('20%')
+    expect(page.locator('#an-findings')).not_to_contain_text('MiB')
+    page.locator('#an-gpu').select_option('1')
+    expect(summary).to_contain_text('去重后 1 个时段')
+    expect(summary).to_contain_text('累计 2 分 00 秒')
+    page.locator('[data-an-rule="long_runs"]').click()
+    expect(summary).to_be_hidden()
+    expect(page.locator('#an-findings')).to_contain_text('没有观测满 9 小时的进程')

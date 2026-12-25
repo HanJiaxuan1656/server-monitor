@@ -190,3 +190,63 @@ def test_efficiency_keeps_distinct_runs_and_limits_only_related_preview(db):
     assert [r['peak_process_mem'] for r in result['long_runs']] == [None, 0]
     profile = next(r for r in result['profiles'] if r['user'] == 'alice')
     assert (profile['task_count'], profile['peak_process_mem'], profile['longest_ms']) == (2, 42, 25 * HOUR)
+
+
+def test_api_applies_percent_rules_to_legacy_samples_and_reports_effective_gap(db, monkeypatch):
+    monkeypatch.setattr(app, 'SERVERS', {'a': {}})
+    monkeypatch.setattr(app, '_gpu_usage_cache', {})
+    monkeypatch.setitem(app.AUTH_STATE, 'enabled', False)
+    monkeypatch.setattr(app.time, 'time', lambda: END / 1000)
+    rules = {'low_load_minutes': 1, 'high_memory_percent': 10, 'high_memory_util_below': 6,
+             'low_compute_memory_mode': 'percent', 'low_compute_memory_percent': 12.5,
+             'low_compute_util_below': 7, 'max_gap_seconds': 30, 'long_run_hours': 2}
+    monkeypatch.setattr(app, 'CONFIG', {'gpu_efficiency': rules})
+    reading = {'index': 0, 'util': 6, 'mem_pct': 13}
+    _series(db, [dict(reading, mem_pct=12.5), *[reading] * 7, dict(reading, util=7)])
+    db._execute('INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, run_id) '
+                "VALUES ('a', ?, 0, 42, 'test', 1)", [(END - 2 * HOUR,), (END,)])
+    with app.app.test_client() as client:
+        response = client.get('/api/gpu-analysis/a')
+    assert response.status_code == 200
+    data = response.json
+    assert data['efficiency_rules']['effective_gap_ms'] == 20_000
+    assert data['efficiency_rules']['low_compute_memory_percent'] == 12.5
+    assert 'effective_gap_ms' not in rules
+    result = data['gpus'][0]['efficiency']
+    assert result['high_memory'] == {'sufficient': True, 'episodes': []}
+    hit, = result['low_compute']['episodes']
+    assert (hit['duration_ms'], hit['min_memory']) == (60_000, 13)
+    assert [run['duration_ms'] for run in result['long_runs']] == [2 * HOUR]
+    assert result['low_load_summary'] == {'count': 1, 'duration_ms': 60_000}
+
+
+def test_custom_mib_threshold_and_max_gap_are_strict(db):
+    _series(db, [{'index': 0, 'util': 2, 'mem_used_mib': 4096}] * 7)
+    rules = {'low_load_minutes': 1, 'low_compute_memory_mib': 4096, 'max_gap_seconds': 10}
+
+    def result():
+        data = db.get_gpu_analysis('a', end_ms=END, efficiency_rules=rules)
+        return data['gpus'][0]['efficiency']['low_compute']
+
+    assert result() == {'sufficient': True, 'episodes': []}
+    rules['low_compute_memory_mib'] = 4095
+    assert len(result()['episodes']) == 1
+    rules['max_gap_seconds'] = 9
+    assert result() == {'sufficient': False, 'episodes': []}
+
+
+def test_low_load_summary_merges_overlaps_only_after_qualification_and_per_card(db):
+    # GPU 0: [0,90] 与 [40,120] 部分重叠，另有 [140,200] 完全重叠。GPU 1 独立计时。
+    rows = []
+    for t in range(0, 210, 10):
+        cards = [{'index': 0, 'util': 1, 'mem_pct': 90 if t <= 90 or t >= 140 else 0,
+                  'mem_used_mib': 3000 if 40 <= t <= 120 or t >= 140 else 0},
+                 {'index': 1, 'util': 1, 'mem_pct': 85, 'mem_used_mib': 4000},
+                 {'index': 2, 'util': 1, 'mem_pct': 90 if t <= 40 else 0,
+                  'mem_used_mib': 3000 if 30 <= t <= 70 else 0}]
+        rows.append(('a', END - (200 - t) * 1000, json.dumps(cards)))
+    db._execute('INSERT INTO samples (server_id, ts_ms, gpu_json) VALUES (?, ?, ?)', rows)
+    result = db.get_gpu_analysis('a', end_ms=END, efficiency_rules={'low_load_minutes': 1})
+    assert [g['efficiency']['low_load_summary'] for g in result['gpus']] == [
+        {'count': 2, 'duration_ms': 180_000}, {'count': 1, 'duration_ms': 200_000},
+        {'count': 0, 'duration_ms': 0}]

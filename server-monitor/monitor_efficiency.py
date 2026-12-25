@@ -5,9 +5,6 @@ from datetime import datetime
 from monitor_metrics import metric_value
 
 
-LOW_LOAD_MS = 30 * 60 * 1000
-LONG_RUN_MS = 24 * 60 * 60 * 1000
-MAX_GAP_MS = 120_000
 MAX_RELATED = 3
 
 
@@ -23,7 +20,8 @@ def _period(start, end):
 class _LowLoadRule:
     """独立跟踪有效观测和命中区间。已知未命中与无法判断是两种不同结果。"""
 
-    def __init__(self, memory_limit, util_limit):
+    def __init__(self, memory_limit, util_limit, duration_ms):
+        self.duration_ms = duration_ms
         self.memory_limit = memory_limit
         self.util_limit = util_limit
         self.observed_since = self.start = None
@@ -41,7 +39,7 @@ class _LowLoadRule:
             return
         if self.observed_since is None:
             self.observed_since = ts
-        if ts - self.observed_since >= LOW_LOAD_MS:
+        if ts - self.observed_since >= self.duration_ms:
             self.sufficient = True
         if not match:
             return
@@ -55,7 +53,7 @@ class _LowLoadRule:
         self.count += 1
 
     def finish(self):
-        if self.start is not None and self.end - self.start >= LOW_LOAD_MS:
+        if self.start is not None and self.end - self.start >= self.duration_ms:
             self.episodes.append({**_period(self.start, self.end), 'samples': self.count,
                                   'avg_utilization': round(self.util_sum / self.count, 2),
                                   'min_memory': self.minimum, 'process_count': 0, 'processes': []})
@@ -79,11 +77,16 @@ class _LowLoadRule:
 class GpuEfficiency:
     """单卡按时间流式处理，只保留正在判断的区间、命中结果和已聚合的进程。"""
 
-    def __init__(self, interval_ms):
-        self.gap_ms = min(2 * interval_ms, MAX_GAP_MS)
+    def __init__(self, rules):
+        self.gap_ms = rules['effective_gap_ms']
+        self.long_run_ms = rules['long_run_hours'] * 3_600_000
         self.last_seq = self.last_ts = None
-        self.high_memory = _LowLoadRule(80, 10)  # 百分比
-        self.low_compute = _LowLoadRule(2048, 5)  # MiB
+        duration_ms = rules['low_load_minutes'] * 60_000
+        self.high_memory = _LowLoadRule(rules['high_memory_percent'], rules['high_memory_util_below'],
+                                        duration_ms)
+        self.use_percent = rules['low_compute_memory_mode'] == 'percent'
+        limit = rules['low_compute_memory_percent' if self.use_percent else 'low_compute_memory_mib']
+        self.low_compute = _LowLoadRule(limit, rules['low_compute_util_below'], duration_ms)
 
     def observe(self, seq, ts, util, gpu):
         # 序号来自整个节点的采样行。清单缺卡或某帧 JSON 损坏也必须中断连续计时。
@@ -91,8 +94,10 @@ class GpuEfficiency:
                       and 0 < ts - self.last_ts <= self.gap_ms)
         self.last_seq, self.last_ts = seq, ts
         valid = gpu.get('memory_valid', True)
-        self.high_memory.observe(ts, util, metric_value(gpu.get('mem_pct'), valid, maximum=100), continuous)
-        self.low_compute.observe(ts, util, metric_value(gpu.get('mem_used_mib'), valid), continuous)
+        percent = metric_value(gpu.get('mem_pct'), valid, maximum=100)
+        memory = percent if self.use_percent else metric_value(gpu.get('mem_used_mib'), valid)
+        self.high_memory.observe(ts, util, percent, continuous)
+        self.low_compute.observe(ts, util, memory, continuous)
 
     def result(self, runs):
         profiles, long_runs = {}, []
@@ -109,7 +114,7 @@ class GpuEfficiency:
             profile['longest_ms'] = max(profile['longest_ms'], last - first)
             if peak is not None:
                 profile['peak_process_mem'] = max(profile['peak_process_mem'] or 0, peak)
-            if last - first >= LONG_RUN_MS:
+            if last - first >= self.long_run_ms:
                 long_runs.append({**_period(first, last), 'user': owner, 'pid': run['pid'],
                                   'peak_process_mem': peak})
         return {'high_memory': self.high_memory.result(runs),

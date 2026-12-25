@@ -280,12 +280,37 @@ window.gpuAnalysis = (() => {
     if (focused !== undefined) byId('heat').querySelector(`[data-an-hour="${focused}"]`)?.focus({preventScroll:true});
   }
 
+  function renderLowLoadSummary(selected) {
+    const box = byId('low-summary');
+    box.hidden = rule === 'long_runs';
+    if (box.hidden) return;
+    let count = 0, duration = 0, affected = 0, available = 0;
+    for (const {efficiency} of selected) {
+      const summary = efficiency.low_load_summary;
+      count += summary.count;
+      duration += summary.duration_ms;
+      if (summary.count) affected++;
+      available += Number(efficiency.high_memory.sufficient) + Number(efficiency.low_compute.sufficient);
+    }
+    if (!available) {
+      box.textContent = '低负载合计：两项规则均缺少连续有效采样，暂时无法统计。';
+      return;
+    }
+    const partial = available < selected.length * 2 ? ' · 部分规则采样不足' : '';
+    box.innerHTML = `<strong>低负载合计</strong><span>去重后 <b>${count}</b> 个时段</span>
+      <span>累计 <b>${fmtDuration(duration)}</b></span><span>涉及 <b>${affected}</b> 张 GPU</span>
+      <span class="an-summary-note">同卡重叠只计一次，跨卡分别累计${partial}</span>`;
+  }
+
   function renderEfficiency() {
     const key = JSON.stringify([server.value, days, gpu.value, rule]);
     if (key !== scope) { scope = key; page = 0; }
     const long = rule === 'long_runs';
     const high = rule === 'high_memory';
     const selected = cards();
+    renderLowLoadSummary(selected);
+    const rules = data.efficiency_rules;
+    const usePercent = high || rules.low_compute_memory_mode === 'percent';
     const rows = [];
     let insufficient = 0;
     for (const card of selected) {
@@ -294,11 +319,13 @@ window.gpuAnalysis = (() => {
       for (const item of long ? group : group.episodes) rows.push({index:card.gpu_index, item});
     }
     rows.sort((a, b) => b.item.last_seen - a.item.last_seen || a.index - b.index);
-    const criteria = long ? '单个已确认进程在所选窗口内的首末观测相隔至少 24 小时'
-      : high ? '显存占用超过 80%，且整卡利用率低于 10%，持续至少 30 分钟'
-        : '已用显存超过 2 GiB，且整卡利用率低于 5%，持续至少 30 分钟';
+    const memoryLimit = high ? `${rules.high_memory_percent}%`
+      : usePercent ? `${rules.low_compute_memory_percent}%` : `${rules.low_compute_memory_mib} MiB`;
+    const utilLimit = high ? rules.high_memory_util_below : rules.low_compute_util_below;
+    const criteria = long ? `单个已确认进程在所选窗口内的首末观测相隔至少 ${rules.long_run_hours} 小时`
+      : `${usePercent ? '显存占用' : '已用显存'}超过 ${memoryLimit}，且整卡利用率低于 ${utilLimit}%，持续至少 ${rules.low_load_minutes} 分钟`;
     const evidence = insufficient ? ` · ${insufficient} 张卡连续采样不足` : '';
-    const summary = insufficient === selected.length ? '' : ` · ${rows.length} ${long ? '条进程记录' : '个时段'}`;
+    const summary = insufficient === selected.length ? '' : ` · 本规则 ${rows.length} ${long ? '条进程记录' : '个时段'}`;
     byId('criteria').textContent = criteria + summary + evidence;
     byId('caution').textContent = long ? '运行时间长不代表资源浪费。每张卡分别计数，进程可能已结束。'
       : '同期进程仅供核对，整卡利用率不能归因于某个用户。推理服务等待请求或训练加载数据时也可能出现低负载。';
@@ -310,13 +337,14 @@ window.gpuAnalysis = (() => {
     byId('next').disabled = page + 1 >= pages;
     const box = byId('findings');
     if (!rows.length) {
-      let message = long ? '没有观测满 24 小时的进程' : '在可判断的采样中未发现符合条件的时段';
+      let message = long ? `没有观测满 ${rules.long_run_hours} 小时的进程` : '在可判断的采样中未发现符合条件的时段';
       if (insufficient === selected.length) {
-        message = '没有连续 30 分钟的有效采样，暂时无法判断。';
-        if (data.sample_interval_ms > 120000) message += '当前采样间隔超过 2 分钟。';
-        else if (!high) message += '旧记录未保存已用显存的 MiB 数，可切换到“高显存低负载”。';
+        message = `没有连续 ${rules.low_load_minutes} 分钟的有效采样，暂时无法判断。`;
+        if (data.sample_interval_ms > rules.effective_gap_ms) {
+          message += `当前采样间隔超过允许的 ${rules.effective_gap_ms / 1000} 秒。`;
+        } else if (!usePercent) message += '旧记录未保存已用显存的 MiB 数，可切换到“高显存低负载”。';
       }
-      box.innerHTML = `<div class="an-empty">${message}</div>`;
+      box.innerHTML = `<div class="an-empty">${esc(message)}</div>`;
       return;
     }
     const visible = rows.slice(page * pageSize, (page + 1) * pageSize);
@@ -328,7 +356,7 @@ window.gpuAnalysis = (() => {
       const others = long ? 0 : item.process_count - item.processes.length;
       const related = long ? proc(item) : item.processes.map(proc).join('，') || '无已确认进程';
       const memory = long ? (item.peak_process_mem === null ? '未知' : `${Number(item.peak_process_mem)} MiB`)
-        : high ? percent(item.min_memory) : `${Number(item.min_memory)} MiB`;
+        : usePercent ? percent(item.min_memory) : `${Number(item.min_memory)} MiB`;
       return `<div class="an-finding">
         <div><strong>GPU ${Number(index)}</strong><span>${esc(range)}</span></div>
         <div><strong>${fmtDuration(item.duration_ms)}</strong><span>${long ? '观测时长' : `${Number(item.samples)} 次采样`}</span></div>

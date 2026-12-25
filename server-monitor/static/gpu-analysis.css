@@ -68,6 +68,12 @@
 }
 
 /* 整卡低负载区间与长时进程 */
+#an-low-summary:not([hidden]){display:flex;flex-wrap:wrap;align-items:baseline;gap:.45rem 1.2rem;margin-top:.85rem;padding:.75rem .9rem;border-radius:var(--r-sm);background:var(--bg-subtle);color:var(--text2)}
+#an-low-summary strong,#an-low-summary b{color:var(--text);font-weight:var(--fw-semibold)}
+.an-summary-note{font-size:var(--fs-xs);margin-left:auto}
+@media(max-width:900px){
+ #an-low-summary strong,.an-summary-note{flex-basis:100%}
+}
 #an-criteria{margin:.85rem 0 .45rem;color:var(--text2);line-height:1.65}
 .an-finding{display:flex;gap:1rem;align-items:center;padding:.8rem 0;border-top:1px solid var(--border);line-height:1.5}
 .an-finding>div{flex:1;min-width:0;overflow-wrap:anywhere}

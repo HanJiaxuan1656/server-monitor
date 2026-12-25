@@ -131,6 +131,41 @@ def test_new_resource_defaults_are_applied_without_editing_local_config(tmp_path
     assert valid['alert_trigger_minutes'] == 5
 
 
+def test_gpu_efficiency_partial_config_inherits_defaults_and_matches_example(tmp_path):
+    import monitor_config
+    from monitor_security import validate_config
+    example = json.loads((BASE_DIR / 'config.example.json').read_text(encoding='utf-8'))
+    defaults = validate_config({}, True)['gpu_efficiency']
+    assert defaults == example['gpu_efficiency'] == monitor_config.DEFAULT_CONFIG['gpu_efficiency']
+    path = tmp_path / 'custom.json'
+    custom = {'low_compute_memory_mode': 'percent', 'low_compute_memory_percent': 12.5}
+    path.write_text(json.dumps({'gpu_efficiency': custom}), encoding='utf-8')
+    cfg = monitor_config.load_config(path, dotenv_path=tmp_path / 'absent.env')
+    assert cfg['gpu_efficiency'] == {**defaults, **custom}
+    assert validate_config(cfg, True)['gpu_efficiency'] == cfg['gpu_efficiency']
+    assert monitor_config.DEFAULT_CONFIG['gpu_efficiency']['low_compute_memory_mode'] == 'absolute'
+
+
+@pytest.mark.parametrize('rules', [
+    None, [], {'wrong_key': 9}, {'low_compute_memory_mode': 'ratio'},
+    {'high_memory_percent': 100}, {'high_memory_percent': True},
+    {'low_compute_memory_percent': -1}, {'low_compute_memory_percent': float('nan')},
+    {'low_compute_util_below': 0}, {'high_memory_util_below': float('inf')},
+    {'high_memory_util_below': '6'}, {'low_compute_memory_mib': -1},
+    {'low_compute_memory_mib': 1048577}, {'low_load_minutes': 1.5}, {'low_load_minutes': 0},
+    {'long_run_hours': 361}, {'max_gap_seconds': False}, {'max_gap_seconds': 3601},
+])
+def test_gpu_efficiency_rejects_invalid_overrides(rules):
+    from monitor_security import validate_config
+    with pytest.raises(ValueError, match='gpu_efficiency'):
+        validate_config({'gpu_efficiency': rules}, True)
+
+
+def test_launcher_rejects_invalid_gpu_efficiency(tmp_path):
+    for rules in (None, {'long_run_hours': 0}):
+        assert _summary(tmp_path, {'gpu_efficiency': rules}).returncode != 0
+
+
 def test_summary_rejects_unsafe_listener_and_invalid_explicit_config(tmp_path):
     result = _summary(tmp_path, {'listen_host': '0.0.0.0', 'auth': {'enabled': False}})
     assert result.returncode != 0

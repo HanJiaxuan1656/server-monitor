@@ -158,17 +158,19 @@
 
 #### GPU 使用效率
 
-进入「资源分析 → GPU 使用效率」，按所选服务器、GPU 和自然日范围回看以下记录。列表按最后观测时间倒序排列，每页 5 条。三种规则独立展示，同一时段可能同时符合两条低负载规则，不能直接相加。
+进入「资源分析 → GPU 使用效率」，按所选服务器、GPU 和自然日范围回看以下记录。列表按最后观测时间倒序排列，每页 5 条。下表是默认规则，实际阈值见页面，配置方法见 7.1 节。
+
+**低负载合计**先按规则分别判定，再合并同一张卡上重叠的达标时段。两条规则在同卡分别命中 10:00–10:45 和 10:30–11:00 时，合计为 1 个时段、1 小时，而不是 75 分钟。不同卡分别累计，长时进程不参与合计。各规则下方的明细仍独立计数，不能直接相加。部分规则采样不足时只汇总可判断的结果，全部不足时不显示为零。
 
 | 视图 | 判定条件 | 适用数据 |
 |---|---|---|
 | 高显存低负载 | 每次采样显存占用 **> 80%** 且整卡利用率 **< 10%**，连续至少 30 分钟 | 含 `mem_pct` 的历史采样 |
-| 持续低负载 | 每次采样已用显存 **> 2 GiB** 且整卡利用率 **< 5%**，连续至少 30 分钟 | 升级后新增的 `mem_used_mib`，不根据当前显卡容量反推旧数据 |
+| 持续低负载 | 每次采样已用显存 **> 2 GiB** 且整卡利用率 **< 5%**，连续至少 30 分钟 | 默认读取 `mem_used_mib`，不反推旧数据；切换到百分比模式可使用历史 `mem_pct` |
 | 长时进程 | 同一 GPU 上同一 PID 和 `run_id` 的已确认进程，在窗口内首末观测相隔至少 24 小时 | 已有的 `gpu_procs` 记录，按卡计数 |
 
 ![GPU 使用效率：低负载时段与同期进程（模拟数据）](docs/screenshots/gpu-efficiency.png)
 
-- **连续性**：低负载规则按原始采样逐帧判断，不用小时均值代替。任一条件不满足、所需读数无效、显卡缺失、采样时间不递增，或相邻观测间隔超过 `min(2 × max(storage_interval, poll_interval), 120 秒)` 时中断。只统计首末有效观测之间的时间，不向查询时刻延长。所需读数从未连续有效达到 30 分钟时，页面提示采样不足。
+- **连续性**：低负载规则按原始采样逐帧判断，不用小时均值代替。任一条件不满足、所需读数无效、显卡缺失、采样时间不递增，或相邻观测间隔超过 `min(2 × max(storage_interval, poll_interval), max_gap_seconds)` 时中断。只统计首末有效观测之间的时间，不向查询时刻延长。所需读数从未连续有效达到 `low_load_minutes` 时，页面提示采样不足。
 - **同期进程**：仅列出该卡上与时段相交的已确认进程，最多预览 3 条用户和 PID。点击「查看时间轴」定位显卡及起始日，用橙色框标出相交时段。整卡记录展示同期全部用户，长时进程则选中对应用户。跨日记录可继续用日期选择器查看后续日期。
 - **用户详情**：在「每日用户卡时」选择用户可查看累计卡时、用过的显卡数量、按卡进程数、单进程峰值显存、最长单次观测和最近使用时间。该筛选不改变整卡历史判断。
 - **解读限制**：低负载可能是推理服务等待请求、训练加载数据或调试暂停。整卡利用率无法归因到单个用户；长时进程也不等于浪费。历史时段不代表当前仍在运行，请先在节点详情核对。系统不会自动结束进程或发送额外通知。
@@ -614,6 +616,7 @@ sudo journalctl -u server-monitor -f
 | `history_retention_days` | int | `15` | 采样与历史事件保留天数，范围 1..3650。每类故障最近一条未恢复警告保留至恢复 |
 | `gpu_free_util_threshold` | number | `10` | GPU 判定为空闲的利用率上限（%） |
 | `gpu_free_mem_ratio` | number | `0.05` | GPU 判定为空闲的显存占用比例上限（0..1） |
+| `gpu_efficiency` | object | 见下表 | 历史效率分析规则，与实时选卡、告警阈值相互独立 |
 | `gpu_negligible_proc_mib` | number | `256` | 可忽略的纯图形进程单进程显存上限（MiB），范围 0..65536；设为 0 表示任何图形进程都算占用 |
 | `gpu_temp_threshold` | number | `80` | GPU 高温告警阈值（°C），范围 1..120 |
 | `disk_warn_percent` | number | `90` | 磁盘使用率告警阈值（%），范围 1..100 |
@@ -641,6 +644,22 @@ sudo journalctl -u server-monitor -f
 | `auth.password_hash` | string | `""` | PBKDF2 哈希；非空时优先级高于 `auth.local.json` |
 | `auth.session_hours` | int | `12` | 会话有效期（小时） |
 | `servers` | object | `{}` | 节点字典，键为节点 ID |
+
+`gpu_efficiency` 是可选对象。未设置的字段沿用默认值；数值使用 JSON 数字，不接受布尔值、数字字符串或未知字段。修改后重启服务，新的规则会用于所选窗口内的全部历史采样，不更改原始数据。
+
+| 字段 | 默认值 | 含义与范围 |
+|---|---|---|
+| `high_memory_percent` | `80` | 高显存低负载：显存占比须大于此值，0 ≤ 值 < 100 |
+| `high_memory_util_below` | `10` | 高显存低负载：整卡利用率须低于此值，0 < 值 ≤ 100 |
+| `low_compute_memory_mode` | `"absolute"` | 持续低负载按已用显存 `absolute` 或显存占比 `percent` 判断 |
+| `low_compute_memory_mib` | `2048` | `absolute` 模式下已用显存须大于此值，整数 0..1048576 MiB |
+| `low_compute_memory_percent` | `10` | `percent` 模式下显存占比须大于此值，0 ≤ 值 < 100 |
+| `low_compute_util_below` | `5` | 持续低负载：整卡利用率须低于此值，0 < 值 ≤ 100 |
+| `low_load_minutes` | `30` | 两条低负载规则的最短连续时间，整数 1..1440 分钟 |
+| `long_run_hours` | `24` | 长时进程的最短观测跨度，整数 1..360 小时，受所选时间窗口限制 |
+| `max_gap_seconds` | `120` | 相邻采样允许间隔的上限，整数 1..3600 秒；实际间隔还受两倍采样周期限制 |
+
+例如，混用多种显存容量的显卡时，在 `config.json` 顶层加入 `"gpu_efficiency": {"low_compute_memory_mode": "percent", "low_compute_memory_percent": 12.5}`，即可按每张卡采样时的显存占比是否超过 12.5% 判断持续低负载的显存条件。
 
 `servers` 中每个节点：
 
@@ -828,7 +847,7 @@ GPU 使用明细的汇总只统计已载入任务中有效的显存峰值。全�
 
 `/api/gpu-analysis/<id>` 返回 `dates`（从早到晚）、`range_start` / `range_end` / `next_midnight_ms`（epoch 毫秒）、`as_of`（服务端时分秒）、`day_lengths_ms`、`sample_interval_ms`、每小时的 `expected_slots` 和各卡 `gpus`。每张卡的 `hours` 按日期、小时排列，含 `util_sum` / `valid`、`free` / `known` 以及 `util_slots` / `state_slots`。`tracks` 与日期一一对应，每个用户有 `duration_ms` 和 `spans`；每段为 `[距当天零点的开始毫秒数, 结束毫秒数, 本地时间标签]`，不返回命令或工作目录。
 
-每张卡的 `efficiency` 包含 `high_memory`、`low_compute`、`long_runs` 和 `profiles`。前两项的 `sufficient` 表示至少有一段连续 30 分钟的有效观测，`episodes` 返回各时段的首末时间、持续毫秒数、采样数、平均利用率、最低显存占用 `min_memory`（分别为百分比和 MiB）、同期进程记录总数及预览。长时进程和用户详情共用原有按卡、PID 和运行标识聚合的进程记录，不额外查询历史库。
+顶层 `efficiency_rules` 返回生效的分析规则及 `effective_gap_ms`（实际允许的最大采样间隔）。每张卡的 `efficiency` 包含 `high_memory`、`low_compute`、`low_load_summary`、`long_runs` 和 `profiles`。前两项的 `sufficient` 表示至少有一段达到配置时长的连续有效观测，`episodes` 返回各时段的首末时间、持续毫秒数、采样数、平均利用率、最低显存占用 `min_memory`、同期进程记录总数及预览。`high_memory` 的显存单位是百分比；`low_compute` 按配置使用 MiB 或百分比。`low_load_summary` 的 `count` 和 `duration_ms` 是两种低负载规则按卡去重后的时段数和累计毫秒数，需结合两项 `sufficient` 判断是否有足够数据。长时进程和用户详情共用原有按卡、PID 和运行标识聚合的进程记录，不额外查询历史库。
 
 监控 JSON 在客户端接受时使用 gzip 压缩。历史及 GPU 明细的前端范围缓存有效 25 秒，切回已加载范围可直接显示；过期后重新请求，切换节点或范围会取消旧请求。两类接口通过 `Server-Timing` 提供存储、采样或缓存耗时，便于排查性能。
 

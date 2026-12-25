@@ -3,6 +3,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta
 
+from monitor_config import validate_gpu_efficiency
 from monitor_efficiency import GpuEfficiency
 
 
@@ -67,10 +68,25 @@ def _empty_hour():
     return {'util_sum': 0, 'valid': 0, 'free': 0, 'known': 0, 'util_slots': 0, 'state_slots': 0}
 
 
-def build_analysis(edges, end_ms, interval_ms, runs, readings):
+def _card_efficiency(tracker, runs):
+    result = tracker.result(runs)
+    # 仅在同卡上合并已达标时段，不能将两段未达标的短观测拼成一次命中。
+    intervals = ((e['first_seen'], e['last_seen']) for key in ('high_memory', 'low_compute')
+                 for e in result[key]['episodes'])
+    count = duration = 0
+    for start, stop in merged_intervals(intervals):
+        count += 1
+        duration += stop - start
+    result['low_load_summary'] = {'count': count, 'duration_ms': duration}
+    return result
+
+
+def build_analysis(edges, end_ms, interval_ms, runs, readings, *, efficiency_rules=None):
     """有效覆盖率按去重的采样时间槽计算；均值和可分配比例按实际有效样本计算。"""
     day_edges = edges[::24]
-    efficiency = defaultdict(lambda: GpuEfficiency(interval_ms))
+    rules = validate_gpu_efficiency({} if efficiency_rules is None else efficiency_rules)
+    rules['effective_gap_ms'] = min(2 * interval_ms, rules['max_gap_seconds'] * 1000)
+    efficiency = defaultdict(lambda: GpuEfficiency(rules))
     runs_by_card = defaultdict(list)
     for run in runs:
         runs_by_card[run['gpu_index']].append(run)
@@ -104,9 +120,9 @@ def build_analysis(edges, end_ms, interval_ms, runs, readings):
         'as_of': _clock(end_ms),
         'dates': [datetime.fromtimestamp(ts / 1000).date().isoformat() for ts in day_edges[:-1]],
         'day_lengths_ms': [stop - start for start, stop in zip(day_edges, day_edges[1:])],
-        'sample_interval_ms': interval_ms, 'expected_slots': expected,
+        'sample_interval_ms': interval_ms, 'expected_slots': expected, 'efficiency_rules': rules,
         'gpus': [{'gpu_index': index, 'hours': hours[index],
                   'tracks': _daily_tracks(runs_by_card[index], day_edges),
-                  'efficiency': efficiency[index].result(runs_by_card[index])}
+                  'efficiency': _card_efficiency(efficiency[index], runs_by_card[index])}
                  for index in sorted(hours.keys() | runs_by_card.keys())],
     }

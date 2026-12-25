@@ -893,7 +893,7 @@ def _usage_utilization(conn, where, params):
             for key, (total, count) in totals.items()}
 
 
-def get_gpu_analysis(server_id, days=7, *, end_ms=None):
+def get_gpu_analysis(server_id, days=7, *, end_ms=None, efficiency_rules=None):
     """只读单节点分析。存储异常交给 API 返回 503，不将故障伪装成空数据。"""
     if not _initialized:
         raise RuntimeError('GPU 历史存储尚未初始化')
@@ -908,7 +908,7 @@ def get_gpu_analysis(server_id, days=7, *, end_ms=None):
         with conn:
             conn.execute('BEGIN')
             return build_analysis(edges, end_ms, interval_ms, _usage_runs(conn, where, params),
-                                  _gpu_readings(conn, where, params))
+                                  _gpu_readings(conn, where, params), efficiency_rules=efficiency_rules)
     finally:
         conn.close()
 

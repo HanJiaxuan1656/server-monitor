@@ -11,6 +11,8 @@ import secrets
 import threading
 import time
 
+from monitor_config import validate_gpu_efficiency
+
 PBKDF2_ITERATIONS = 200_000
 
 
@@ -178,6 +180,7 @@ def validate_config(cfg, auth_enabled, log=None):
     if not 0 <= mem_ratio <= 1:
         raise ValueError('gpu_free_mem_ratio 必须在 0..1 之间')
     normalized['gpu_free_mem_ratio'] = mem_ratio
+    normalized['gpu_efficiency'] = validate_gpu_efficiency(cfg.get('gpu_efficiency', {}))
     normalized['storage_path'] = str(cfg.get('storage_path') or '')
     server_mode = str(cfg.get('server', 'auto')).lower()
     if server_mode not in ('auto', 'waitress', 'dev'):

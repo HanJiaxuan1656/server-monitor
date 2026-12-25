@@ -10,12 +10,19 @@ import sys
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, 'config.json')
 logger = logging.getLogger('server_monitor.config')
+GPU_EFFICIENCY_DEFAULTS = {
+    'high_memory_percent': 80, 'high_memory_util_below': 10,
+    'low_compute_memory_mode': 'absolute', 'low_compute_memory_mib': 2048,
+    'low_compute_memory_percent': 10, 'low_compute_util_below': 5,
+    'low_load_minutes': 30, 'long_run_hours': 24, 'max_gap_seconds': 120,
+}
 DEFAULT_CONFIG = {
     'listen_host': '127.0.0.1', 'listen_port': 5000, 'server': 'auto',
     'poll_interval': 1, 'offline_retry_interval': 30, 'history_size': 60,
     'storage_path': '', 'history_retention_days': 15, 'storage_interval': 10,
     'gpu_free_util_threshold': 10, 'gpu_free_mem_ratio': 0.05,
     'gpu_negligible_proc_mib': 256,
+    'gpu_efficiency': GPU_EFFICIENCY_DEFAULTS.copy(),
     'gpu_temp_threshold': 80, 'disk_warn_percent': 90,
     'cpu_warn_percent': 90, 'memory_warn_percent': 90,
     'gpu_util_warn_percent': 95, 'gpu_memory_warn_percent': 90,
@@ -30,6 +37,30 @@ DEFAULT_CONFIG = {
     'auth': {'enabled': True, 'username': 'admin', 'password_hash': '', 'session_hours': 12},
     'servers': {},
 }
+
+
+def validate_gpu_efficiency(overrides):
+    """只接受公开的规则字段；部分配置继承默认值，不修改调用者的字典。"""
+    if not isinstance(overrides, dict) or overrides.keys() - GPU_EFFICIENCY_DEFAULTS.keys():
+        raise ValueError('gpu_efficiency 必须为仅含已支持规则的对象')
+    rules = {**GPU_EFFICIENCY_DEFAULTS, **overrides}
+    if rules['low_compute_memory_mode'] not in ('absolute', 'percent'):
+        raise ValueError('gpu_efficiency.low_compute_memory_mode 只能是 absolute / percent')
+    for key in ('high_memory_percent', 'low_compute_memory_percent'):
+        value = rules[key]
+        if type(value) not in (int, float) or not 0 <= value < 100:
+            raise ValueError(f'gpu_efficiency.{key} 必须是大于等于 0 且小于 100 的数值')
+    for key in ('high_memory_util_below', 'low_compute_util_below'):
+        value = rules[key]
+        if type(value) not in (int, float) or not 0 < value <= 100:
+            raise ValueError(f'gpu_efficiency.{key} 必须是大于 0 且小于等于 100 的数值')
+    for key, minimum, maximum in (
+        ('low_compute_memory_mib', 0, 1048576), ('low_load_minutes', 1, 1440),
+        ('long_run_hours', 1, 360), ('max_gap_seconds', 1, 3600),
+    ):
+        if type(rules[key]) is not int or not minimum <= rules[key] <= maximum:
+            raise ValueError(f'gpu_efficiency.{key} 必须是 {minimum}..{maximum} 之间的整数')
+    return rules
 
 
 def _int(value, default):
@@ -72,12 +103,15 @@ def load_config(config_path=None, *, dotenv_path=None, defaults=None, default_pa
                 user_cfg = json.load(stream)
             if not isinstance(user_cfg, dict):
                 raise ValueError('Configuration must be an object')
-            for key in ('ssh', 'auth'):
-                nested = user_cfg.pop(key, None)
-                if nested is not None:
-                    if not isinstance(nested, dict):
-                        raise ValueError('Invalid nested configuration')
-                    cfg[key].update(nested)
+            for key in ('ssh', 'auth', 'gpu_efficiency'):
+                if key not in user_cfg:
+                    continue
+                nested = user_cfg.pop(key)
+                if nested is None and key != 'gpu_efficiency':
+                    continue
+                if not isinstance(nested, dict):
+                    raise ValueError('Invalid nested configuration')
+                cfg.setdefault(key, {}).update(nested)
             cfg.update(user_cfg)
         except (OSError, ValueError, TypeError) as exc:
             raise ValueError('Cannot read valid configuration JSON') from exc
