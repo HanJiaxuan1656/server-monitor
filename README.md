@@ -990,7 +990,7 @@ python -m pytest e2e -q
 | `js_smoke.js` | 关键函数、时间格式化、坐标轴、曲线显隐、40 组请求竞态、按节点复制、截断提示 |
 | `js_reliability.js` | 未知值、真实时间轴与分段、迟到响应、暂停/隐藏取消与恢复、202 完成水位 |
 | `e2e/test_dashboard.py` | 真实 Chromium 下的资源展示、异步刷新、范围切换、暂停/恢复及运行错误检查 |
-| `test_gpu_analysis.py`、`e2e/test_gpu_analysis.py` | 按小时采样、跨日去重、低负载边界与缺口、长时进程、用户详情、时间轴定位、延迟响应、暂停与移动端适配 |
+| `test_gpu_analysis.py`、`e2e/test_gpu_analysis.py` | 按小时采样、跨日去重、低负载边界与缺口、规则配置与同卡去重、长时进程、用户详情、无进程时的时间轴定位、延迟响应、暂停与移动端适配 |
 | `test_gpu_usage_summary.py`、`e2e/test_usage_summary.py` | 卡时去重、真实落盘格式、统计窗口、筛选、延迟加载、暂停与失败重试、单节点窄屏布局 |
 | `test_gpu_advisor.py`、`e2e/test_advisor_dashboard.py` | 采样连续性、温度保护、同机选卡、复制、模拟桌面通知及后台轮询 |
 

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 import json
 
+import pytest
 from playwright.sync_api import expect
 
 
@@ -25,7 +26,8 @@ def seed(live_server, monkeypatch):
     db._execute('INSERT INTO gpu_procs(server_id,ts_ms,gpu_index,pid,user,run_id) VALUES(?,?,?,?,?,?)', runs)
 
 
-def test_analysis_loads_on_demand_and_links_all_charts(page, live_server, monkeypatch):
+@pytest.fixture
+def analysis_queries(page, live_server, monkeypatch):
     seed(live_server, monkeypatch)
     queries = []
     page.on('request', lambda req: queries.append(req.url) if '/api/gpu-analysis/' in req.url else None)
@@ -36,6 +38,10 @@ def test_analysis_loads_on_demand_and_links_all_charts(page, live_server, monkey
     tab.click()
     expect(page.locator('#an-results')).to_be_visible()
     expect(page.locator('.an-bars button')).to_have_count(7)
+    return queries
+
+
+def test_heatmap_keyboard_and_linked_chart_filters(page, analysis_queries):
     page.locator('#an-heat [data-an-info]').first.hover()
     expect(page.locator('#an-inspect')).to_contain_text('8 个有效样本')
     page.locator('[data-an-hour="0"]').focus()
@@ -59,7 +65,10 @@ def test_analysis_loads_on_demand_and_links_all_charts(page, live_server, monkey
     expect(page.locator('#an-facts')).to_contain_text('未知')
     expect(page.locator('#an-heat .an-missing').first).to_be_visible()
     page.evaluate('fetchAll()')
-    assert len(queries) == 1
+    assert len(analysis_queries) == 1
+
+
+def test_analysis_range_and_node_navigation_load_on_demand(page, analysis_queries):
     page.locator('[data-an-days="15"]').click()
     expect(page.locator('.an-bars button')).to_have_count(15)
     page.locator('#an-server').select_option('node-b')
@@ -67,10 +76,10 @@ def test_analysis_loads_on_demand_and_links_all_charts(page, live_server, monkey
     expect(page.locator('#an-results')).to_be_hidden()
     page.locator('#tabs [data-sid="node-a"]').click()
     expect(page.locator('#gpu-status-0')).to_be_visible()
-    tab.click()
+    page.locator('[data-gpu-analysis]').click()
     expect(page.locator('#an-server')).to_have_value('node-a')
     expect(page.locator('#an-results')).to_be_visible()
-    assert len(queries) == 3
+    assert len(analysis_queries) == 3
 
 
 def test_analysis_single_server_mobile_pause_and_retry(page, live_server, monkeypatch):
@@ -130,7 +139,8 @@ def test_late_analysis_response_cannot_replace_current_node(page, live_server, m
     expect(page.locator('#an-results')).to_be_visible()
 
 
-def test_efficiency_rules_profiles_and_timeline_navigation(page, live_server, monkeypatch):
+@pytest.fixture
+def efficiency_view(page, live_server, monkeypatch):
     db = live_server.monitor.storage
     monkeypatch.setattr(db, '_SAMPLE_INTERVAL', 60)
     base = (datetime.now() - timedelta(days=2)).replace(hour=9, minute=0, second=0, microsecond=0)
@@ -151,8 +161,15 @@ def test_efficiency_rules_profiles_and_timeline_navigation(page, live_server, mo
     page.on('request', lambda req: requests.append(req.url) if '/api/gpu-analysis/' in req.url else None)
     page.goto(live_server.url)
     page.locator('[data-gpu-analysis]').click()
+    expect(page.locator('#an-results')).to_be_visible()
+    return base.date().isoformat(), requests
+
+
+def test_efficiency_rules_paging_and_related_processes(page, efficiency_view):
+    _, requests = efficiency_view
     findings = page.locator('#an-findings')
     expect(page.locator('#an-criteria')).to_contain_text('6 个时段')
+    expect(page.locator('#an-low-summary')).to_contain_text('去重后 6 个时段')
     expect(page.locator('.an-finding')).to_have_count(5)
     expect(findings).to_contain_text('alice · PID 101')
     expect(findings).to_contain_text('bob · PID 202')
@@ -160,37 +177,57 @@ def test_efficiency_rules_profiles_and_timeline_navigation(page, live_server, mo
     page.locator('#an-next').click()
     expect(page.locator('.an-finding')).to_have_count(1)
     page.locator('[data-an-rule="low_compute"]').click()
+    expect(page.locator('.an-finding')).to_have_count(5)
     expect(findings).to_contain_text('21000 MiB')
     expect(page.locator('#an-criteria')).to_contain_text('1 张卡连续采样不足')
+    page.locator('[data-an-rule="high_memory"]').click()
+    assert len(requests) == 1
+
+
+def test_low_load_jump_selects_all_users_and_clears_highlight(page, efficiency_view):
+    date, requests = efficiency_view
+    page.locator('[data-an-rule="low_compute"]').click()
     page.locator('#an-user').select_option('alice')
-    expect(page.locator('#an-profile')).to_contain_text('26.000 h')
-    expect(page.locator('#an-profile')).to_contain_text('2 张')
     page.locator('[data-an-jump]').first.click()
     expect(page.locator('#an-user')).to_have_value('')
     expect(page.locator('#an-gpu')).to_have_value('0')
-    expect(page.locator('#an-date')).to_have_value(base.date().isoformat())
+    expect(page.locator('#an-date')).to_have_value(date)
     expect(page.locator('.an-lane')).to_have_count(2)
     expect(page.locator('.an-target-lane .an-band')).to_be_visible()
     expect(page.locator('#an-focus-label')).to_contain_text('14:00:00 – 14:36:00')
     page.locator('#an-clear-focus').click()
     expect(page.locator('.an-band')).to_have_count(0)
+    assert len(requests) == 1
+
+
+def test_long_run_selects_user_and_clips_to_start_day(page, efficiency_view):
     page.locator('[data-an-rule="long_runs"]').click()
     expect(page.locator('.an-finding')).to_have_count(1)
-    expect(findings).to_contain_text('25 小时')
-    expect(findings).not_to_contain_text('bob')
+    expect(page.locator('#an-findings')).to_contain_text('25 小时')
+    expect(page.locator('#an-findings')).not_to_contain_text('bob')
     page.locator('[data-an-jump]').click()
     expect(page.locator('#an-user')).to_have_value('alice')
     expect(page.locator('#an-profile')).to_contain_text('8192 MiB')
     expect(page.locator('#an-focus-label')).to_contain_text('显示起始日')
     expect(page.locator('.an-lane')).to_have_count(1)
     page.locator('#an-gpu').select_option('1')
+    expect(page.locator('.an-band')).to_have_count(0)
+
+
+def test_efficiency_legacy_data_and_mobile_profile(page, efficiency_view):
+    _, requests = efficiency_view
+    page.locator('#an-gpu').select_option('1')
     page.locator('[data-an-rule="low_compute"]').click()
-    expect(findings).to_contain_text('旧记录')
+    expect(page.locator('#an-findings')).to_contain_text('旧记录')
+    expect(page.locator('#an-low-summary')).to_contain_text('部分规则采样不足')
     page.locator('[data-an-rule="high_memory"]').click()
-    expect(findings).to_contain_text('未发现')
+    expect(page.locator('#an-findings')).to_contain_text('未发现')
     page.locator('#an-gpu').select_option('')
+    page.locator('#an-user').select_option('alice')
+    expect(page.locator('#an-profile')).to_contain_text('26.000 h')
+    expect(page.locator('#an-profile')).to_contain_text('2 张')
     page.set_viewport_size({'width': 390, 'height': 844})
-    assert page.locator('#an-efficiency, #an-profile').evaluate_all(
+    assert page.locator('#an-efficiency, #an-low-summary, #an-profile').evaluate_all(
         'boxes => boxes.every(el => el.scrollWidth <= el.clientWidth)')
     assert len(requests) == 1
 
@@ -247,3 +284,17 @@ def test_efficiency_highlight_survives_missing_process_tracks(page, live_server,
     page.locator('#an-clear-focus').click()
     expect(page.locator('.an-target-lane')).to_have_count(0)
     expect(page.locator('#an-tracks .an-empty')).to_be_visible()
+
+
+def test_insufficient_sampling_uses_configured_duration_and_gap(page, live_server, monkeypatch):
+    seed(live_server, monkeypatch)
+    monkeypatch.setitem(live_server.monitor.CONFIG, 'gpu_efficiency', {
+        'max_gap_seconds': 90, 'low_load_minutes': 15, 'low_compute_memory_mode': 'percent'})
+    page.goto(live_server.url)
+    page.locator('[data-gpu-analysis]').click()
+    page.locator('[data-an-rule="low_compute"]').click()
+    expect(page.locator('#an-low-summary')).to_contain_text('暂时无法统计')
+    expect(page.locator('#an-low-summary')).not_to_contain_text('0 个时段')
+    expect(page.locator('#an-findings')).to_contain_text('没有连续 15 分钟的有效采样')
+    expect(page.locator('#an-findings')).to_contain_text('超过允许的 90 秒')
+    expect(page.locator('#an-findings')).not_to_contain_text('旧记录')
