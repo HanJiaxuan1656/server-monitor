@@ -43,6 +43,9 @@
 .an-lane button{position:absolute;top:2px;bottom:2px;min-width:2px;border:none;border-radius:3px;background:var(--accent);opacity:.82}
 .an-lane button:hover,.an-lane button:focus-visible{opacity:1;box-shadow:0 0 0 2px var(--text)}
 .an-row:nth-child(2n+1) .an-lane button{background:#0e928b}
+#an-focus:not([hidden]){display:flex;align-items:center;flex-wrap:wrap;gap:.65rem;margin:.65rem 0;color:var(--text2)}
+#an-focus-label::before{content:"";display:inline-block;width:.65rem;height:.65rem;background:#f59e0b;border-radius:2px;margin-right:.45rem}
+.an-band{position:absolute;top:-3px;bottom:-3px;min-width:2px;background:rgba(251,191,36,.24);border:2px solid #d97706;border-radius:3px;pointer-events:none}
 #an-track-detail{margin-top:.5rem;min-height:1.4rem;color:var(--text2)}
 .an-empty{padding:1.5rem .25rem;color:var(--text3);text-align:center}
 @media(max-width:700px){
@@ -62,4 +65,26 @@
  .an-row{grid-template-columns:minmax(0,1fr) auto;gap:6px}
  .an-lane,.an-axis{grid-column:1/-1;grid-row:2}
  .an-axis span:nth-child(even){display:none}
+}
+
+/* 整卡低负载区间与长时进程 */
+#an-criteria{margin:.85rem 0 .45rem;color:var(--text2);line-height:1.65}
+.an-finding{display:flex;gap:1rem;align-items:center;padding:.8rem 0;border-top:1px solid var(--border);line-height:1.5}
+.an-finding>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.an-finding>div:first-child{flex:2}
+.an-finding .an-related{flex:2.3}
+.an-finding strong,.an-finding span{display:block}
+.an-finding strong{font-weight:var(--fw-semibold)}
+.an-finding span{font-size:var(--fs-xs);color:var(--text2)}
+.an-finding button{color:var(--accent);background:var(--accent-soft)}
+#an-paging:not([hidden]){display:flex;align-items:center;justify-content:flex-end;gap:.65rem;color:var(--text2)}
+#an-paging button:disabled{opacity:.5;cursor:default}
+#an-profile:not([hidden]){display:flex;flex-wrap:wrap;gap:.8rem 2rem;background:var(--bg-subtle);border-radius:var(--r-sm);padding:.9rem;margin:.75rem 0;color:var(--text2)}
+#an-profile b{display:block;color:var(--text);font-weight:var(--fw-semibold);margin-top:.2rem}
+@media(max-width:900px){
+ .an-finding{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.65rem}
+ .an-finding>div:first-child{grid-column:1 / -1;display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
+ .an-finding .an-related{grid-column:span 2}
+ .an-finding button{justify-self:end;grid-column:3;padding:.4rem}
+ #an-profile:not([hidden]){gap:.8rem 1.25rem}
 }

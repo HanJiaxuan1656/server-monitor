@@ -35,6 +35,8 @@ window.gpuAnalysis = (() => {
   const ttl = 60000;
   let root, server, gpu, user, date, status, results;
   let days = 7, mode = 'util', pending = null, data = null, failure = null;
+  let rule = 'high_memory', page = 0, scope = '', focusPeriod = null;
+  const pageSize = 5;
   const byId = id => root.querySelector('#an-' + id);
   const percent = n => n == null ? '未知' : `${Number(n.toFixed(1))}%`;
   const clock = hour => String(hour).padStart(2, '0') + ':00';
@@ -66,9 +68,9 @@ window.gpuAnalysis = (() => {
     server = byId('server'); gpu = byId('gpu'); user = byId('user'); date = byId('date');
     status = byId('status'); results = byId('results');
     server.addEventListener('change', () => { gpu.value = user.value = ''; load(); });
-    gpu.addEventListener('change', renderCharts);
-    user.addEventListener('change', renderDaily);
-    date.addEventListener('change', renderTracks);
+    gpu.addEventListener('change', () => { focusPeriod = null; renderCharts(); });
+    user.addEventListener('change', () => { focusPeriod = null; renderDaily(); });
+    date.addEventListener('change', () => { focusPeriod = null; renderTracks(); });
     // 热力图只有一个 Tab 停靠点，方向键移动，回车选中日期。
     byId('heat').addEventListener('keydown', event => {
       const step = {ArrowLeft:-1, ArrowRight:1, ArrowUp:-24, ArrowDown:24}[event.key];
@@ -86,11 +88,32 @@ window.gpuAnalysis = (() => {
         days = Number(d.anDays);
         selectButton('data-an-days', d.anDays);
         load();
+      } else if (d.anRule) {
+        rule = d.anRule;
+        selectButton('data-an-rule', rule);
+        renderEfficiency();
+      } else if (button.id === 'an-prev' || button.id === 'an-next') {
+        page += button.id === 'an-prev' ? -1 : 1;
+        renderEfficiency();
+      } else if (button.id === 'an-clear-focus') {
+        focusPeriod = null;
+        renderTracks();
+        date.focus({preventScroll:true});
+      } else if (d.anJump) {
+        // 整卡时段展示所有同期用户；查看单条长时进程时才限定用户。
+        gpu.value = d.anGpu;
+        date.value = d.anJump;
+        focusPeriod = {start:Number(d.anStart), end:Number(d.anEnd), range:d.anRange};
+        user.value = d.anUser || '';
+        renderCharts();
+        date.focus({preventScroll:true});
+        byId('tracks').scrollIntoView({block:'center'});
       } else if (d.anMode) {
         mode = d.anMode;
         selectButton('data-an-mode', mode);
         renderHeat();
       } else if (d.anDate) {
+        focusPeriod = null;
         date.value = d.anDate;
         renderTracks();
       }
@@ -140,7 +163,7 @@ window.gpuAnalysis = (() => {
   function reset() {
     cancel();
     cache.clear();
-    failure = null;
+    failure = focusPeriod = null;
     if (root) unavailable('监控服务已重启，请重新加载分析');
   }
 
@@ -198,7 +221,10 @@ window.gpuAnalysis = (() => {
 
   function render(payload) {
     // 跟随“今天”跨日；手动选择的历史日期只要仍在范围内就保留。
-    const selectedDate = date.value === date.dataset.today ? payload.dates.at(-1) : date.value;
+    if (data?.server_id !== payload.server_id || data?.days !== payload.days || !payload.dates.includes(date.value)) {
+      focusPeriod = null;
+    }
+    const selectedDate = !focusPeriod && date.value === date.dataset.today ? payload.dates.at(-1) : date.value;
     date.dataset.today = payload.dates.at(-1);
     data = payload;
     const indices = data.gpus.map(card => [String(card.gpu_index), `GPU ${card.gpu_index}`]);
@@ -217,6 +243,7 @@ window.gpuAnalysis = (() => {
     options(user, [['', '全部用户'], ...[...owners].sort().map(id => [id, name(id)])], user.value);
     user.disabled = !owners.size;
     renderHeat();
+    renderEfficiency();
     renderDaily();
   }
 
@@ -253,12 +280,90 @@ window.gpuAnalysis = (() => {
     if (focused !== undefined) byId('heat').querySelector(`[data-an-hour="${focused}"]`)?.focus({preventScroll:true});
   }
 
+  function renderEfficiency() {
+    const key = JSON.stringify([server.value, days, gpu.value, rule]);
+    if (key !== scope) { scope = key; page = 0; }
+    const long = rule === 'long_runs';
+    const high = rule === 'high_memory';
+    const selected = cards();
+    const rows = [];
+    let insufficient = 0;
+    for (const card of selected) {
+      const group = card.efficiency[rule];
+      if (!long && !group.sufficient) insufficient++;
+      for (const item of long ? group : group.episodes) rows.push({index:card.gpu_index, item});
+    }
+    rows.sort((a, b) => b.item.last_seen - a.item.last_seen || a.index - b.index);
+    const criteria = long ? '单个已确认进程在所选窗口内的首末观测相隔至少 24 小时'
+      : high ? '显存占用超过 80%，且整卡利用率低于 10%，持续至少 30 分钟'
+        : '已用显存超过 2 GiB，且整卡利用率低于 5%，持续至少 30 分钟';
+    const evidence = insufficient ? ` · ${insufficient} 张卡连续采样不足` : '';
+    const summary = insufficient === selected.length ? '' : ` · ${rows.length} ${long ? '条进程记录' : '个时段'}`;
+    byId('criteria').textContent = criteria + summary + evidence;
+    byId('caution').textContent = long ? '运行时间长不代表资源浪费。每张卡分别计数，进程可能已结束。'
+      : '同期进程仅供核对，整卡利用率不能归因于某个用户。推理服务等待请求或训练加载数据时也可能出现低负载。';
+    const pages = Math.ceil(rows.length / pageSize);
+    page = Math.max(0, Math.min(page, pages - 1));
+    byId('paging').hidden = pages <= 1;
+    byId('page').textContent = `${page + 1} / ${pages}`;
+    byId('prev').disabled = !page;
+    byId('next').disabled = page + 1 >= pages;
+    const box = byId('findings');
+    if (!rows.length) {
+      let message = long ? '没有观测满 24 小时的进程' : '在可判断的采样中未发现符合条件的时段';
+      if (insufficient === selected.length) {
+        message = '没有连续 30 分钟的有效采样，暂时无法判断。';
+        if (data.sample_interval_ms > 120000) message += '当前采样间隔超过 2 分钟。';
+        else if (!high) message += '旧记录未保存已用显存的 MiB 数，可切换到“高显存低负载”。';
+      }
+      box.innerHTML = `<div class="an-empty">${message}</div>`;
+      return;
+    }
+    const visible = rows.slice(page * pageSize, (page + 1) * pageSize);
+    box.innerHTML = visible.map(({index, item}) => {
+      const start = item.start_label, end = item.end_label;
+      const stop = start.slice(0,10) === end.slice(0,10) ? end.slice(11) : end.slice(5);
+      const range = `${start.slice(5)} – ${stop}`;
+      const proc = row => `${esc(name(row.user))} · PID ${Number(row.pid)}`;
+      const others = long ? 0 : item.process_count - item.processes.length;
+      const related = long ? proc(item) : item.processes.map(proc).join('，') || '无已确认进程';
+      const memory = long ? (item.peak_process_mem === null ? '未知' : `${Number(item.peak_process_mem)} MiB`)
+        : high ? percent(item.min_memory) : `${Number(item.min_memory)} MiB`;
+      return `<div class="an-finding">
+        <div><strong>GPU ${Number(index)}</strong><span>${esc(range)}</span></div>
+        <div><strong>${fmtDuration(item.duration_ms)}</strong><span>${long ? '观测时长' : `${Number(item.samples)} 次采样`}</span></div>
+        <div><strong>${memory}</strong><span>${long ? '进程峰值显存' : '最低显存占用'}</span></div>
+        ${long ? '' : `<div><strong>${percent(item.avg_utilization)}</strong><span>平均利用率</span></div>`}
+        <div class="an-related"><strong>${related}${others ? ` 等 ${Number(item.process_count)} 条` : ''}</strong><span>${long ? '已确认进程' : '同期进程'}</span></div>
+        <button type="button" class="hist-range" data-an-jump="${esc(start.slice(0,10))}" data-an-gpu="${Number(index)}"
+          data-an-start="${Number(item.first_seen)}" data-an-end="${Number(item.last_seen)}" data-an-range="${esc(range)}"
+          data-an-user="${long ? esc(item.user) : ''}">查看时间轴</button>
+      </div>`;
+    }).join('');
+  }
+
+  function renderProfile(rows) {
+    const box = byId('profile');
+    box.hidden = !user.value;
+    if (box.hidden) return;
+    const profiles = cards().flatMap(card => card.efficiency.profiles).filter(row => row.user === user.value);
+    const visits = profiles.reduce((sum, row) => sum + row.task_count, 0);
+    const memories = profiles.map(row => row.peak_process_mem).filter(n => n !== null);
+    const latest = profiles.reduce((a, b) => a.last_seen > b.last_seen ? a : b);
+    const hours = cardHours(rows.reduce((sum, row) => sum + (row.value || 0), 0));
+    const facts = [['占用卡时', hours + ' h'], ['用过的 GPU', profiles.length + ' 张'], ['按卡进程数', visits],
+      ['单进程峰值显存', memories.length ? Math.max(...memories) + ' MiB' : '未知'],
+      ['最长单次观测', fmtDuration(Math.max(...profiles.map(row => row.longest_ms)))], ['最近使用', latest.last_label]];
+    box.innerHTML = facts.map(([label, value]) => `<span>${label}<b>${esc(value)}</b></span>`).join('');
+  }
+
   function renderDaily() {
     const selected = cards();
     const rows = data.dates.map((day, i) => {
       const tracks = selected.flatMap(card => card.tracks[i]).filter(row => !user.value || row.user === user.value);
       return {day, value:tracks.length ? tracks.reduce((ms, row) => ms + row.duration_ms, 0) : null};
     });
+    renderProfile(rows);
     const peak = Math.max(1, ...rows.map(row => row.value));
     byId('days').innerHTML = '<div class="an-scroll"><div class="an-bars">' + rows.map(({day, value}) => {
       const text = value == null ? '—' : cardHours(value);
@@ -272,6 +377,17 @@ window.gpuAnalysis = (() => {
   function renderTracks() {
     const i = data.dates.indexOf(date.value);
     const length = data.day_lengths_ms[i];
+    const focus = byId('focus');
+    focus.hidden = !focusPeriod;
+    let band = '';
+    if (focusPeriod) {
+      const midnight = data.range_start + data.day_lengths_ms.slice(0, i).reduce((a, b) => a + b, 0);
+      const left = (focusPeriod.start - midnight) / length * 100;
+      const right = Math.min(100, (focusPeriod.end - midnight) / length * 100);
+      byId('focus-label').textContent = `定位时段：${focusPeriod.range}`
+        + (focusPeriod.end > midnight + length ? '（显示起始日）' : '');
+      band = `<span class="an-band" style="left:${left}%;width:${right - left}%"></span>`;
+    }
     selectButton('data-an-date', date.value);
     const bar = byId('days').querySelector('.active');
     if (bar) {
@@ -293,7 +409,7 @@ window.gpuAnalysis = (() => {
         const info = esc(`${label} · ${range}${start === stop ? '（单点观测）' : ''}`);
         return `<button data-an-info="${info}" aria-label="${info}" style="left:min(${start * 100 / length}%,100% - 2px);width:${(stop-start) * 100 / length}%"></button>`;
       }).join('');
-      rows += `<div class="an-row"><span title="${esc(label)}">${esc(label)}</span><div class="an-lane">${spans}</div><span>${cardHours(row.duration_ms)} h</span></div>`;
+      rows += `<div class="an-row"><span title="${esc(label)}">${esc(label)}</span><div class="an-lane">${spans}${band}</div><span>${cardHours(row.duration_ms)} h</span></div>`;
     }
     byId('tracks').innerHTML = rows ? `<div class="an-scroll"><div class="an-plot">
       <div class="an-row"><span>显卡 / 用户</span><div class="an-axis">${axis}</div><span>卡时</span></div>${rows}

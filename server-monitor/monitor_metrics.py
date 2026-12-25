@@ -36,6 +36,20 @@ def gpu_average(gpus):
     return sum(known) / len(known) if known else None
 
 
+def _history_gpu(gpu, inventory_valid):
+    # 旧采样只有比例，不能根据当前显卡容量反推当时的已用显存。
+    percent = gpu_memory_percent(gpu) if inventory_valid else None
+    state = gpu.get('allocation_state')
+    return {
+        'index': gpu.get('index'),
+        'util': metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100),
+        'temp': metric_value(gpu.get('temperature'), maximum=200),
+        'mem_pct': percent,
+        'mem_used_mib': float(gpu['memory_used']) if percent is not None else None,
+        'allocation_state': state if inventory_valid and state in ('free', 'busy') else 'unknown',
+    }
+
+
 def history_values(data):
     cpu = data.get('cpu') or {}
     memory = data.get('memory') or {}
@@ -47,15 +61,7 @@ def history_values(data):
         'rx_bps': metric_value(network.get('rx_bps'), network.get('rx_valid', True)),
         'tx_bps': metric_value(network.get('tx_bps'), network.get('tx_valid', True)),
         'gpu_util_avg': gpu_average(gpus),
-        'gpus': [{
-            'index': gpu.get('index'),
-            'util': metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100),
-            'temp': metric_value(gpu.get('temperature'), maximum=200),
-            'mem_pct': gpu_memory_percent(gpu),
-            # 保存采集时已判定的状态，不按当前阈值或利用率反推过去是否可分配。
-            'allocation_state': (gpu.get('allocation_state') if data.get('gpu_inventory_valid', True)
-                                 and gpu.get('allocation_state') in ('free', 'busy') else 'unknown'),
-        } for gpu in gpus],
+        'gpus': [_history_gpu(gpu, data.get('gpu_inventory_valid', True)) for gpu in gpus],
     }
 
 

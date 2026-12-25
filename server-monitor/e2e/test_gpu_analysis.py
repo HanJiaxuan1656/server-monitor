@@ -128,3 +128,68 @@ def test_late_analysis_response_cannot_replace_current_node(page, live_server, m
     with page.expect_request('**/api/gpu-analysis/node-a?days=7'):
         page.locator('#an-server').select_option('node-a')
     expect(page.locator('#an-results')).to_be_visible()
+
+
+def test_efficiency_rules_profiles_and_timeline_navigation(page, live_server, monkeypatch):
+    db = live_server.monitor.storage
+    monkeypatch.setattr(db, '_SAMPLE_INTERVAL', 60)
+    base = (datetime.now() - timedelta(days=2)).replace(hour=9, minute=0, second=0, microsecond=0)
+    start = int(base.timestamp() * 1000)
+    rows = []
+    for minute in range(6 * 60):
+        gpus = [{'index': 0, 'util': 2 if minute % 60 <= 36 else 90, 'mem_pct': 86,
+                 'mem_used_mib': 21000}, {'index': 1, 'util': 35, 'mem_pct': 55}]
+        rows.append(('node-a', start + minute * 60_000, json.dumps(gpus)))
+    db._execute('INSERT INTO samples(server_id,ts_ms,gpu_json) VALUES(?,?,?)', rows)
+    db._execute('INSERT INTO gpu_procs(server_id,ts_ms,gpu_index,pid,user,run_id,gpu_mem) '
+                'VALUES(?,?,?,?,?,?,?)',
+                [('node-a', start + ts * 3600000, gpu, pid, name, 1, mem)
+                 for gpu, pid, name, mem, hours in [(0, 101, 'alice', 8192, 25),
+                                                    (0, 202, 'bob', None, 6),
+                                                    (1, 303, 'alice', 256, 1)] for ts in (0, hours)])
+    requests = []
+    page.on('request', lambda req: requests.append(req.url) if '/api/gpu-analysis/' in req.url else None)
+    page.goto(live_server.url)
+    page.locator('[data-gpu-analysis]').click()
+    findings = page.locator('#an-findings')
+    expect(page.locator('#an-criteria')).to_contain_text('6 个时段')
+    expect(page.locator('.an-finding')).to_have_count(5)
+    expect(findings).to_contain_text('alice · PID 101')
+    expect(findings).to_contain_text('bob · PID 202')
+    expect(findings).to_contain_text('86%')
+    page.locator('#an-next').click()
+    expect(page.locator('.an-finding')).to_have_count(1)
+    page.locator('[data-an-rule="low_compute"]').click()
+    expect(findings).to_contain_text('21000 MiB')
+    expect(page.locator('#an-criteria')).to_contain_text('1 张卡连续采样不足')
+    page.locator('#an-user').select_option('alice')
+    expect(page.locator('#an-profile')).to_contain_text('26.000 h')
+    expect(page.locator('#an-profile')).to_contain_text('2 张')
+    page.locator('[data-an-jump]').first.click()
+    expect(page.locator('#an-user')).to_have_value('')
+    expect(page.locator('#an-gpu')).to_have_value('0')
+    expect(page.locator('#an-date')).to_have_value(base.date().isoformat())
+    expect(page.locator('.an-lane')).to_have_count(2)
+    expect(page.locator('.an-band')).to_have_count(2)
+    expect(page.locator('#an-focus-label')).to_contain_text('14:00:00 – 14:36:00')
+    page.locator('#an-clear-focus').click()
+    expect(page.locator('.an-band')).to_have_count(0)
+    page.locator('[data-an-rule="long_runs"]').click()
+    expect(page.locator('.an-finding')).to_have_count(1)
+    expect(findings).to_contain_text('25 小时')
+    expect(findings).not_to_contain_text('bob')
+    page.locator('[data-an-jump]').click()
+    expect(page.locator('#an-user')).to_have_value('alice')
+    expect(page.locator('#an-profile')).to_contain_text('8192 MiB')
+    expect(page.locator('#an-focus-label')).to_contain_text('显示起始日')
+    expect(page.locator('.an-lane')).to_have_count(1)
+    page.locator('#an-gpu').select_option('1')
+    page.locator('[data-an-rule="low_compute"]').click()
+    expect(findings).to_contain_text('旧记录')
+    page.locator('[data-an-rule="high_memory"]').click()
+    expect(findings).to_contain_text('未发现')
+    page.locator('#an-gpu').select_option('')
+    page.set_viewport_size({'width': 390, 'height': 844})
+    assert page.locator('#an-efficiency, #an-profile').evaluate_all(
+        'boxes => boxes.every(el => el.scrollWidth <= el.clientWidth)')
+    assert len(requests) == 1

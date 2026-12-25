@@ -98,3 +98,95 @@ def test_api_scope_cache_and_storage_recovery(db, monkeypatch):
         assert len(client.get(url + '?days=15').json['dates']) == 15
         monkeypatch.setattr(app.time, 'time', lambda: (MIDNIGHT + 24 * HOUR) / 1000)
         assert client.get(url).json['dates'][-1] == '2026-12-16'
+
+
+def _series(db, values, start=None, step=10_000):
+    if start is None:
+        start = END - (len(values) - 1) * step
+    db._execute('INSERT INTO samples (server_id, ts_ms, gpu_json) VALUES (?, ?, ?)',
+                [('a', start + i * step, value if isinstance(value, str) else json.dumps([value]))
+                 for i, value in enumerate(values)])
+
+
+def _efficiency(db):
+    return db.get_gpu_analysis('a', end_ms=END)['gpus'][0]['efficiency']
+
+
+def test_low_load_uses_real_memory_and_continuous_elapsed_time(db, monkeypatch):
+    monkeypatch.setattr(db, '_SAMPLE_INTERVAL', 60)
+    for i in range(31):
+        gpu = {'index': 0, 'utilization': 0 if i == 0 else 4,
+               'memory_used': 3072 + i, 'memory_total': 8192}
+        assert db.record_sample('a', {'timestamp_ms': END - (30 - i) * 60_000,
+                                      'gpus': [gpu]}, now_mono=i * 60)
+    assert not db.get_gpu_analysis('a', end_ms=END - 1)['gpus'][0]['efficiency']['low_compute']['episodes']
+    result = _efficiency(db)
+    assert result['high_memory'] == {'sufficient': True, 'episodes': []}
+    event, = result['low_compute']['episodes']
+    assert event['duration_ms'] == 1_800_000
+    assert event['samples'] == 31
+    assert event['min_memory'] == 3072
+    assert event['avg_utilization'] == 3.87
+    assert event['process_count'] == 0
+
+
+@pytest.mark.parametrize('middle', [
+    '[]', 'broken', {'index': 1, 'util': 0, 'mem_pct': 91},
+    {'index': 0, 'util': None, 'mem_pct': 99}, {'index': 0, 'util': 0, 'mem_pct': None},
+    {'index': 0, 'util': 0, 'mem_pct': 101}, {'index': 0, 'util': 0, 'mem_pct': 93, 'memory_valid': False},
+])
+def test_missing_or_bad_observation_breaks_low_load_streak(db, middle):
+    reading = {'index': 0, 'util': 0, 'mem_pct': 85}
+    _series(db, [reading] * 120 + [middle] + [reading] * 120)
+    assert _efficiency(db)['high_memory'] == {'sufficient': False, 'episodes': []}
+
+
+def test_gap_in_timestamps_and_sparse_sampling_are_not_continuous(db):
+    reading = {'index': 0, 'util': 0, 'mem_pct': 90, 'mem_used_mib': 3500}
+    _series(db, [reading] * 100, start=END - 2_010_000)
+    _series(db, [reading] * 100)
+    assert not _efficiency(db)['high_memory']['sufficient']
+    db._execute('DELETE FROM samples')
+    _series(db, [reading] * 7, step=300_000)
+    assert not _efficiency(db)['low_compute']['sufficient']
+
+
+def test_legacy_percentage_and_independent_strict_thresholds(db):
+    high = {'index': 0, 'util': 9, 'mem_pct': 81}
+    _series(db, [high] * 181)
+    result = _efficiency(db)
+    assert len(result['high_memory']['episodes']) == 1
+    assert result['low_compute'] == {'sufficient': False, 'episodes': []}
+    db._execute('DELETE FROM samples')
+    _series(db, [dict(high, util=0, mem_pct=80, mem_used_mib=2048)] * 181
+            + [dict(high, util=10, mem_used_mib=3072)] * 181
+            + [dict(high, util=5, mem_used_mib=3072)] * 181)
+    result = _efficiency(db)
+    assert result['low_compute'] == {'sufficient': True, 'episodes': []}
+    hit, = result['high_memory']['episodes']
+    assert hit['first_seen'] == END - 1_800_000
+
+
+def test_efficiency_keeps_distinct_runs_and_limits_only_related_preview(db):
+    reading = {'index': 0, 'util': 0, 'mem_pct': 95, 'mem_used_mib': 7800}
+    _series(db, [reading] * 181 + [dict(reading, util=99)] + [reading] * 181)
+    runs = [(0, 1, 1, 'alice', -25 * HOUR, 0, None),
+            (0, 2, 2, 'bob', -24 * HOUR, 0, 0),
+            (0, 3, 3, 'carol', -2 * HOUR, 0, 300),
+            (0, 4, 4, 'dave', -1_200_000, 0, 100),
+            (0, 1, 5, 'alice', -26 * HOUR, -25 * HOUR - 1, 42),
+            (1, 5, 6, 'other-card', -2 * HOUR, 0, 777)]
+    db._execute('INSERT INTO gpu_procs (server_id, ts_ms, gpu_index, pid, user, run_id, gpu_mem) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?)',
+                [('a', END + ts, index, pid, user, run_id, mem)
+                 for index, pid, run_id, user, start, last, mem in runs for ts in (start, last)])
+    result = _efficiency(db)
+    older, newer = result['low_compute']['episodes']
+    assert older['process_count'] == 3
+    assert newer['process_count'] == 4 and len(newer['processes']) == 3
+    assert {r['user'] for r in newer['processes']} == {'alice', 'bob', 'carol'}
+    assert [(r['user'], r['duration_ms']) for r in result['long_runs']] == [
+        ('alice', 25 * HOUR), ('bob', 24 * HOUR)]
+    assert [r['peak_process_mem'] for r in result['long_runs']] == [None, 0]
+    profile = next(r for r in result['profiles'] if r['user'] == 'alice')
+    assert (profile['task_count'], profile['peak_process_mem'], profile['longest_ms']) == (2, 42, 25 * HOUR)

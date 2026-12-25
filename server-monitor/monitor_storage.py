@@ -844,7 +844,7 @@ def _usage_runs(conn, where, params):
             FROM gpu_procs WHERE {where}
             GROUP BY server_id, gpu_index, pid, run_id
         )
-        SELECT r.server_id, r.gpu_index, r.first_seen, r.last_seen, r.peak_process_mem,
+        SELECT r.server_id, r.gpu_index, r.pid, r.first_seen, r.last_seen, r.peak_process_mem,
                (SELECT trim(p.user) FROM gpu_procs p INDEXED BY idx_gpu_procs_run
                 WHERE p.server_id = r.server_id AND p.gpu_index = r.gpu_index
                   AND p.pid = r.pid AND p.run_id = r.run_id
@@ -859,7 +859,7 @@ def _gpu_readings(conn, where, params):
     # 按节点和时间流式读取，统计和分析共用相同的有效性规则。
     rows = conn.execute(f'SELECT server_id, ts_ms, gpu_json FROM samples WHERE {where} '
                         'ORDER BY server_id, ts_ms, id', params)
-    for sid, ts, encoded in rows:
+    for seq, (sid, ts, encoded) in enumerate(rows):
         try:
             gpus = json.loads(encoded or '[]')
         except (TypeError, ValueError):
@@ -877,12 +877,12 @@ def _gpu_readings(conn, where, params):
             # util 为 null 代表未知，不回退；仅在缺少该键时兼容旧格式。
             value = metric_value(gpu.get('util', gpu.get('utilization')),
                                  gpu.get('utilization_valid', True), maximum=100)
-            yield sid, ts, index, value, gpu.get('allocation_state')
+            yield sid, ts, index, value, gpu, seq
 
 
 def _usage_utilization(conn, where, params):
     totals = {}
-    for sid, _, index, value, _ in _gpu_readings(conn, where, params):
+    for sid, _, index, value, _, _ in _gpu_readings(conn, where, params):
         key = (sid, index)
         total, count = totals.get(key, (0, 0))
         if value is not None:

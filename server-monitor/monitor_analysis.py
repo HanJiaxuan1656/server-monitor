@@ -3,6 +3,8 @@ from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timedelta
 
+from monitor_efficiency import GpuEfficiency
+
 
 DAY_OPTIONS = (7, 15)
 
@@ -38,9 +40,9 @@ def _daily_tracks(runs, day_edges):
     # 先按卡和用户合并，再按午夜拆分。保留多用户共享时各自的时长。
     owners = defaultdict(list)
     for run in runs:
-        owners[run['gpu_index'], run['owner'] or 'unknown'].append((run['first_seen'], run['last_seen']))
-    tracks = defaultdict(lambda: [[] for _ in day_edges[1:]])
-    for (index, user), intervals in sorted(owners.items()):
+        owners[run['owner'] or 'unknown'].append((run['first_seen'], run['last_seen']))
+    tracks = [[] for _ in day_edges[1:]]
+    for user, intervals in sorted(owners.items()):
         by_day = {}
         for start, stop in merged_intervals(intervals):
             day = bisect_right(day_edges, start) - 1
@@ -49,7 +51,7 @@ def _daily_tracks(runs, day_edges):
                 end = min(stop, tomorrow)
                 if day not in by_day:
                     by_day[day] = {'user': user, 'duration_ms': 0, 'spans': []}
-                    tracks[index][day].append(by_day[day])
+                    tracks[day].append(by_day[day])
                 row = by_day[day]
                 row['duration_ms'] += end - start
                 label = _clock(start) if start == end else _clock(start) + '–' + (
@@ -68,7 +70,10 @@ def _empty_hour():
 def build_analysis(edges, end_ms, interval_ms, runs, readings):
     """有效覆盖率按去重的采样时间槽计算；均值和可分配比例按实际有效样本计算。"""
     day_edges = edges[::24]
-    tracks = _daily_tracks(runs, day_edges)
+    efficiency = defaultdict(lambda: GpuEfficiency(interval_ms))
+    runs_by_card = defaultdict(list)
+    for run in runs:
+        runs_by_card[run['gpu_index']].append(run)
     expected = []
     for start, stop in zip(edges, edges[1:]):
         elapsed = max(0, min(stop, end_ms + 1) - start)
@@ -76,7 +81,9 @@ def build_analysis(edges, end_ms, interval_ms, runs, readings):
     hours = defaultdict(lambda: [_empty_hour() for _ in expected])
     # readings 按时间升序，重复落在同一槽的采样不会填平其他缺口。
     last_util, last_state = {}, {}
-    for _, ts, index, util, state in readings:
+    for _, ts, index, util, gpu, seq in readings:
+        efficiency[index].observe(seq, ts, util, gpu)
+        state = gpu.get('allocation_state')
         bucket = bisect_right(edges, ts) - 1
         slot = bucket, (ts - edges[bucket]) // interval_ms
         hour = hours[index][bucket]
@@ -98,6 +105,8 @@ def build_analysis(edges, end_ms, interval_ms, runs, readings):
         'dates': [datetime.fromtimestamp(ts / 1000).date().isoformat() for ts in day_edges[:-1]],
         'day_lengths_ms': [stop - start for start, stop in zip(day_edges, day_edges[1:])],
         'sample_interval_ms': interval_ms, 'expected_slots': expected,
-        'gpus': [{'gpu_index': index, 'hours': hours[index], 'tracks': tracks[index]}
-                 for index in sorted(hours.keys() | tracks.keys())],
+        'gpus': [{'gpu_index': index, 'hours': hours[index],
+                  'tracks': _daily_tracks(runs_by_card[index], day_edges),
+                  'efficiency': efficiency[index].result(runs_by_card[index])}
+                 for index in sorted(hours.keys() | runs_by_card.keys())],
     }

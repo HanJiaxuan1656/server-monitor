@@ -30,13 +30,35 @@
         </div>
         <p class="an-note" id="an-quality"></p>
       </section>
+      <section class="card an-section" id="an-efficiency">
+        <div class="an-heading">
+          <h3>GPU 使用效率</h3>
+          <div class="hist-range-group" role="group" aria-label="效率分析规则">
+            <button type="button" class="hist-range active" data-an-rule="high_memory" aria-pressed="true">高显存低负载</button>
+            <button type="button" class="hist-range" data-an-rule="low_compute" aria-pressed="false">持续低负载</button>
+            <button type="button" class="hist-range" data-an-rule="long_runs" aria-pressed="false">长时进程</button>
+          </div>
+        </div>
+        <p id="an-criteria"></p>
+        <div id="an-findings"></div>
+        <div id="an-paging" hidden>
+          <button type="button" class="hist-range" id="an-prev">上一页</button>
+          <span id="an-page"></span>
+          <button type="button" class="hist-range" id="an-next">下一页</button>
+        </div>
+        <p class="an-note" id="an-caution"></p>
+      </section>
       <section class="card an-section">
         <div class="an-heading"><h3>每日用户卡时</h3><label>用户 <select id="an-user"></select></label></div>
+        <div id="an-profile" hidden></div>
         <div id="an-days"></div>
         <p class="an-note">选择日期可查看当天的占用时间轴。每张卡上同一用户的重叠时段只计一次，不同用户共享的时段分别计入。</p>
       </section>
       <section class="card an-section">
         <div class="an-heading"><h3>GPU 占用时间轴</h3><label>日期 <select id="an-date"></select></label></div>
+        <div id="an-focus" hidden>
+          <span id="an-focus-label"></span><button type="button" class="hist-range" id="an-clear-focus">取消定位</button>
+        </div>
         <div id="an-tracks"></div>
         <p class="an-note">按已确认进程的首末观测估算。空白表示没有确认记录，不代表 GPU 空闲。选择时间段可查看起止时间。</p>
       </section>
