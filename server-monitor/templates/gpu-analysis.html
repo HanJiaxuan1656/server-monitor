@@ -1,0 +1,45 @@
+<template id="gpu-analysis-template">
+  <section class="analysis" aria-label="GPU 资源分析">
+    <div class="analysis-top">
+      <h2>GPU 资源分析</h2>
+      <div class="an-controls">
+        <label>服务器 <select id="an-server"></select></label>
+        <label>显卡 <select id="an-gpu"><option value="">全部 GPU</option></select></label>
+        <div class="hist-range-group" role="group" aria-label="分析时段">
+          <button type="button" class="hist-range active" data-an-days="7" aria-pressed="true">近 7 天</button>
+          <button type="button" class="hist-range" data-an-days="15" aria-pressed="false">近 15 天</button>
+        </div>
+        <button type="button" class="hist-range" id="an-reload">刷新分析</button>
+      </div>
+    </div>
+    <div id="an-status" role="status"></div>
+    <div id="an-results" hidden>
+      <section class="card an-section">
+        <div class="an-heading">
+          <h3>每小时负载</h3>
+          <div class="hist-range-group" role="group" aria-label="热力图指标">
+            <button type="button" class="hist-range active" data-an-mode="util" aria-pressed="true">平均利用率</button>
+            <button type="button" class="hist-range" data-an-mode="free" aria-pressed="false">可分配采样占比</button>
+          </div>
+        </div>
+        <div id="an-facts"></div>
+        <div class="an-scroll"><div id="an-heat" role="group" aria-label="小时热力图，使用方向键查看相邻时段"></div></div>
+        <div class="an-footer">
+          <span id="an-inspect" aria-live="polite"></span>
+          <div class="an-legend"><span>0%</span><i class="an-l0"></i><i class="an-l1"></i><i class="an-l2"></i><i class="an-l3"></i><i class="an-l4"></i><span>100%</span><i class="an-missing"></i>数据不足</div>
+        </div>
+        <p class="an-note" id="an-quality"></p>
+      </section>
+      <section class="card an-section">
+        <div class="an-heading"><h3>每日用户卡时</h3><label>用户 <select id="an-user"></select></label></div>
+        <div id="an-days"></div>
+        <p class="an-note">选择日期可查看当天的占用时间轴。每张卡上同一用户的重叠时段只计一次，不同用户共享的时段分别计入。</p>
+      </section>
+      <section class="card an-section">
+        <div class="an-heading"><h3>GPU 占用时间轴</h3><label>日期 <select id="an-date"></select></label></div>
+        <div id="an-tracks"></div>
+        <p class="an-note">按已确认进程的首末观测估算。空白表示没有确认记录，不代表 GPU 空闲。选择时间段可查看起止时间。</p>
+      </section>
+    </div>
+  </section>
+</template>

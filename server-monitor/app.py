@@ -25,6 +25,7 @@ from flask import Flask, jsonify, redirect, render_template, request, session, u
 import paramiko
 
 import monitor_storage as storage
+from monitor_analysis import DAY_OPTIONS
 from monitor_persistence import PersistenceQueue
 from monitor_metrics import gpu_user_memory, metric_value, gpu_average, gpu_memory_values, history_values
 from monitor_config import (
@@ -1155,7 +1156,7 @@ def apply_security_headers(resp):
 
 _JSON_GZIP_MIN_SIZE = 512
 _GZIP_TELEMETRY_ENDPOINTS = frozenset((
-    'api_servers', 'api_server', 'api_history', 'api_gpu_usage', 'api_usage_summary',
+    'api_servers', 'api_server', 'api_history', 'api_gpu_usage', 'api_usage_summary', 'api_gpu_analysis',
 ))
 
 
@@ -1410,6 +1411,28 @@ def api_usage_summary():
     if user:
         summary = {**summary, 'users': [item for item in summary['users'] if item['user'] == user]}
     response = jsonify({'server_id': server_id, 'hours': hours, 'user': user, **summary})
+    response.headers['Server-Timing'] = (
+        'cache;desc="%s", cache_wait;dur=%.2f, storage;dur=%.2f'
+        % (cache_status, cache_wait_ms, storage_ms))
+    return response
+
+
+@app.route('/api/gpu-analysis/<server_id>')
+def api_gpu_analysis(server_id):
+    if server_id not in SERVERS:
+        return jsonify({'error': '未知服务器'}), 404
+    days = safe_int(request.args.get('days', 7), 0)
+    if days not in DAY_OPTIONS:
+        return jsonify({'error': '统计范围仅支持 7 天或 15 天'}), 400
+    end_ms = int(time.time() * 1000)
+    key = ('gpu-analysis', server_id, days, datetime.fromtimestamp(end_ms / 1000).date())
+    try:
+        analysis, cache_status, cache_wait_ms, storage_ms = _cached_range(
+            _gpu_usage_cache, key, lambda: storage.get_gpu_analysis(server_id, days, end_ms=end_ms))
+    except Exception:
+        logger.exception('读取 GPU 资源分析失败')
+        return jsonify({'error': 'GPU 资源分析暂不可用，请稍后重试'}), 503
+    response = jsonify({'server_id': server_id, 'days': days, **analysis})
     response.headers['Server-Timing'] = (
         'cache;desc="%s", cache_wait;dur=%.2f, storage;dur=%.2f'
         % (cache_status, cache_wait_ms, storage_ms))

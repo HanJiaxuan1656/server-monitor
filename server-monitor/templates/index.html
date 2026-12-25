@@ -8,6 +8,7 @@
 <meta name="gpu-temp-threshold" content="{{ gpu_temp_threshold }}">
 <title>服务器监控中心 · Lab Telemetry</title>
 <link rel="stylesheet" href="{{ url_for('static', filename='monitor.css', v=asset_version) }}">
+<link rel="stylesheet" href="{{ url_for('static', filename='gpu-analysis.css', v=asset_version) }}">
 </head>
 <body>
 
@@ -115,6 +116,7 @@
 </template>
 <div class="toast" id="toast"></div>
 
+{% include 'gpu-analysis.html' %}
 <template id="usage-summary-template">
   <details class="detail-group" data-detail-group="usage-summary">
     <summary class="detail-summary">
@@ -153,6 +155,7 @@
     </div>
   </details>
 </template>
+<script src="{{ url_for('static', filename='gpu-analysis.js', v=asset_version) }}" defer></script>
 <script src="{{ url_for('static', filename='usage-summary.js', v=asset_version) }}" defer></script>
 <script src="{{ url_for('static', filename='gpu-advisor.js', v=asset_version) }}" defer></script>
 <script src="{{ url_for('static', filename='monitor.js', v=asset_version) }}" defer></script>

@@ -254,6 +254,9 @@ async function ackAllEvents() {
 
 
 const OVERVIEW_ID = '__overview__';
+// 分析页不是节点，使用独立标识，避免与配置中的服务器 ID 冲突。
+const ANALYSIS_ID = Symbol('gpu-analysis');
+function isNodeView() { return current !== OVERVIEW_ID && current !== ANALYSIS_ID; }
 let current = OVERVIEW_ID;
 let historyHours = 1;
 let historyLoading = '';
@@ -459,6 +462,10 @@ function initDelegates() {
       else expandedCmdKeys.delete(key);
       return;
     }
+    if (e.target.closest('[data-gpu-analysis]')) {
+      switchServer(ANALYSIS_ID);
+      return;
+    }
     const switchBtn = e.target.closest('[data-switch-server]');
     if (switchBtn) {
       switchServer(switchBtn.dataset.switchServer);
@@ -552,6 +559,7 @@ function stopAutoRefresh() {
   abortRangeRequest('history');
   abortRangeRequest('gpuUsage');
   window.usageSummary?.cancel();
+  window.gpuAnalysis?.cancel();
   autoTimer = null;
 }
 
@@ -559,7 +567,8 @@ function refreshPageResources() {
   if (!autoRefresh || document.hidden) return;
   fetchAll({ automatic: true });
   refreshEvents();
-  if (current !== OVERVIEW_ID) { loadHistory(true); loadGpuUsage(true); }
+  if (isNodeView()) { loadHistory(true); loadGpuUsage(true); }
+  if (current === ANALYSIS_ID) window.gpuAnalysis?.load(true);
   window.usageSummary?.load(true);
 }
 
@@ -693,7 +702,7 @@ function refreshClientFreshness(forceRender = false) {
   if (!changed) return;
   renderTabs();
   if (current === OVERVIEW_ID) renderFleetOverview();
-  else if (cache[current]) renderDashboard(cachedDetailForView(current), { loadResources: false });
+  else if (isNodeView() && cache[current]) renderDashboard(cachedDetailForView(current), { loadResources: false });
 }
 
 // A restarted collector issues task numbers from 1 again. Ignore delayed
@@ -711,8 +720,9 @@ function acceptServiceInstance(id) {
     historyResponseCache.clear();
     gpuUsageResponseCache.clear();
     window.usageSummary?.reset();
+    window.gpuAnalysis?.reset();
     // Never leave an old allocation button visible while the new detail loads.
-    if (current !== OVERVIEW_ID) renderDashboard({ server_id: current, status: 'loading' });
+    if (isNodeView()) renderDashboard({ server_id: current, status: 'loading' });
   }
   serviceInstance = id;
   return true;
@@ -730,9 +740,9 @@ async function refreshServerSummary(options = {}) {
   summaryAppliedVersion = version;
   if (document.hidden) hiddenSummaryUpdated = true;
   window.gpuAdvisor?.observe(startedAt);
-  if (current !== OVERVIEW_ID && !document.hidden) window.gpuAdvisor?.render();
+  if (isNodeView() && !document.hidden) window.gpuAdvisor?.render();
   // Revoke conflicting allocations now, even if the next detail read fails.
-  if (current !== OVERVIEW_ID && cache[current]?.status === 'online') {
+  if (isNodeView() && cache[current]?.status === 'online') {
     const view = cachedDetailForView(current);
     if (view !== cache[current]) renderDashboard(view, { loadResources: false });
   }
@@ -758,15 +768,16 @@ async function fetchAll(options = {}) {
     // 若配置的节点只有一个且当前仍是概览，自动切入该单机节点
     if (current === OVERVIEW_ID && Object.keys(servers).length === 1) {
       current = Object.keys(servers)[0];
-    } else if (current !== OVERVIEW_ID && !servers[current]) {
+    } else if (isNodeView() && !servers[current]) {
       current = pickInitialServer();
     }
 
     renderTabs();
 
-    if (reqTarget === OVERVIEW_ID && current === OVERVIEW_ID) {
-      if (reqEpoch === switchEpoch) {
-        renderFleetOverview();
+    if (!isNodeView()) {
+      if (reqEpoch === switchEpoch && reqTarget === current) {
+        if (current === OVERVIEW_ID) renderFleetOverview();
+        else if (autoRefresh) window.gpuAnalysis?.load();
         const latestTs = Object.values(servers).map(s => s.timestamp).filter(Boolean).sort().pop() || '--:--:--';
         document.getElementById('lastUpdate').textContent = latestTs;
         pulseRefreshDot();
@@ -894,6 +905,7 @@ async function performNodeRefresh(targetId) {
 }
 
 function manualRefresh(targetId = current) {
+  if (targetId === ANALYSIS_ID) return window.gpuAnalysis?.load(true);
   if (manualRefreshRequests.has(targetId)) return manualRefreshRequests.get(targetId);
   const request = performManualRefresh(targetId).finally(() => {
     if (manualRefreshRequests.get(targetId) === request) manualRefreshRequests.delete(targetId);
@@ -933,6 +945,8 @@ function switchServer(id) {
   abortRangeRequest('history');
   abortRangeRequest('gpuUsage');
   window.usageSummary?.cancel();
+  window.gpuAnalysis?.cancel();
+  const previousNode = isNodeView() ? current : null;
   current = id;
   switchEpoch++;
   lastViewSig = '';
@@ -940,11 +954,13 @@ function switchServer(id) {
 
   const dash = document.getElementById('dashboard');
   dash.style.opacity = '0';
-  const wasOffline = id !== OVERVIEW_ID && ((servers[id] && servers[id].status === 'offline') || (cache[id] && cache[id].status === 'offline'));
+  const wasOffline = isNodeView() && ((servers[id] && servers[id].status === 'offline') || (cache[id] && cache[id].status === 'offline'));
   const reqEpoch = switchEpoch;
   setTimeout(() => {
     if (reqEpoch !== switchEpoch || current !== id) return;
-    if (id === OVERVIEW_ID) {
+    if (id === ANALYSIS_ID) {
+      window.gpuAnalysis.mount(dash, previousNode);
+    } else if (id === OVERVIEW_ID) {
       renderFleetOverview();
       window.usageSummary?.load();
     } else if (cache[id] || servers[id]?.status === 'offline') {
@@ -996,8 +1012,12 @@ function renderTabs() {
         <span class="tab-gpu-badge ${bi.cls}" id="tab-badge-${esc(id)}">${esc(bi.text)}</span>
       </button>`;
     }).join('');
-    container.innerHTML = indicatorHTML + ovHTML + buttonsHTML;
+    const analysisHTML = `<button type="button" class="server-tab ripple-btn ${current === ANALYSIS_ID ? 'active' : ''}" data-gpu-analysis>
+      <span>资源分析</span></button>`;
+    container.innerHTML = indicatorHTML + ovHTML + buttonsHTML + analysisHTML;
   } else {
+    const analysisBtn = container.querySelector('[data-gpu-analysis]');
+    if (analysisBtn) analysisBtn.classList.toggle('active', current === ANALYSIS_ID);
     if (showOverview) {
       const ovBtn = container.querySelector(`.server-tab[data-sid="${OVERVIEW_ID}"]`);
       if (ovBtn) ovBtn.classList.toggle('active', current === OVERVIEW_ID);
@@ -2860,7 +2880,7 @@ function rangeCacheState(cache, cacheKey, lastRequestAt) {
 }
 
 async function loadGpuUsage(force, options = {}) {
-  if (current === OVERVIEW_ID) return;
+  if (!isNodeView()) return;
   const box = document.getElementById('gpu-usage-table');
   if (!box) return;
   const node = current, hours = gpuUsageHours, sort = gpuUsageSort,
@@ -2913,7 +2933,7 @@ async function loadGpuUsage(force, options = {}) {
 }
 
 async function loadHistory(force, options = {}) {
-  if (current === OVERVIEW_ID) return;
+  if (!isNodeView()) return;
   if (!document.getElementById('hist-section')) return;
   const chart = document.getElementById('hist-chart');
   if (!chart) return;

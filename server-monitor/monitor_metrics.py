@@ -52,6 +52,9 @@ def history_values(data):
             'util': metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100),
             'temp': metric_value(gpu.get('temperature'), maximum=200),
             'mem_pct': gpu_memory_percent(gpu),
+            # 保存采集时已判定的状态，不按当前阈值或利用率反推过去是否可分配。
+            'allocation_state': (gpu.get('allocation_state') if data.get('gpu_inventory_valid', True)
+                                 and gpu.get('allocation_state') in ('free', 'busy') else 'unknown'),
         } for gpu in gpus],
     }
 

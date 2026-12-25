@@ -1,0 +1,130 @@
+"""Browser interactions for independent analysis navigation and linked charts."""
+from datetime import datetime, timedelta
+import json
+
+from playwright.sync_api import expect
+
+
+def seed(live_server, monkeypatch):
+    db = live_server.monitor.storage
+    monkeypatch.setattr(db, '_SAMPLE_INTERVAL', 900)
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows, runs = [], []
+    for day in range(1, 7):
+        base = midnight - timedelta(days=day)
+        for slot in range(96):
+            value = (slot // 4 * 5 + day * 7) % 100
+            cards = [{'index': 0, 'util': value, 'allocation_state': 'free' if value < 10 else 'busy'},
+                     {'index': 1, 'util': 0}]
+            rows.append(('node-a', int((base + timedelta(minutes=slot * 15)).timestamp() * 1000), json.dumps(cards)))
+        for gpu, owner, start, stop in [(0, 'alice', 2, 6 + day), (0, 'bob', 5, 7), (1, 'alice', 9, 17)]:
+            for hour in [start, stop]:
+                runs.append(('node-a', int((base + timedelta(hours=hour)).timestamp() * 1000),
+                             gpu, 10 if owner == 'alice' else 20, owner, day))
+    db._execute('INSERT INTO samples(server_id,ts_ms,gpu_json) VALUES(?,?,?)', rows)
+    db._execute('INSERT INTO gpu_procs(server_id,ts_ms,gpu_index,pid,user,run_id) VALUES(?,?,?,?,?,?)', runs)
+
+
+def test_analysis_loads_on_demand_and_links_all_charts(page, live_server, monkeypatch):
+    seed(live_server, monkeypatch)
+    queries = []
+    page.on('request', lambda req: queries.append(req.url) if '/api/gpu-analysis/' in req.url else None)
+    page.goto(live_server.url)
+    tab = page.locator('[data-gpu-analysis]')
+    expect(tab).to_be_visible()
+    assert not queries
+    tab.click()
+    expect(page.locator('#an-results')).to_be_visible()
+    expect(page.locator('.an-bars button')).to_have_count(7)
+    page.locator('#an-heat [data-an-info]').first.hover()
+    expect(page.locator('#an-inspect')).to_contain_text('8 个有效样本')
+    page.locator('[data-an-hour="0"]').focus()
+    page.keyboard.press('ArrowDown')
+    page.keyboard.press('ArrowRight')
+    expect(page.locator('[data-an-hour="25"]')).to_be_focused()
+    expect(page.locator('#an-inspect')).to_contain_text('01:00–02:00')
+    page.keyboard.press('Enter')
+    expect(page.locator('#an-date')).to_have_value(page.locator('[data-an-hour="25"]').get_attribute('data-an-date'))
+    page.locator('.an-bars button').nth(5).click()
+    expect(page.locator('.an-lane')).to_have_count(3)
+    page.locator('#an-user').select_option('bob')
+    expect(page.locator('.an-lane')).to_have_count(1)
+    expect(page.locator('#an-days')).to_contain_text('2.000')
+    page.locator('.an-lane button').first.focus()
+    expect(page.locator('#an-track-detail')).to_contain_text('05:00:00–07:00:00')
+    page.locator('#an-gpu').select_option('1')
+    expect(page.locator('#an-user')).to_have_value('')
+    expect(page.locator('#an-facts')).to_contain_text('0%')
+    page.locator('[data-an-mode="free"]').click()
+    expect(page.locator('#an-facts')).to_contain_text('未知')
+    expect(page.locator('#an-heat .an-missing').first).to_be_visible()
+    page.evaluate('fetchAll()')
+    assert len(queries) == 1
+    page.locator('[data-an-days="15"]').click()
+    expect(page.locator('.an-bars button')).to_have_count(15)
+    page.locator('#an-server').select_option('node-b')
+    expect(page.locator('#an-status')).to_contain_text('暂无 GPU 采样')
+    expect(page.locator('#an-results')).to_be_hidden()
+    page.locator('#tabs [data-sid="node-a"]').click()
+    expect(page.locator('#gpu-status-0')).to_be_visible()
+    tab.click()
+    expect(page.locator('#an-server')).to_have_value('node-a')
+    expect(page.locator('#an-results')).to_be_visible()
+    assert len(queries) == 3
+
+
+def test_analysis_single_server_mobile_pause_and_retry(page, live_server, monkeypatch):
+    live_server.monitor.SERVERS.pop('node-b')
+    seed(live_server, monkeypatch)
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.goto(live_server.url)
+    page.route('**/api/gpu-analysis/**', lambda route: route.fulfill(status=503, json={}))
+    page.locator('[data-gpu-analysis]').click()
+    expect(page.locator('#an-status')).to_contain_text('503')
+    page.unroute('**/api/gpu-analysis/**')
+    page.locator('[data-an-retry]').click()
+    expect(page.locator('#an-results')).to_be_visible()
+    page.locator('.an-bars button').nth(5).click()
+    expect(page.locator('.an-lane')).to_have_count(3)
+    assert page.locator('.analysis, .an-scroll').evaluate_all(
+        'boxes => boxes.every(el => el.scrollWidth <= el.clientWidth)')
+    page.route('**/api/gpu-analysis/**', lambda route: None)
+    page.locator('[data-an-days="15"]').click()
+    expect(page.locator('#an-status')).to_contain_text('正在读取')
+    page.locator('#toggleRefreshBtn').click()
+    expect(page.locator('#an-status')).to_contain_text('已暂停')
+    page.unroute('**/api/gpu-analysis/**')
+    page.locator('#an-reload').click()
+    expect(page.locator('.an-bars button')).to_have_count(15)
+    expect(page.locator('#refreshStatusLabel')).to_have_text('已暂停')
+    page.locator('#tabs [data-sid="node-a"]').click()
+    expect(page.locator('#gpu-status-0')).to_be_visible()
+
+
+def test_late_analysis_response_cannot_replace_current_node(page, live_server, monkeypatch):
+    seed(live_server, monkeypatch)
+    # Consume the first response but deliberately hold it past cancellation.
+    page.add_init_script('''
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = async (url, opts) => {
+          if (!String(url).includes('/api/gpu-analysis/node-a?') || window.releaseAnalysis)
+            return originalFetch(url, opts);
+          const body = await (await originalFetch(url, opts)).json();
+          window.analysisSignal = opts.signal;
+          await new Promise(resolve => { window.releaseAnalysis = resolve; });
+          return new Response(JSON.stringify(body));
+        };
+    ''')
+    page.goto(live_server.url)
+    page.locator('[data-gpu-analysis]').click()
+    page.wait_for_function('() => !!window.releaseAnalysis')
+    page.locator('#an-server').select_option('node-b')
+    expect(page.locator('#an-status')).to_contain_text('暂无 GPU 采样')
+    assert page.evaluate('window.analysisSignal.aborted')
+    page.evaluate('window.releaseAnalysis()')
+    page.evaluate('fetchAll()')
+    expect(page.locator('#an-results')).to_be_hidden()
+    expect(page.locator('#an-server')).to_have_value('node-b')
+    with page.expect_request('**/api/gpu-analysis/node-a?days=7'):
+        page.locator('#an-server').select_option('node-a')
+    expect(page.locator('#an-results')).to_be_visible()

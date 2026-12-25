@@ -3,7 +3,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
-const source = ['usage-summary.js', 'gpu-advisor.js', 'monitor.js'].map(name =>
+const source = ['gpu-analysis.js', 'usage-summary.js', 'gpu-advisor.js', 'monitor.js'].map(name =>
   fs.readFileSync(path.join(__dirname, '../static', name), 'utf8')).join('\n');
 
 function harness() {
@@ -246,6 +246,29 @@ async function testCancelledRangeCannotRenderLateResponse() {
     assert.strictEqual(h.run(cacheName + '.size'), 0, kind + ' cached a cancelled late success');
     assert.strictEqual(h.el(boxId).getAttribute('aria-busy'), 'false');
   }
+}
+
+function testAnalysisRequiresCoverageAndWeightsSamples() {
+  const {context: c} = harness();
+  const data = {as_of: '03:12:00', expected_slots: [4, 4, 4, 2, ...Array(20).fill(0)]};
+  const reading = (valid, mean, free = 0, known = 0) => ({
+    valid, util_sum: valid * mean, util_slots: valid, free, known, state_slots: known,
+  });
+  const cards = [
+    {hours: [reading(4, 0), reading(4, 80, 3, 4), reading(1, 0), reading(2, 100)]},
+    {hours: [reading(0, 0), reading(2, 20, 0, 2), reading(2, 0), reading(2, 100)]},
+  ];
+  cards.forEach(card => card.hours.push(...Array(20).fill(reading(0, 0))));
+  const {cells, ranked} = c.analysisHours(data, cards, 'util');
+  assert.strictEqual(cells[0].value, 0, 'valid zero at 50% coverage');
+  assert.strictEqual(cells[1].value, 60, 'six samples, not two card means');
+  assert.strictEqual(cells[2].value, null, 'sparse readings cannot establish low load');
+  assert.strictEqual(cells[3].value, 100);
+  assert.deepStrictEqual(Array.from(ranked, row => row.hour), [0, 1], 'exclude current and missing hours');
+  const free = c.analysisHours(data, cards, 'free').cells;
+  assert.strictEqual(free[0].value, null, 'zero utilization is not proof of free status');
+  assert.strictEqual(free[1].value, 50);
+  assert.strictEqual(free[4].value, null);
 }
 
 async function testUsageSummaryIgnoresCancelledReadsAndClockRollback() {
@@ -1064,7 +1087,7 @@ async function main() {
     testAckAllEventsRejectsInvalidSuccessPayload, testUnreadBehindRecentRowsRemainsReachable,
     testAckAllEventsRefreshesAfterSuccessfulAcknowledgement, testAckDiscardsReadStartedBeforeWrite,
     testRestartAcceptsResetCounterButRejectsLateOldInstance, testRestartDuringProbeDoesNotWaitForOldTask,
-    testUsageSummaryIgnoresCancelledReadsAndClockRollback,
+    testAnalysisRequiresCoverageAndWeightsSamples, testUsageSummaryIgnoresCancelledReadsAndClockRollback,
     testCancelledRangeCannotRenderLateResponse, testPauseCancelsAllAutomaticTasksAndResumeRefreshesOnce,
     testManualRequestsRemainAvailableWhilePaused, testVisibilityRestoresEachResourceOnlyOnce,
     testAcceptedRefreshWaitsForCompletedWatermarkIncludingOffline, testHiddenRefreshQueryResumesOriginalTask,

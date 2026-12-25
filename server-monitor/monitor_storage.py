@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 
+from monitor_analysis import build_analysis, hour_edges, merged_intervals
 from monitor_gpu_runs import MIN_RUN_SECONDS, RunState, migrate_legacy_runs, observe_runs
 from monitor_metrics import history_values, metric_value
 
@@ -830,14 +831,7 @@ def get_gpu_usage_page(server_id, hours=24, limit=60000, sort='time', raise_on_e
 
 def _merge_usage_intervals(intervals):
     """同一张卡上的并行进程只计算一次占用时长（毫秒）。"""
-    duration, end = 0, None
-    for start, stop in sorted(intervals):
-        if end is None or start > end:
-            end = start
-        if stop > end:
-            duration += stop - end
-            end = stop
-    return duration
+    return sum(stop - start for start, stop in merged_intervals(intervals))
 
 
 def _usage_runs(conn, where, params):
@@ -861,10 +855,11 @@ def _usage_runs(conn, where, params):
     """, params)
 
 
-def _usage_utilization(conn, where, params):
-    # 逐行解析落盘的精简历史，不将整个时间窗口的 JSON 或采样值保存在内存中。
-    totals = {}
-    for sid, encoded in conn.execute(f'SELECT server_id, gpu_json FROM samples WHERE {where}', params):
+def _gpu_readings(conn, where, params):
+    # 按节点和时间流式读取，统计和分析共用相同的有效性规则。
+    rows = conn.execute(f'SELECT server_id, ts_ms, gpu_json FROM samples WHERE {where} '
+                        'ORDER BY server_id, ts_ms, id', params)
+    for sid, ts, encoded in rows:
         try:
             gpus = json.loads(encoded or '[]')
         except (TypeError, ValueError):
@@ -879,17 +874,43 @@ def _usage_utilization(conn, where, params):
                 index = int(index)
             if not isinstance(index, int) or isinstance(index, bool) or index < 0:
                 continue
-            key = (sid, index)
-            total, count = totals.get(key, (0, 0))
             # util 为 null 代表未知，不回退；仅在缺少该键时兼容旧格式。
             value = metric_value(gpu.get('util', gpu.get('utilization')),
                                  gpu.get('utilization_valid', True), maximum=100)
-            if value is not None:
-                total += value
-                count += 1
-            totals[key] = total, count
+            yield sid, ts, index, value, gpu.get('allocation_state')
+
+
+def _usage_utilization(conn, where, params):
+    totals = {}
+    for sid, _, index, value, _ in _gpu_readings(conn, where, params):
+        key = (sid, index)
+        total, count = totals.get(key, (0, 0))
+        if value is not None:
+            total += value
+            count += 1
+        totals[key] = total, count
     return {key: round(total / count, 1) if count else None
             for key, (total, count) in totals.items()}
+
+
+def get_gpu_analysis(server_id, days=7, *, end_ms=None):
+    """只读单节点分析。存储异常交给 API 返回 503，不将故障伪装成空数据。"""
+    if not _initialized:
+        raise RuntimeError('GPU 历史存储尚未初始化')
+    if end_ms is None:
+        end_ms = int(time.time() * 1000)
+    edges = hour_edges(end_ms, days)
+    interval_ms = int(max(_POLL_INTERVAL, _SAMPLE_INTERVAL, 1) * 1000)
+    where = 'server_id = ? AND ts_ms BETWEEN ? AND ?'
+    params = (server_id, edges[0], end_ms)
+    conn = _connect()
+    try:
+        with conn:
+            conn.execute('BEGIN')
+            return build_analysis(edges, end_ms, interval_ms, _usage_runs(conn, where, params),
+                                  _gpu_readings(conn, where, params))
+    finally:
+        conn.close()
 
 
 def get_usage_summary(server_ids, hours=24, raise_on_error=False):

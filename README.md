@@ -143,6 +143,19 @@
 
 面板默认折叠，展开后才读取历史。自动刷新开启且页面可见时，约每分钟更新一次；折叠、暂停或切到后台会取消在途统计请求。读取失败可手动重试，不会每秒重复查询。统计只读 SQLite，不会触发 SSH 探测。
 
+#### 资源分析标签页
+
+点击顶栏的「资源分析」，选择一台服务器和近 **7 天 / 15 天**。从节点详情进入时优先选择该节点。页面按**监控服务所在机器的本地时间**划分自然日，包含今天，截至查询时刻；与总览里按最近 168 / 360 小时统计的滚动窗口不同。
+
+![资源分析：小时热力图、每日用户卡时与占用时间轴（模拟数据）](docs/screenshots/gpu-analysis.png)
+
+- **每小时负载**：切换平均利用率和可分配采样占比。悬停、点选或用方向键移动可查看该小时的有效样本数与覆盖率。点击色块或选中后按回车，下方时间轴切换到对应日期。选择「全部 GPU」时，按有效采样条数加权，而不是直接平均各卡的百分比。
+- **可分配采样占比**：`空闲样本数 / (空闲样本数 + 占用样本数)`。这是采集时的空闲判定，不代表还满足选卡助手的温度、连续空闲等推荐条件。只有升级后新写入的样本包含该状态；旧记录仍可分析利用率和进程，不用迁移，不会根据低利用率猜测空闲。
+- **有效采样覆盖率**：每张卡每小时按当前 `max(storage_interval, poll_interval)` 划分采样时间槽，分母只计算截至查询时刻的时间槽。同一槽内多次有效读数只增加一次覆盖，利用率与可分配状态分别计算。采样间隔或显卡配置变更后，历史覆盖率仅供参考。覆盖率不足 50% 时显示斜纹或「未知」，未到的时段留白。比较高低时段时，按每天相同小时合并已结束的小时，排除覆盖不足的时段；不足两组或数值完全相同时不作排名。
+- **每日用户卡时和占用时间轴**：选择 GPU 会更新全部图表，选择用户只筛选卡时和时间轴。跨午夜的进程按日拆分，同卡同用户重叠区间去重，共享同一卡的不同用户分行展示。点选日期柱查看当天各卡占用，选中时间段可查看起止时间。`—` 表示没有确认记录，单点观测计 0 卡时。时间轴留白不能证明当时空闲。
+
+只有进入分析页才请求历史。切换 GPU、用户、日期或热力图指标不重新查询数据库。页面可见且自动刷新开启时约每分钟更新一次。切换页面、暂停或进入后台会取消在途分析请求；暂停时仍可点「刷新分析」手动读取。所有图表复用 SQLite 数据，不发起新的 SSH 探测。
+
 ### 2.4 历史趋势与数据表
 
 每个服务器详情页底部都有历史区块：
@@ -225,11 +238,12 @@
 | `app.py` | ~900 | 配置加载、Flask 路由、安全钩子、采集调度、事件判定、启动入口 |
 | `monitor_parser.py` | ~490 | 无状态解析：把 SSH 输出转成结构化指标；可独立测试 |
 | `monitor_ssh.py` | ~210 | SSH 命令构建、TOFU 主机密钥策略、按节点连接管理 |
-| `monitor_storage.py` | ~240 | SQLite 采样落盘、事件去重、保留期清理 |
+| `monitor_storage.py` | ~1100 | SQLite 采样落盘、事件去重、历史查询、保留期清理 |
+| `monitor_analysis.py` | ~100 | GPU 分时统计、采样覆盖率、按用户合并区间与跨日拆分 |
 | `monitor_security.py` | ~200 | 口令哈希、限流器、配置校验、日志装配 |
 | `monitor_config.py` | ~140 | 共用配置加载与无认证副作用的启动摘要命令 |
-| `templates/` | 2 个文件 | 仪表盘模板与登录页 |
-| `static/` | CSS ~780 / JS ~1840 | 样式与全部前端逻辑 |
+| `templates/` | 3 个文件 | 仪表盘、资源分析与登录页模板 |
+| `static/` | 2 个 CSS / 4 个 JS | 仪表盘、选卡提醒、卡时统计与资源分析 |
 
 ### 3.3 数据流
 
@@ -280,6 +294,7 @@ GPU 进程通过 `nvidia-smi -q -x` 的 XML 同时采集计算与图形进程，
     ├── monitor_metrics.py           # 可空指标与有效性公共规则
     ├── monitor_ssh.py               # SSH 与采集命令
     ├── monitor_storage.py           # SQLite 存储
+    ├── monitor_analysis.py          # GPU 历史分桶、覆盖率与占用时间轴
     ├── monitor_persistence.py       # 有界后台存储队列与节点内顺序处理
     ├── monitor_gpu_runs.py          # GPU 任务边界识别与 PID 复用拆分
     ├── monitor_security.py          # 安全与配置校验
@@ -302,10 +317,13 @@ GPU 进程通过 `nvidia-smi -q -x` 的 XML 同时采集计算与图形进程，
     ├── e2e/                        # Playwright 真实浏览器交互测试
     ├── templates/
     │   ├── index.html               # 仪表盘模板
+    │   ├── gpu-analysis.html        # 资源分析模板
     │   └── login.html               # 登录页
     ├── static/
     │   ├── monitor.css              # 样式
     │   ├── gpu-advisor.js           # 同机选卡、空闲提醒和通知权限处理
+    │   ├── gpu-analysis.css         # 资源分析与窄屏布局
+    │   ├── gpu-analysis.js          # 热力图、卡时趋势与占用时间轴联动
     │   ├── usage-summary.js         # GPU 卡时排行、筛选与按需加载
     │   └── monitor.js               # 前端逻辑与图表
     └── tests/
@@ -314,6 +332,7 @@ GPU 进程通过 `nvidia-smi -q -x` 的 XML 同时采集计算与图形进程，
         ├── test_security.py         # 鉴权、CSRF、限流、启动策略
         ├── test_reliability.py      # 采集调度、超时、分隔符
         ├── test_storage.py          # SQLite、事件与 GPU 进程 API
+        ├── test_gpu_analysis.py     # 自然日、有效覆盖与资源分析接口
         ├── test_gpu_usage_summary.py # GPU 卡时、利用率与统计接口
         ├── test_frontend.py         # 静态资源、CSP、Node 检查
         ├── js_smoke.js              # Node + DOM stub 前端冒烟
@@ -714,6 +733,7 @@ Cache-Control: no-store
 | `GET` | `/api/history/<id>?hours=24&max_points=120` | SQLite 历史点，`hours` 范围 0.1～720；默认扫描完整窗口。可选 `limit` 限制为最近 1～200000 条原始采样。`max_points` 控制响应点数，默认 120、范围 1～1200；预算允许时保留分桶极值与区间首尾（1 点时保留最新点）。`total` 为参与抽样的原始点数，`available_total` 为完整窗口总点数，`truncated` 表示是否受显式 `limit` 截断；缺省 `limit` 返回 `null`。相同节点、`hours`、`limit` 和 `max_points` 的成功结果缓存 15 秒。 |
 | `GET` | `/api/gpu-usage/<id>?hours=24&limit=60000&sort=time` | 在完整时间窗口内按 GPU 和实际任务（`run_id`）聚合，包含用户、首末时间、采样数、峰值与末次显存。`limit` 限制返回的任务组数量（上限 100000）。`sort=time` 按最近结束时间倒序（默认），`sort=duration` 按持续时长倒序。响应包含 `items`、总组数 `total` 和截断标记 `truncated`。相同节点、范围、上限和排序的成功结果缓存 15 秒。 |
 | `GET` | `/api/usage-summary?hours=24` | 返回 GPU 资源使用统计，`hours` 范围 0.1～720。可选 `server_id` 限定节点，未知节点返回 `404`；可选 `user` 精确筛选用户排行。相同节点范围、时段的成功结果缓存 15 秒，不因用户名不同而重复读取数据库。 |
+| `GET` | `/api/gpu-analysis/<id>?days=7` | 单节点资源分析。`days` 仅支持 7（默认）或 15，其他值返回 `400`。未知节点返回 `404`，存储不可用返回 `503`。按节点、天数和服务端日期缓存成功结果 15 秒，支持 gzip 和 `Server-Timing`。 |
 | `GET` | `/api/events?limit=30&unread=1` | 事件列表与未读计数；`limit` 上限 2000，`unread=1` 只返回未读事件 |
 | `POST` | `/api/events/ack` | 确认本页显示的告警，请求体为 `{"ids": [1, 2, ...]}`，最多 2000 条正整数 ID；成功返回 `acknowledged` 数量，ID 列表无效返回 400，存储不可用或写入失败返回 503，页面提示失败并保留重试入口 |
 
@@ -787,6 +807,8 @@ GPU 使用明细的汇总只统计已载入任务中有效的显存峰值。全�
 
 `/api/usage-summary` 返回 `server_id`、`hours`、`user`、查询窗口 `range_start` / `range_end`（epoch 毫秒）、`coverage_note`、`users`、`gpus` 和 `total_tasks`。两张表均按 `gpu_hours` 降序，提供 `task_count` 和 `last_seen`（epoch 毫秒）。`users` 另含 `user`、`peak_process_mem`（MiB）；`gpus` 另含 `server_id`、`gpu_index`、`avg_utilization`（%）。`user` 只筛选 `users`，`gpus` 和 `total_tasks` 始终覆盖所选节点的全部用户。未知显存、利用率和最近使用时间返回 `null`。前端缓存 60 秒，切换用户直接筛选本地结果。
 
+`/api/gpu-analysis/<id>` 返回 `dates`（从早到晚）、`range_start` / `range_end` / `next_midnight_ms`（epoch 毫秒）、`as_of`（服务端时分秒）、`day_lengths_ms`、`sample_interval_ms`、每小时的 `expected_slots` 和各卡 `gpus`。每张卡的 `hours` 按日期、小时排列，含 `util_sum` / `valid`、`free` / `known` 以及 `util_slots` / `state_slots`。`tracks` 与日期一一对应，每个用户有 `duration_ms` 和 `spans`；每段为 `[距当天零点的开始毫秒数, 结束毫秒数, 本地时间标签]`，不返回命令或工作目录。
+
 监控 JSON 在客户端接受时使用 gzip 压缩。历史及 GPU 明细的前端范围缓存有效 25 秒，切回已加载范围可直接显示；过期后重新请求，切换节点或范围会取消旧请求。两类接口通过 `Server-Timing` 提供存储、采样或缓存耗时，便于排查性能。
 
 ---
@@ -804,7 +826,7 @@ GPU 使用明细的汇总只统计已载入任务中有效的显存峰值。全�
 | `ts_ms` | epoch 毫秒时间戳 |
 | `cpu` / `mem` | CPU 与内存使用率，无效时为 SQL `NULL` |
 | `rx_bps` / `tx_bps` | 上下行速率（字节/秒），无效时为 SQL `NULL` |
-| `gpu_json` | 每卡利用率、温度等明细 |
+| `gpu_json` | 每卡编号、利用率、温度、显存占比与 `allocation_state`（`free` / `busy` / `unknown`）。缺少该字段的旧记录按未知处理 |
 | `gpu_util_avg` | 有效 GPU 利用率的平均值，无有效读数时为 SQL `NULL` |
 
 **`gpu_procs`** — GPU 进程快照
@@ -853,7 +875,7 @@ GPU 使用明细的汇总只统计已载入任务中有效的显存峰值。全�
 
 ## 11. 前端说明
 
-- `templates/index.html` 只有 102 行，作为骨架并提供 CSRF / 重试间隔 meta 与静态资源引用；
+- `templates/index.html` 引入资源分析模板，并提供 CSRF / 重试间隔 meta 与静态资源引用；
 - `static/monitor.css` 使用 CSS 变量管理色彩、圆角、阴影与字重；固定浅色主题；
 - `static/monitor.js` 负责标签切换、轮询、局部 DOM 更新、SVG 图表、告警面板与历史视图；
 - 静态资源 URL 带 `?v=<启动时间戳>`，缓存 1 小时，代码更新后自动失效；
@@ -885,6 +907,7 @@ node tests/js_reliability.js
 
 # JS 语法检查
 node --check static/gpu-advisor.js
+node --check static/gpu-analysis.js
 node --check static/usage-summary.js
 node --check static/monitor.js
 
@@ -927,6 +950,7 @@ python -m pytest e2e -q
 | `js_smoke.js` | 关键函数、时间格式化、坐标轴、曲线显隐、40 组请求竞态、按节点复制、截断提示 |
 | `js_reliability.js` | 未知值、真实时间轴与分段、迟到响应、暂停/隐藏取消与恢复、202 完成水位 |
 | `e2e/test_dashboard.py` | 真实 Chromium 下的资源展示、异步刷新、范围切换、暂停/恢复及运行错误检查 |
+| `test_gpu_analysis.py`、`e2e/test_gpu_analysis.py` | 按小时采样、跨天去重、旧数据兼容、分析页筛选联动、延迟响应、暂停与移动端适配 |
 | `test_gpu_usage_summary.py`、`e2e/test_usage_summary.py` | 卡时去重、真实落盘格式、统计窗口、筛选、延迟加载、暂停与失败重试、单节点窄屏布局 |
 | `test_gpu_advisor.py`、`e2e/test_advisor_dashboard.py` | 采样连续性、温度保护、同机选卡、复制、模拟桌面通知及后台轮询 |
 
