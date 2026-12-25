@@ -7,6 +7,7 @@ import pytest
 import app
 import monitor_storage as storage
 from monitor_analysis import hour_edges
+from monitor_metrics import history_values
 
 
 END = int(datetime(2026, 12, 15, 12, 30).timestamp() * 1000)
@@ -250,3 +251,22 @@ def test_low_load_summary_merges_overlaps_only_after_qualification_and_per_card(
     assert [g['efficiency']['low_load_summary'] for g in result['gpus']] == [
         {'count': 2, 'duration_ms': 180_000}, {'count': 1, 'duration_ms': 200_000},
         {'count': 0, 'duration_ms': 0}]
+
+
+def test_single_card_memory_quality_is_independent_of_allocation_and_inventory():
+    gpu = {'index': 0, 'memory_used': '3072', 'memory_total': 8192, 'allocation_state': 'free'}
+    data = history_values({'gpu_inventory_valid': False, 'gpus': [gpu, dict(gpu, memory_used=0)]})
+    first, second = data['gpus']
+    assert (first['mem_used_mib'], first['mem_pct'], first['allocation_state']) == (3072, 37.5, 'unknown')
+    assert (second['mem_used_mib'], second['mem_pct']) == (0, 0)
+    assert not history_values({'gpu_inventory_valid': False, 'gpus': []})['gpus']
+
+
+@pytest.mark.parametrize('override', [
+    {'memory_valid': False}, {'memory_used': float('nan')}, {'memory_used': True},
+    {'memory_used': -1}, {'memory_used': 8193}, {'memory_total': 0}, {'memory_total': None},
+])
+def test_invalid_memory_pair_never_persists_as_valid_mib_or_percent(override):
+    gpu = {'index': 0, 'memory_used': 10, 'memory_total': 8192, **override}
+    result, = history_values({'gpus': [gpu]})['gpus']
+    assert result['mem_used_mib'] is None and result['mem_pct'] is None

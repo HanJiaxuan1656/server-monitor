@@ -24,11 +24,6 @@ def gpu_memory_values(gpu):
     return used, total
 
 
-def gpu_memory_percent(gpu):
-    used, total = gpu_memory_values(gpu)
-    return round(used / total * 100, 1) if total is not None else None
-
-
 def gpu_average(gpus):
     values = [metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True),
                            maximum=100) for gpu in gpus]
@@ -37,15 +32,15 @@ def gpu_average(gpus):
 
 
 def _history_gpu(gpu, inventory_valid):
-    # 旧采样只有比例，不能根据当前显卡容量反推当时的已用显存。
-    percent = gpu_memory_percent(gpu) if inventory_valid else None
+    # 已有的单卡读数独立校验；清单不可信时不能据此推断可分配状态。
+    used, total = gpu_memory_values(gpu)
     state = gpu.get('allocation_state')
     return {
         'index': gpu.get('index'),
         'util': metric_value(gpu.get('utilization'), gpu.get('utilization_valid', True), maximum=100),
         'temp': metric_value(gpu.get('temperature'), maximum=200),
-        'mem_pct': percent,
-        'mem_used_mib': float(gpu['memory_used']) if percent is not None else None,
+        'mem_pct': round(used / total * 100, 1) if total is not None else None,
+        'mem_used_mib': used,
         'allocation_state': state if inventory_valid and state in ('free', 'busy') else 'unknown',
     }
 

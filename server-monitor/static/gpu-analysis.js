@@ -221,7 +221,8 @@ window.gpuAnalysis = (() => {
 
   function render(payload) {
     // 跟随“今天”跨日；手动选择的历史日期只要仍在范围内就保留。
-    if (data?.server_id !== payload.server_id || data?.days !== payload.days || !payload.dates.includes(date.value)) {
+    if (data?.server_id !== payload.server_id || data?.days !== payload.days || !payload.dates.includes(date.value)
+        || (focusPeriod && !payload.gpus.some(card => String(card.gpu_index) === gpu.value))) {
       focusPeriod = null;
     }
     const selectedDate = !focusPeriod && date.value === date.dataset.today ? payload.dates.at(-1) : date.value;
@@ -407,14 +408,17 @@ window.gpuAnalysis = (() => {
     const length = data.day_lengths_ms[i];
     const focus = byId('focus');
     focus.hidden = !focusPeriod;
-    let band = '';
+    let targetRow = '';
     if (focusPeriod) {
       const midnight = data.range_start + data.day_lengths_ms.slice(0, i).reduce((a, b) => a + b, 0);
       const left = (focusPeriod.start - midnight) / length * 100;
       const right = Math.min(100, (focusPeriod.end - midnight) / length * 100);
       byId('focus-label').textContent = `定位时段：${focusPeriod.range}`
         + (focusPeriod.end > midnight + length ? '（显示起始日）' : '');
-      band = `<span class="an-band" style="left:${left}%;width:${right - left}%"></span>`;
+      // 定位来自整卡采样，即使当天没有用户轨道也应绘制，不能计入用户卡时。
+      targetRow = `<div class="an-row"><span>GPU ${Number(gpu.value)} · 定位时段</span>
+        <div class="an-target-lane"><span class="an-band" style="left:min(${left}%,100% - 4px);width:${right - left}%"></span></div>
+        <span>—</span></div>`;
     }
     selectButton('data-an-date', date.value);
     const bar = byId('days').querySelector('.active');
@@ -437,11 +441,12 @@ window.gpuAnalysis = (() => {
         const info = esc(`${label} · ${range}${start === stop ? '（单点观测）' : ''}`);
         return `<button data-an-info="${info}" aria-label="${info}" style="left:min(${start * 100 / length}%,100% - 2px);width:${(stop-start) * 100 / length}%"></button>`;
       }).join('');
-      rows += `<div class="an-row"><span title="${esc(label)}">${esc(label)}</span><div class="an-lane">${spans}${band}</div><span>${cardHours(row.duration_ms)} h</span></div>`;
+      rows += `<div class="an-row"><span title="${esc(label)}">${esc(label)}</span><div class="an-lane">${spans}</div><span>${cardHours(row.duration_ms)} h</span></div>`;
     }
-    byId('tracks').innerHTML = rows ? `<div class="an-scroll"><div class="an-plot">
-      <div class="an-row"><span>显卡 / 用户</span><div class="an-axis">${axis}</div><span>卡时</span></div>${rows}
-      </div></div><div id="an-track-detail" aria-live="polite"></div>` : '<div class="an-empty">该日期和筛选条件下暂无已确认进程</div>';
+    const empty = '<div class="an-empty">该日期和筛选条件下暂无已确认进程</div>';
+    byId('tracks').innerHTML = rows || targetRow ? `<div class="an-scroll"><div class="an-plot">
+      <div class="an-row"><span>显卡 / 用户</span><div class="an-axis">${axis}</div><span>卡时</span></div>
+      ${targetRow}${rows || empty}</div></div><div id="an-track-detail" aria-live="polite"></div>` : empty;
   }
 
   return {mount, load, reset, cancel};

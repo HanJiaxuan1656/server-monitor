@@ -170,7 +170,7 @@ def test_efficiency_rules_profiles_and_timeline_navigation(page, live_server, mo
     expect(page.locator('#an-gpu')).to_have_value('0')
     expect(page.locator('#an-date')).to_have_value(base.date().isoformat())
     expect(page.locator('.an-lane')).to_have_count(2)
-    expect(page.locator('.an-band')).to_have_count(2)
+    expect(page.locator('.an-target-lane .an-band')).to_be_visible()
     expect(page.locator('#an-focus-label')).to_contain_text('14:00:00 – 14:36:00')
     page.locator('#an-clear-focus').click()
     expect(page.locator('.an-band')).to_have_count(0)
@@ -222,3 +222,28 @@ def test_efficiency_custom_percent_and_cross_card_summary(page, live_server, mon
     page.locator('[data-an-rule="long_runs"]').click()
     expect(summary).to_be_hidden()
     expect(page.locator('#an-findings')).to_contain_text('没有观测满 9 小时的进程')
+
+
+def test_efficiency_highlight_survives_missing_process_tracks(page, live_server, monkeypatch):
+    db = live_server.monitor.storage
+    monkeypatch.setattr(db, '_SAMPLE_INTERVAL', 60)
+    base = (datetime.now() - timedelta(days=2)).replace(hour=23, minute=45, second=0, microsecond=0)
+    reading = json.dumps([{'index': 0, 'util': 2, 'mem_pct': 95}])
+    db._execute('INSERT INTO samples(server_id,ts_ms,gpu_json) VALUES(?,?,?)',
+                [('node-a', int(base.timestamp() * 1000) + minute * 60_000, reading) for minute in range(31)])
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.goto(live_server.url)
+    page.locator('[data-gpu-analysis]').click()
+    expect(page.locator('#an-findings')).to_contain_text('无已确认进程')
+    page.locator('[data-an-jump]').click()
+    expect(page.locator('#an-date')).to_have_value(base.date().isoformat())
+    expect(page.locator('#an-focus-label')).to_contain_text('显示起始日')
+    expect(page.locator('.an-axis')).to_be_visible()
+    expect(page.locator('.an-target-lane .an-band')).to_be_visible()
+    expect(page.locator('#an-tracks')).to_contain_text('暂无已确认进程')
+    expect(page.locator('.an-lane')).to_have_count(0)
+    assert page.locator('.an-band').evaluate(
+        'e => e.getBoundingClientRect().right <= e.parentElement.getBoundingClientRect().right + 1')
+    page.locator('#an-clear-focus').click()
+    expect(page.locator('.an-target-lane')).to_have_count(0)
+    expect(page.locator('#an-tracks .an-empty')).to_be_visible()
